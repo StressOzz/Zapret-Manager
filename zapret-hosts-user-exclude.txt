@@ -786,4 +786,13 @@ qihoo.com
 dnscheck.tools
 dnsleaktest.com
 browserleaks.com
+#################################### AnyCubic
+126.net
+127.net
+163.com
+anycubic.ru
+anycubic.com
+anycubic3d.com
+makeronline.com
+nstool.netease.com
 ####################################
