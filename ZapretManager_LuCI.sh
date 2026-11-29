@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.095
+# Version: 5.099
 ZM_VERSION_EOF
 set -e
 
@@ -245,7 +245,8 @@ MT_URL_ITDOG="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/MagiTrick
 MT_URL_IH1="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/MagiTrickle/config.yaml"
 MT_URL_IH2="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/MagiTrickle/configOLD.yaml"
 EXCLUDE_URL="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/zapret-hosts-user-exclude.txt"
-FLOWSEAL_ZIP="${GH_MAIN}/Flowseal/zapret-discord-youtube/archive/refs/heads/main.zip"
+FLOWSEAL_ZIP="${GH_MAIN}/StressOzz/Zapret-Manager/raw/refs/heads/main/files/Flowseal_str.zip"
+FLOWSEAL_ZIP_ALT="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Flowseal_str.zip"
 FLOWSEAL_FAKE_RAW="${GH_MAIN}/Flowseal/zapret-discord-youtube/raw/refs/heads/main/bin"
 STR_URL="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/StrYoutube"
 ZAPRET_VER="72.20260307"
@@ -2489,6 +2490,27 @@ _zo_rkn_count() {
 	mkdir -p "$JOBS_DIR" 2>/dev/null && echo "$k ${n:-0}" > "$f" 2>/dev/null
 	echo "${n:-0}"
 }
+
+# Zapret2: у части сборок пакета /etc/init.d/zapret2 status возвращает 1 даже когда
+# служба работает, поэтому «работает» считаем по нескольким признакам сразу.
+_z2_run() {
+	[ -f /etc/init.d/zapret2 ] || return 1
+	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 status >/dev/null 2>&1 && return 0
+	if command -v ubus >/dev/null 2>&1; then
+		ubus call service list '{"name":"zapret2"}' 2>/dev/null | grep -q '"running":[[:space:]]*true' && return 0
+	fi
+	if command -v pgrep >/dev/null 2>&1; then
+		pgrep -f "/opt/zapret[2]/" >/dev/null 2>&1 && return 0
+		pgrep -x nfqws2 >/dev/null 2>&1 && return 0
+	else
+		local _p
+		for _p in /proc/[0-9]*/cmdline; do
+			tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(/opt/zapret2/|(^|/)nfqws2( |$))' && return 0
+		done
+	fi
+	pidof nfqws2 >/dev/null 2>&1 && return 0
+	return 1
+}
 status() {
 	local zr="not_installed" zr_running="false" zr_ver=""
 	_test_recover
@@ -2502,7 +2524,7 @@ status() {
 	local zr2="not_installed" zr2_running="false" zr2_luci=""
 	if [ -f /etc/init.d/zapret2 ]; then
 		zr2="installed"
-		/etc/init.d/zapret2 status >/dev/null 2>&1 && zr2_running="true"
+		_z2_run && zr2_running="true"
 		zr2_luci="$(_z2_luci_path)"
 	fi
 
@@ -5568,7 +5590,7 @@ _tg_dash_info() {
 health() {
 	local zr=0 zr2=0 bt=0 tg=0 mx=0 doh=0 hs=0 inst=0 bad=0 out=""
 	if [ -f /etc/init.d/zapret ]; then zr=2; pgrep -f "/opt/zapre[t]/" >/dev/null 2>&1 && zr=1; fi
-	if [ -f /etc/init.d/zapret2 ]; then zr2=2; /etc/init.d/zapret2 status >/dev/null 2>&1 && zr2=1; fi
+	if [ -f /etc/init.d/zapret2 ]; then zr2=2; _z2_run && zr2=1; fi
 	if [ -x /usr/bin/bytetube ]; then
 		bt=2
 		out=$(/usr/bin/bytetube status 2>/dev/null)
@@ -6381,7 +6403,8 @@ STL_MIN="2.0.0"
 # Ядро steer 2.0.5 — версия до перехода на плагины. Выбрана при установке — закреплена: обновлений не ищем
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
-STL_MODS="vless xsteer obfs tgws hysteria2 proxy"
+# С 2.2.0 все протоколы — плагины одного пакета steer-core; старые пакеты steer-<модуль> ядро снимает само
+STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
 STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@ https://gitlab.com/xyzmean/steer/-/raw/dist}"
 STL_WARP_OUT="zm_warp"
@@ -6419,13 +6442,23 @@ _stl_ver_ok() { _zm_re "$1" '^[0-9]+\.[0-9]+\.[0-9]+$' && [ "${1%%.*}" -ge 2 ]; 
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { print $2 }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
-_stl_mod_x() { [ -x "$STL_SBIN/steer-$1" ] || [ -s "$STL_PLUG/$1/plugin.json" ]; }
+# Установленный плагин ядра. 2.1/2.2 раскладывают его как <id>/bin/… с MANIFEST; старые сборки — отдельным
+# бинарником steer-<id> или <id>/plugin.json. Считаем плагин стоящим по любому из признаков.
+_stl_mod_x() {
+	local d="$STL_PLUG/$1" b
+	[ -x "$STL_SBIN/steer-$1" ] && return 0
+	[ -s "$d/plugin.json" ] && return 0
+	[ -e "$d/MANIFEST" ] && return 0
+	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
+	return 1
+}
 stl_has() {
 	stl_v2 || return 1
 	case "$1" in
 		vpn|vless) _stl_mod_x vless ;;
 		hy2|hysteria2) _stl_mod_x hysteria2 ;;
-		proxy) _stl_mod_x proxy ;;
+		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_x proxy ;;
+		xsteer|obfs|warpbox|awg|tgws) _stl_mod_x "$1" ;;
 		*) return 1 ;;
 	esac
 }
@@ -7834,6 +7867,13 @@ _st_vpn_check() {
 }
 
 ST_SUB_VIA="$ST_DIR/sub.via"
+ST_SUB_VIA_ERR="$ST_DIR/sub.via.err"
+# Опция «Обновлять подписку через VPN» убрана. В ядре Steer VPN — это outbound внутри самого
+# процесса, а не канал маршрутизации роутера: привязать curl не к чему (zm_vpn/zmv_* — метки
+# выхода, а не сетевой путь), а самодельные ip rule/route в чужую таблицу рвут запрос.
+# Поэтому подписка всегда качается напрямую, а старая отметка sub.via стирается при каждом
+# запуске — иначе включённая когда-то галочка снова вернула бы ошибку «панель не ответила».
+rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
 _zm_bin() { local d IFS=:; for d in ${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}; do [ -n "$d" ] && [ -x "$d/$1" ] && [ ! -d "$d/$1" ] && { echo "$d/$1"; return 0; }; done; return 1; }
 
 ST_SUB_FELL="$ST_DIR/sub.node.fell"
@@ -8067,6 +8107,98 @@ _st_secs_url() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vp
 _st_vpn_devs_all() { local s; _st_sec_with main eval 'echo $STL_VPN_DEVS'; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && _st_sec_with "$s" eval 'echo $STL_VPN_DEVS'; done; }
 _st_feats_all() { local s; { _st_sec_with main _st_use_vpn && _st_sec_with main _st_sub_feats; for s in $(_st_secs_vpn); do _st_sec_with "$s" _st_sub_feats; done; } | tr ' ' '\n' | grep . | awk '!x[$0]++' | tr '\n' ' '; }
 
+_st_checkall() {
+	local f b n ex
+	mkdir -p "$ST_RUN" 2>/dev/null
+	f="$ST_RUN/chk.$$"
+	: > "$f" 2>/dev/null || { echo '{"error":"на роутере некуда записать проверку"}'; return 1; }
+	if stl_present; then
+		printf 'svc\tok\tЯдро steer на месте\t\t\n' >> "$f"
+	else
+		printf 'svc\tfail\tЯдро steer не установлено\tнаправлять трафик некуда\tустановите Steer на вкладке «Подключение»\n' >> "$f"
+	fi
+	if stl_running; then
+		printf 'svc\tok\tСлужба steer запущена\t\t\n' >> "$f"
+	else
+		printf 'svc\tfail\tСлужба steer не запущена\tправила не применяются, трафик идёт напрямую\tнажмите «Запустить» на вкладке «Подключение»\n' >> "$f"
+	fi
+	if [ -f "$ST_OFF" ]; then
+		printf 'svc\twarn\tSteer выключен кнопкой «Стоп»\tправила сняты, трафик идёт как без панели\tнажмите «Запустить»\n' >> "$f"
+	else
+		printf 'svc\tok\tSteer включён\t\t\n' >> "$f"
+	fi
+	b="$(_st_blocker 2>/dev/null)"
+	if [ -n "$b" ]; then
+		printf 'svc\twarn\tЯдром управляет другая панель\tпанель steer не трогает\tудалите %s, если он больше не нужен\n' "$b" >> "$f"
+	else
+		printf 'svc\tok\tЯдро под управлением панели\t\t\n' >> "$f"
+	fi
+	if _st_owns steer-spec; then
+		printf 'svc\tok\tПравила собраны панелью\t\t\n' >> "$f"
+	else
+		printf 'svc\twarn\tПравила собраны не панелью\tизменения из панели могут не примениться\tнажмите «Сохранить и применить» на вкладке «Подключение»\n' >> "$f"
+	fi
+	if _st_work 2>/dev/null; then
+		printf 'net\tok\tЕсть что направлять в туннель\t\t\n' >> "$f"
+	else
+		printf 'net\twarn\tНе выбрано ни одного сервиса или устройства\tSteer запущен, но направлять нечего\tвыберите сервисы на вкладке «Сервисы» или устройства на вкладке «Устройства»\n' >> "$f"
+	fi
+	# Туннели показываем только когда они есть: при выходе через подписку или WARP
+	# отдельных туннель-интерфейсов не бывает, и пугать там нечем
+	n="$(_st_tun_ifaces 2>/dev/null | grep -c .)"
+	if [ "${n:-0}" -gt 0 ]; then
+		printf 'net\tok\tТуннелей в работе: %s\t%s\t\n' "$n" "$(_st_tun_ifaces 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')" >> "$f"
+	fi
+	ex="$(_st_exit 2>/dev/null)"
+	case "$ex" in
+		warp)  printf 'net\tok\tГлавный выход — WARP\t\t\n' >> "$f" ;;
+		vpn)   printf 'net\tok\tГлавный выход — подписка (VPN)\t\t\n' >> "$f" ;;
+		iface) printf 'net\tok\tГлавный выход — туннель-интерфейс\t\t\n' >> "$f" ;;
+		*)     printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f" ;;
+	esac
+	if pidof dnsmasq >/dev/null 2>&1; then
+		printf 'dns\tok\tDNS-сервер роутера работает\t\t\n' >> "$f"
+	else
+		printf 'dns\tfail\tDNS-сервер роутера не запущен\tимена не разрешаются\tперезапустите dnsmasq в LuCI → Система → Запуск\n' >> "$f"
+	fi
+	if command -v nslookup >/dev/null 2>&1; then
+		if _stl_t 6 nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1; then
+			printf 'dns\tok\tИмена разрешаются через роутер\t\t\n' >> "$f"
+		else
+			printf 'dns\tfail\tРоутер не разрешает имена\tсайты не откроются даже через туннель\tпроверьте DNS на вкладке «Настройки»\n' >> "$f"
+		fi
+	else
+		printf 'dns\twarn\tНа роутере нет nslookup\tпроверить имена нечем\tпоставьте пакет bind-host или busybox с nslookup\n' >> "$f"
+	fi
+	case "$ex" in
+		none) printf 'dns\tok\tDNS идёт через провайдера\t\t\n' >> "$f" ;;
+		*) case "$(_st_dnsmode 2>/dev/null)" in
+			router) printf 'dns\tok\tDNS считается на роутере\t\t\n' >> "$f" ;;
+			*)      printf 'dns\tok\tDNS идёт через туннель\t\t\n' >> "$f" ;;
+		   esac ;;
+	esac
+	awk -F "$(printf '\t')" -v AT="$(date +%s 2>/dev/null)" "$ZM_JESC_AWK"'
+		BEGIN { T["svc"] = "Установка и служба"; T["net"] = "Подключение"; T["dns"] = "DNS"; n = 0 }
+		{ n++; L[n] = $0; if (!(($1) in seen)) { seen[$1] = 1; ord[++gc] = $1 } }
+		END {
+			printf "{\"at\":%d,\"groups\":[", AT + 0
+			for (i = 1; i <= gc; i++) {
+				g = ord[i]
+				printf "%s{\"id\":\"%s\",\"title\":\"%s\",\"items\":[", (i > 1 ? "," : ""), jesc(g), jesc(T[g])
+				first = 1
+				for (k = 1; k <= n; k++) {
+					split(L[k], a, "\t")
+					if (a[1] != g) continue
+					printf "%s{\"v\":\"%s\",\"what\":\"%s\",\"why\":\"%s\",\"tip\":\"%s\"}", (first ? "" : ","), a[2], jesc(a[3]), jesc(a[4]), jesc(a[5])
+					first = 0
+				}
+				printf "]}"
+			}
+			printf "]}\n"
+		}' "$f"
+	rm -f "$f"
+}
+
 steer_action() {
 	local action="$1" mode="$2" w d
 	case "$action" in sec_add|sec_name|sec_kind|sec_del|sec_off|sec_over|sec_order) steer_sec_action "$action" "$mode"; return ;; esac
@@ -8080,7 +8212,7 @@ steer_action() {
 			esac
 			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
 	esac
-	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
+	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron|engine_latest) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
 	case "$action" in
 		install|engine_ver|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -8418,8 +8550,8 @@ steer_action() {
 			_job_running steer_lists && return 0
 			job_start steer_lists do_steer_lists "$([ "$mode" = missing ] && echo missing || echo all)" >/dev/null ;;
 		sub_via)
-			mkdir -p "$ST_DIR"
-			if [ "$mode" = on ]; then touch "$ST_SUB_VIA"; else rm -f "$ST_SUB_VIA"; fi
+			# Галочки в панели больше нет. На случай старой открытой страницы — только выключение.
+			rm -f "$ST_SUB_VIA"; _st_sub_via_clear
 			printf '{"ok":true}\n' ;;
 		wfix) _st_wfix_set "$mode" ;;
 		wfix_tick) _st_wfix_tick; printf '{"ok":true}\n' ;;
@@ -8442,6 +8574,12 @@ steer_action() {
 			rm -f "$ST_RUN/dnslog.$$" ;;
 		wfix_reset)
 			rm -f "$ST_WFIX_STATE"; printf '{"ok":true}\n' ;;
+		engine_latest)
+			w=""
+			if [ -s "$STL_CACHE" ]; then w="$(head -n1 "$STL_CACHE")"
+			else w="$(_zm_tmo 10 stl_latest_real 2>/dev/null | head -n1)"; fi
+			_stl_ver_ok "$w" || w=""
+			printf '{"latest":"%s","legacy":"%s"}\n' "$w" "$STL_LEGACY" ;;
 		warp_own_get)
 			local of="$ST_WARP_OWN"
 			[ -s "$of" ] || of="$ST_WARP_OWN_KEEP"
@@ -8508,6 +8646,7 @@ steer_action() {
 			fi
 			printf '{"warp":"%s","colo":"%s","vpn":"%s","vpn_ip":"%s","vpn_loc":"%s","tunnels":[%s],"ifs":[%s],"diag":%s,"human":[%s]}\n' "$warp" "$(esc "$colo")" "$vpn" "$(esc "$vip")" "$(esc "$vloc")" "$tun" "$itj" "${d:-null}" "$hj"
 			;;
+		checkall) _st_checkall ;;
 		dns_fix)
 			do_steer_dns_fix
 			printf '{"ok":true}\n'
@@ -9357,7 +9496,9 @@ AB_ALLOW_DEFAULT='# Переходы по рекламе в поиске Янд�
 yabs.yandex.ru
 redirect.appmetrica.yandex.com
 trk.mail.ru
-s.click.aliexpress.com'
+s.click.aliexpress.com
+# Виджеты Кинопоиска (трейлеры и оценки на сайте) — без них страницы ломаются
+widgets.kinopoisk.ru'
 
 _ab_get() {
 	local v
@@ -13178,18 +13319,107 @@ mirror_set() {
 	else job_start mirror_set do_mirror_set "$host"; fi
 }
 
+# ── IPv6: устройства с таким адресом идут мимо Zapret наравне с IPv4 ──────────
+_excl_current6() {
+	local f; f="$(_excl_file)"
+	[ -f "$f" ] || return 0
+	sed -n "s/^EXCEPT_SRC6='{ \(.*\) }'$/\1/p" "$f" | tr ',' '\n' | tr -d ' \t' | sed '/^$/d' | sort -u
+}
+
+_excl_v6_ok() {
+	case "$1" in *:*) ;; *) return 1 ;; esac
+	printf '%s' "$1" | grep -qE '^[0-9A-Fa-f:]+$' || return 1
+	[ "$(printf '%s' "$1" | wc -c | tr -d ' ')" -le 45 ] || return 1
+	printf '%s' "$1" | awk '
+		function zmcnt(s, t, i, k) { k = 0; while ((i = index(s, t)) > 0) { k++; s = substr(s, i + 1) } return k }
+		{
+			a = $0
+			if (zmcnt(a, "::") > 1) exit 1
+			zk = (index(a, "::") > 0)
+			n = split(a, g, ":")
+			for (i = 1; i <= n; i++) {
+				if (g[i] == "") continue
+				if (length(g[i]) > 4 || g[i] !~ /^[0-9A-Fa-f]+$/) exit 1
+			}
+			if (!zk && n != 8) exit 1
+			if (zk && n > 9) exit 1
+			exit 0
+		}'
+}
+
+# mac → IPv6 из odhcpd. Строки: mac<TAB>ip6<TAB>имя. Пусто — IPv6 в сети не раздаётся.
+_zm_v6_map() {
+	local out="$1" raw="$JOBS_DIR/excl_v6_raw"
+	: > "$out" 2>/dev/null || return 0
+	command -v ubus >/dev/null 2>&1 || return 0
+	ubus call dhcp ipv6leases 2>/dev/null > "$raw" || { rm -f "$raw"; return 0; }
+	if [ -s "$raw" ]; then
+		# odhcpd отдаёт аренды как {"duid":…,"hostname":…,"ipv6-addr":[{"address":…}]} — полей mac/ipv6
+		# у него нет. MAC достаём из DUID-LLT (00010001+время+mac) и DUID-LL (00030001+mac).
+		awk '
+			BEGIN { RS = "\001" }
+			{
+				s = $0; gsub(/[\r\n\t]/, " ", s)
+				n = split(s, L, /"duid"[ ]*:[ ]*"/)
+				for (k = 2; k <= n; k++) {
+					c = L[k]; duid = tolower(substr(c, 1, index(c, "\"") - 1)); mac = "-"; host = ""
+					if (substr(duid, 1, 8) == "00010001" && length(duid) >= 28) mac = substr(duid, 17, 12)
+					else if (substr(duid, 1, 8) == "00030001" && length(duid) >= 20) mac = substr(duid, 9, 12)
+					if (mac != "-" && mac ~ /^[0-9a-f]+$/) mac = substr(mac, 1, 2) ":" substr(mac, 3, 2) ":" substr(mac, 5, 2) ":" substr(mac, 7, 2) ":" substr(mac, 9, 2) ":" substr(mac, 11, 2)
+					else mac = "-"
+					if (match(c, /"hostname"[ ]*:[ ]*"[^"]*"/)) { t = substr(c, RSTART, RLENGTH); sub(/^"hostname"[ ]*:[ ]*"/, "", t); sub(/"$/, "", t); host = t }
+					if (!match(c, /"ipv6-addr"[ ]*:[ ]*\[[^]]*\]/)) continue
+					a = substr(c, RSTART, RLENGTH)
+					while (match(a, /"address"[ ]*:[ ]*"[^"]*"/)) {
+						t = substr(a, RSTART, RLENGTH); a = substr(a, RSTART + RLENGTH)
+						sub(/^"address"[ ]*:[ ]*"/, "", t); sub(/"$/, "", t); t = tolower(t)
+						if (t != "" && t !~ /^fe80:/) print mac "\t" t "\t" host
+					}
+				}
+			}' "$raw" | sort -u > "$out"
+	fi
+	rm -f "$raw"
+	# SLAAC-адреса odhcpd не выдаёт в аренду — берём их из соседей IPv6 на LAN
+	if command -v ip >/dev/null 2>&1; then
+		local lan; lan=" $(_zm_lan_devs) "
+		ip -6 neigh show 2>/dev/null | awk -v L="$lan" '
+			{
+				a = $1; dev = ""; mac = ""
+				for (i = 2; i < NF; i++) { if ($i == "dev") dev = $(i + 1); if ($i == "lladdr") mac = tolower($(i + 1)) }
+				if (a ~ /^(fe80|ff[0-9a-f][0-9a-f]):/ || a == "::1" || mac == "" || $NF == "FAILED" || $NF == "INCOMPLETE") next
+				if (index(L, " " dev " ") == 0) next
+				print mac "\t" a "\t"
+			}' >> "$out" 2>/dev/null
+		sort -u -o "$out" "$out" 2>/dev/null
+	fi
+	return 0
+}
+
+# Все IPv6 устройства одной строкой через пробел (в JSON нельзя переводы строк).
+_zm_v6_of() {
+	[ -n "$2" ] && [ -s "$1" ] || return 0
+	awk -v m="$2" 'BEGIN { m = tolower(m) } { n = split($0, a, "\t"); if (n >= 2 && a[1] == m && !s[a[2]]++) o = o (o == "" ? "" : " ") a[2] } END { if (o != "") print o }' "$1"
+}
+
 _excl_write() {
-	local ips="$1" f
+	local ips="$1" ips6="$2" f formatted
 	f="$(_excl_file)"
 	mkdir -p "$(_excl_dir)"
-	if [ -n "$ips" ]; then
+	if [ -n "$ips" ] || [ -n "$ips6" ]; then
 		_excl_enable_custom
-		local formatted
-		formatted=$(printf '%s\n' "$ips" | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g')
 		{
-			echo "EXCEPT_SRC='{ $formatted }'"
-			echo "nft insert rule inet zapret postrouting_hook index 0 \\"
-			echo "  ip saddr \$EXCEPT_SRC meta mark set meta mark \\| 0x40000000"
+			if [ -n "$ips" ]; then
+				formatted=$(printf '%s\n' "$ips" | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g')
+				echo "EXCEPT_SRC='{ $formatted }'"
+				echo "nft insert rule inet zapret postrouting_hook index 0 \\"
+				echo "  ip saddr \$EXCEPT_SRC meta mark set meta mark \\| 0x40000000"
+			fi
+			if [ -n "$ips6" ]; then
+				formatted=$(printf '%s\n' "$ips6" | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g')
+				echo "EXCEPT_SRC6='{ $formatted }'"
+				echo "nft insert rule inet zapret postrouting_hook index 0 \\"
+				echo "  ip6 saddr \$EXCEPT_SRC6 meta mark set meta mark \\| 0x40000000"
+			fi
 		} > "$f"
 	else
 		: > "$f"
@@ -13198,9 +13428,15 @@ _excl_write() {
 
 exclusions_status() {
 	[ -f /etc/init.d/zapret ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
-	local current devjson="" first=1 ip name ts mac rest aip ahw aflags amac amask adev aname
+	local current current6 exf a6 devjson="" devjson6="" first=1 ip name name6 ts mac rest aip ahw aflags amac amask adev aname
+	local v6map="$JOBS_DIR/excl_v6_map"
 
 	current=$(_excl_current)
+	current6=$(_excl_current6)
+	exf="$JOBS_DIR/excl_cur.$$"
+	mkdir -p "$JOBS_DIR" 2>/dev/null
+	{ printf '%s\n' "$current"; printf '%s\n' "$current6"; } | sed '/^$/d' | sort -u > "$exf"
+	_zm_v6_map "$v6map"
 
 	if [ -f /tmp/dhcp.leases ]; then
 		while read -r ts mac ip name rest; do
@@ -13211,7 +13447,8 @@ exclusions_status() {
 			[ "$name" = "*" ] && name="Неизвестное устройство"
 			[ "$first" -eq 1 ] || devjson="$devjson,"
 			first=0
-			devjson="$devjson{\"ip\":\"$ip\",\"name\":\"$(esc "$name")\",\"excluded\":$(printf '%s\n' "$current" | grep -qx "$ip" && echo true || echo false)}"
+			a6="$(_zm_v6_of "$v6map" "$mac")"
+			devjson="$devjson{\"ip\":\"$ip\",\"ip6\":\"$a6\",\"name\":\"$(esc "$name")\",\"excluded\":$(_excl_flag "$ip" "$a6" "$exf")}"
 		done < /tmp/dhcp.leases
 	fi
 
@@ -13235,16 +13472,17 @@ exclusions_status() {
 			[ "$aname" = "$amac" ] && aname=""
 			ip2="$(_zm_dname "$amac")" && aname="$ip2"
 			[ -n "$aname" ] || aname="Неизвестное устройство"
-			printf '%s|%s\n' "$aip" "$aname" >> "$arp_tmp"
+			printf '%s|%s|%s\n' "$aip" "$aname" "$amac" >> "$arp_tmp"
 		done
 		rm -f "$arp_tmp.log"
 	fi
 	if [ -f "$arp_tmp" ]; then
-		while IFS='|' read -r aip aname; do
+		while IFS='|' read -r aip aname amac; do
 			[ -z "$aip" ] && continue
 			[ "$first" -eq 1 ] || devjson="$devjson,"
 			first=0
-			devjson="$devjson{\"ip\":\"$aip\",\"name\":\"$(esc "$aname")\",\"excluded\":$(printf '%s\n' "$current" | grep -qx "$aip" && echo true || echo false)}"
+			a6="$(_zm_v6_of "$v6map" "$amac")"
+			devjson="$devjson{\"ip\":\"$aip\",\"ip6\":\"$a6\",\"name\":\"$(esc "$aname")\",\"excluded\":$(_excl_flag "$aip" "$a6" "$exf")}"
 		done < "$arp_tmp"
 		rm -f "$arp_tmp"
 	fi
@@ -13255,25 +13493,50 @@ exclusions_status() {
 		printf '%s' "$devjson" | grep -q "\"ip\":\"$ip2\"" && continue
 		[ "$first" -eq 1 ] || devjson="$devjson,"
 		first=0
-		devjson="$devjson{\"ip\":\"$ip2\",\"name\":\"Устройство offline\",\"excluded\":true}"
+		devjson="$devjson{\"ip\":\"$ip2\",\"ip6\":\"\",\"name\":\"Устройство offline\",\"excluded\":true}"
 	done
 
-	printf '{"devices":[%s]}\n' "$devjson"
+	# IPv6, которого нет у известных IPv4-устройств (и осиротевшие записи исключений)
+	local ip6v
+	for ip6v in $current6; do
+		[ -z "$ip6v" ] && continue
+		printf '%s' "$devjson$devjson6" | grep -qE "\"ip6\":\"([^\"]* )?$ip6v( [^\"]*)?\"" && continue
+		[ -z "$devjson6" ] || devjson6="$devjson6,"
+		name6="$(awk -v m="$ip6v" 'BEGIN { m = tolower(m) } { n = split($0, a, "\t"); if (n >= 2 && tolower(a[2]) == m && a[3] != "") { print a[3]; exit } }' "$v6map" 2>/dev/null)"
+		devjson6="$devjson6{\"ip6\":\"$ip6v\",\"name\":\"$(esc "${name6:-IPv6-адрес}")\",\"excluded\":true}"
+	done
+	rm -f "$exf"
+
+	printf '{"devices":[%s],"devices6":[%s]}\n' "$devjson" "$devjson6"
+}
+
+_excl_flag() {
+	local a
+	for a in $1 $2; do
+		[ -n "$a" ] || continue
+		[ -f "$3" ] && grep -qxF "$a" "$3" && { echo true; return 0; }
+	done
+	echo false
 }
 
 exclusions_set() {
-	local ips="" ip bad=""
+	local ips="" ips6="" ip bad="" cur6
 	[ -f /etc/init.d/zapret ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	for ip in $(printf '%s' "$1" | tr ',;\r\n\t' '     '); do
 		if _zm_re "$ip" '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' && printf '%s' "$ip" | awk -F. '$1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 { ok = 1 } END { exit !ok }'; then
 			ips="$ips$ip
 "
+		elif _excl_v6_ok "$ip"; then
+			ips6="$ips6$ip
+"
 		else bad="$ip"; break; fi
 	done
-	[ -z "$bad" ] || { printf '{"error":"%s"}\n' "$(esc "«$bad» — не IPv4-адрес, например 192.168.1.100")"; return 1; }
+	[ -z "$bad" ] || { printf '{"error":"%s"}\n' "$(esc "«$bad» — не IPv4- и не IPv6-адрес, например 192.168.1.100 или 2a02:1234:5678::100")"; return 1; }
 	ips="$(printf '%s' "$ips" | grep -v '^$' | sort -u)"
-	if [ "$ips" = "$(_excl_current)" ]; then printf '{"ok":true,"changed":false}\n'; return 0; fi
-	_excl_write "$ips"
+	ips6="$(printf '%s' "$ips6" | grep -v '^$' | sort -u)"
+	cur6="$(_excl_current6)"
+	if [ "$ips" = "$(_excl_current)" ] && [ "$ips6" = "$cur6" ]; then printf '{"ok":true,"changed":false}\n'; return 0; fi
+	_excl_write "$ips" "$ips6"
 	zapret_restart
 	logger -t zapret-manager "Zapret: исключения устройств обновлены — устройств: $(printf '%s\n' "$ips" | grep -c .)"
 	printf '{"ok":true,"changed":true}\n'
@@ -14679,18 +14942,26 @@ _fk_listsvia_patch() {
 _fk_subvia_patch() {
 	local f=/usr/bin/netshift tmp
 	[ -f "$f" ] || return 0
-	grep -q '^# ZM_SUBVIA 1$' "$f" && return 0
-	[ "$(grep -c '^            if ! wait_for_subscription_connectivity "\$section" "\$url" "\$service_proxy_address" 6 5 5; then$' "$f")" = 1 ] || return 0
+	grep -q '^# ZM_SUBVIA 2$' "$f" && return 0
+	grep -qF '            if ! wait_for_subscription_connectivity "$section" "$url" "$service_proxy_address" 6 5 5; then' "$f" ||
+		grep -qF '            if [ -n "$service_proxy_address" ] && ! wait_for_subscription_connectivity "$section" "$url" "$service_proxy_address" 2 3 5; then' "$f" || return 0
 	tmp="$f.zm-subvia"
-	awk '
-		NR == 1 { print; print "# ZM_SUBVIA 1"; next }
-		$0 == "            if ! wait_for_subscription_connectivity \"$section\" \"$url\" \"$service_proxy_address\" 6 5 5; then" {
-			print "            if [ -n \"$service_proxy_address\" ] && ! wait_for_subscription_connectivity \"$section\" \"$url\" \"$service_proxy_address\" 2 3 5; then"
-			print "                echolog \"Subscription server is unavailable through the VPN, updating the subscription directly this time\" \"warn\""
-			print "                service_proxy_address=\"\""
-			print "            fi"
-			c++
+	awk -v a1='            if ! wait_for_subscription_connectivity "$section" "$url" "$service_proxy_address" 6 5 5; then' \
+		-v a2='            if [ -n "$service_proxy_address" ] && ! wait_for_subscription_connectivity "$section" "$url" "$service_proxy_address" 2 3 5; then' '
+		function zm_blk() {
+			print "            # ZM_SUBVIA: with the via-VPN option on the subscription is never downloaded directly"
+			print "            if [ -n \"$service_proxy_address\" ] && ! wait_for_subscription_connectivity \"$section\" \"$url\" \"$service_proxy_address\" 8 5 5; then"
+			print "                echolog \"Subscription server is unreachable through the VPN - the subscription was not updated, keeping the previous server list\" \"warn\""
+			print "                if [ \"$(uci -q get netshift.settings.download_lists_via_proxy)\" != \"1\" ]; then"
+			print "                    echolog \"Subscription server is unavailable through the VPN, updating the subscription directly this time\" \"warn\""
+			print "                    service_proxy_address=\"\""
+			print "                fi"
 		}
+		NR == 1 { print; print "# ZM_SUBVIA 2"; next }
+		/^# ZM_SUBVIA 1$/ { next }
+		$0 == a1 { zm_blk(); c++; next }
+		$0 == a2 { v1 = 2; zm_blk(); c++; next }
+		v1 > 0 { v1--; next }
 		{ print }
 		END { exit c == 1 ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
 	if sh -n "$tmp" && chmod 0755 "$tmp"; then
@@ -20584,7 +20855,11 @@ _do_install_zapret2_core() {
 
 	echo "==> Добавляем домены в исключения"
 	mkdir -p /opt/zapret2/ipset
-	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL"
+	if [ "$upd" = 0 ]; then
+		_zm_fetch "$EXCLUDE_URL" /opt/zapret2/ipset/zapret_hosts_user_exclude.txt 60 || echo "!! Не удалось загрузить zapret_hosts_user_exclude.txt"
+	else
+		_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL"
+	fi
 
 	echo "==> Настраиваем стратегии"
 	mkdir -p /opt/zapret2/init.d/openwrt/custom.d
@@ -20610,8 +20885,8 @@ _do_install_zapret2_core() {
 	/etc/init.d/zapret2 restart >/dev/null 2>&1
 	if [ "$boot" != 0 ]; then
 		local zi=0
-		while [ "$zi" -lt 8 ]; do /etc/init.d/zapret2 status >/dev/null 2>&1 && break; sleep 1; zi=$((zi + 1)); done
-		if /etc/init.d/zapret2 status >/dev/null 2>&1; then echo "   ✓ Zapret2 перезапущен"
+		while [ "$zi" -lt 8 ]; do _z2_run && break; sleep 1; zi=$((zi + 1)); done
+		if _z2_run; then echo "   ✓ Zapret2 перезапущен"
 		else echo "!! Zapret2 не запустился — проверьте /etc/config/zapret2"; fi
 	fi
 
@@ -20657,7 +20932,7 @@ _z2c_valid() {
 	return $rc
 }
 
-_z2c_up() { /etc/init.d/zapret2 status >/dev/null 2>&1; }
+_z2c_up() { _z2_run; }
 
 _z2c_apply() {
 	local i=0
@@ -21030,16 +21305,16 @@ zapret2_action() {
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
 		start)
 			/etc/init.d/zapret2 start >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do /etc/init.d/zapret2 status >/dev/null 2>&1 && break; sleep 1; done
+			for p in 1 2 3 4 5 6; do _z2_run && break; sleep 1; done
 			status ;;
 		stop)
 			/etc/init.d/zapret2 stop >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do /etc/init.d/zapret2 status >/dev/null 2>&1 || break; sleep 1; done
+			for p in 1 2 3 4 5 6; do _z2_run || break; sleep 1; done
 			status ;;
 		restart)
 			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
 			/etc/init.d/zapret2 restart >/dev/null 2>&1
-			for p in 1 2 3 4 5; do /etc/init.d/zapret2 status >/dev/null 2>&1 && break; sleep 1; done
+			for p in 1 2 3 4 5; do _z2_run && break; sleep 1; done
 			status ;;
 		boot_on|boot_off) _zp_boot_set zapret2 Zapret2 "$action" ;;
 		*) echo '{"error":"неизвестное действие"}' ;;
@@ -21297,8 +21572,15 @@ do_flowseal_download() {
 	command -v unzip >/dev/null 2>&1 || $INSTALL unzip >&2
 
 	rm -f "$zip"
-	if ! _zm_fetch "$FLOWSEAL_ZIP" "$zip" 180 || ! unzip -tq "$zip" >/dev/null 2>&1; then
-		echo "ОШИБКА: архив Flowseal не скачался — ${ZM_FETCH_ERR:-архив пришёл повреждённым}. Проверьте соединение с GitHub"
+	local _fsu _ferr=""
+	for _fsu in "$FLOWSEAL_ZIP" "$FLOWSEAL_ZIP_ALT"; do
+		[ -n "$_fsu" ] || continue
+		rm -f "$zip"
+		if _zm_fetch "$_fsu" "$zip" 180 && [ -s "$zip" ] && unzip -tq "$zip" >/dev/null 2>&1; then _ferr=""; break; fi
+		_ferr="${ZM_FETCH_ERR:-архив пришёл повреждённым}"
+	done
+	if [ -n "$_ferr" ] || [ ! -s "$zip" ]; then
+		echo "ОШИБКА: архив стратегий не скачался — ${_ferr:-архив пришёл повреждённым}. Проверьте соединение с GitHub"
 		rm -f "$out" "$zip"
 		[ -s "$dst" ] && echo "   · Остался прежний список Flowseal — его стратегии можно выбирать"
 		return 1
@@ -21307,7 +21589,9 @@ do_flowseal_download() {
 	echo "   ✓ Архив скачан и проверен: $(_zm_size_txt "$(wc -c < "$zip" | tr -d ' ')")"
 
 	mkdir -p "$tmp"; unzip -oq "$zip" -d "$tmp" || { echo "ОШИБКА распаковки"; rm -rf "$out" "$zip" "$tmp"; return 1; }
-	local base="$tmp/zapret-discord-youtube-main"
+	# Архив приходит без вложенной папки — .bat лежат в корне; старый вариант с папкой тоже поддерживаем
+	local base="$tmp"
+	[ -d "$tmp/zapret-discord-youtube-main" ] && base="$tmp/zapret-discord-youtube-main"
 
 	echo "==> Разбираем .bat-стратегии"
 	find "$base" -type f -name 'general*.bat' ! -name 'general (ALT5).bat' | while read -r F; do
@@ -21344,11 +21628,16 @@ do_flowseal_download() {
 	left=$(grep -oE '%[A-Za-z_]+%' "$out" | sort -u | tr '\n' ' ')
 	[ -n "$left" ] && echo "!! В стратегиях остались неизвестные плейсхолдеры: $left"
 
-	if [ -d /opt/zapret ]; then
-		echo "==> Добавляем fake-файлы из архива Flowseal"
+	local fbd="$base/bin"
+	[ -d "$fbd" ] || fbd="$tmp/bin"
+	# В нынешнем архиве Flowseal папки bin/ нет — .bat и .bin лежат в корне, поэтому ищем ещё и рядом с распаковкой
+	[ -d "$fbd" ] || fbd="$base"
+	if [ -d /opt/zapret ] && [ -d "$fbd" ]; then
+		local fbn=0
+		fbn=$(find "$fbd" -maxdepth 2 -type f -name '*.bin' ! -name 'ACTIVE_*' 2>/dev/null | wc -l | tr -d ' ')
+		[ "${fbn:-0}" -gt 0 ] && echo "==> Добавляем fake-файлы из архива Flowseal ($fbn)"
 		mkdir -p /opt/zapret/files/fake
-		local fb fn
-		for fb in "$base"/bin/*.bin; do
+		find "$fbd" -maxdepth 2 -type f -name '*.bin' 2>/dev/null | while IFS= read -r fb; do
 			[ -s "$fb" ] || continue
 			fn=$(basename "$fb")
 			case "$fn" in ACTIVE_*) continue ;; esac
@@ -28889,6 +29178,10 @@ _stl_fo_take() {
 		e="${taken#*|$x@}"; e="${e%%|*}"
 		o="${e#*^}"
 		[ "${o#*^}" = "$out" ] && continue
+		# Владелец списка мог остаться без рабочего выхода (подписка пустая, туннель
+		# не поднялся). Список тогда фактически свободен: строить отказоустойчивую
+		# цепочку через мёртвый выход нельзя — ядро отклонит спеку целиком.
+		case "$outs" in *"\"${o#*^}\":{"*) ;; *) continue ;; esac
 		FO_OWNER="${e%%^*}"
 		case " $fob " in *" $o^$out "*) ;; *) fob="$fob${fob:+ }$o^$out" ;; esac
 	done
@@ -28899,9 +29192,13 @@ _stl_fo_apply() {
 	[ -n "$fob" ] || return 0
 	for own in $(printf '%s\n' $fob | cut -d'^' -f1 | awk '!s[$0]++'); do
 		oo="$(printf '%s\n' $fob | awk -F'^' -v k="$own" '$1 == k { print $2; exit }')"
+		# Лидер цепочки обязан существовать в спеке, иначе правило с таким выходом
+		# всё равно будет отброшено, а группа останется висеть с мёртвым участником.
+		case "$outs" in *"\"$oo\":{"*) ;; *) continue ;; esac
 		mem="\"$oo\""
 		for b in $(printf '%s\n' $fob | awk -F'^' -v k="$own" '$1 == k { print $3 }'); do
-			case ",$mem," in *",\"$b\","*) ;; *) mem="$mem,\"$b\"" ;; esac
+			case ",$mem," in *",\"$b\","*) continue ;; esac
+			case "$outs" in *"\"$b\":{"*) mem="$mem,\"$b\"" ;; esac
 		done
 		case "$mem" in *,*) ;; *) continue ;; esac
 		k="$(printf '%s\n' $gl | awk -F'=' -v m="$mem" '$2 == m { print $1; exit }')"
@@ -28922,7 +29219,7 @@ _stl_rule() {
 	local x w IFS0="$IFS" FO_OWNER=""
 	if [ -n "$taken" ]; then
 		x="$(printf '%s' "$srs,$dom,$pfx" | tr ',' '\n' | grep -m1 .)"
-		[ -z "$sfm$sfa" ] && [ -z "$ZM_STL_NOFO" ] && _stl_fo_take "$srs,$dom,$pfx"
+		[ -z "$sfm$sfa$sam$saa" ] && [ -z "$ZM_STL_NOFO" ] && _stl_fo_take "$srs,$dom,$pfx"
 		srs="$(_stl_untaken "$srs")"; dom="$(_stl_untaken "$dom")"; pfx="$(_stl_untaken "$pfx")"
 		if [ -z "$srs$dom$pfx" ]; then
 			w="${taken#*|$x@}"; w="${w%%|*}"; w="${w%%^*}"
@@ -28933,9 +29230,13 @@ _stl_rule() {
 			return 0
 		fi
 	fi
-	if [ -z "$sfm$sfa" ]; then
+	if [ -z "$sfm$sfa$sam$saa" ]; then
 		IFS=,
-		for x in $srs $dom $pfx; do [ -n "$x" ] && taken="${taken:-|}$x@${sec:-main}^$lid^$out|"; done
+		# Список считается занятым только у секции с реально описанным выходом:
+		# «мёртвая» секция не должна отнимать список у рабочей и глушить сервис.
+		case "$outs" in
+			*"\"$out\":{"*) for x in $srs $dom $pfx; do [ -n "$x" ] && taken="${taken:-|}$x@${sec:-main}^$lid^$out|"; done ;;
+		esac
 		IFS="$IFS0"
 	fi
 	body=""
@@ -28952,6 +29253,11 @@ _stl_rule() {
 	if [ -n "$sfm$sfa" ]; then
 		[ -n "$sfm" ] && r="{\"name\":$(_stl_js "$(_stl_ident "${lid}~m")"),\"for\":[$sfm],\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
 		[ -n "$sfa" ] && r="$r${r:+,}{\"name\":$(_stl_js "$(_stl_ident "${lid}~a")"),\"for\":[$sfa],\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
+	elif [ -n "$sam$saa" ]; then
+		# Секция с устройствами «весь трафик»: её сервисы привязаны к тем же устройствам,
+		# иначе список уезжает на всех, кому эта секция не назначена.
+		[ -n "$sam" ] && r="{\"name\":$(_stl_js "$(_stl_ident "${lid}~m")"),\"for\":[$sam],\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
+		[ -n "$saa" ] && r="$r${r:+,}{\"name\":$(_stl_js "$(_stl_ident "${lid}~a")"),\"for\":[$saa],\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
 	else
 		r="{\"name\":$(_stl_js "$lab"),\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
 	fi
@@ -29050,7 +29356,7 @@ _stl_overs() {
 _stl_spec() {
 	local tab k a b c d m lists="" rules="" outs="" lan="" lid="" lab="" srs="" dom="" pfx=""
 	local clients="" drules="" cid dout byp="" xd="" xp="" xc="" xr="" x="" dnsj="" dnsn="" dnt=""
-	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob=""
+	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob=""
 	tab="$(printf '\t')"
 	mkdir -p "$STL_TMP"
 	while IFS="$tab" read -r k a b c; do
@@ -29097,14 +29403,22 @@ _stl_spec() {
 			vpn) [ "$main" = vpn ] && { t="$(_stl_vpn_outs "$mf" "$a")"; [ -n "$t" ] && outs="$t${outs:+,}$outs"; } ;;
 			sec)
 				_stl_rule; lid=""; srs=""; dom=""; pfx=""; cu=""; svn=""
-				sec="$a"; out=""; dnt="${a#s}"; sfm=""; sfa=""
+				sec="$a"; out=""; dnt="${a#s}"; sfm=""; sfa=""; sam=""; saa=""; sall=""
 				if [ "$a" = main ]; then out="$mout"; sec=""; else
 					for t in $so; do [ "${t%%:*}" = "$a" ] && out="${t#*:}"; done
 				fi
 				[ -n "$out" ] || continue
 				if [ "$out" = "$mout" ]; then dnt=""; elif [ "$out" = "$STL_WARP_OUT" ]; then dnt=w; fi
 				while IFS="$tab" read -r u d m x; do
-					[ "$u" = sdev ] && [ "$d" = "$a" ] && [ "$m" = only ] || continue
+					[ "$u" = sdev ] && [ "$d" = "$a" ] || continue
+					if [ "$m" = all ]; then
+						[ -n "$x" ] || continue
+						sall=1
+						_stl_client "$x"
+						case "$x" in *:*) sam="$sam${sam:+,}\"$STL_CID\"" ;; *) saa="$saa${saa:+,}\"$STL_CID\"" ;; esac
+						continue
+					fi
+					[ "$m" = only ] || continue
 					_stl_client "$x"
 					case "$x" in *:*) sfm="$sfm${sfm:+,}\"$STL_CID\"" ;; *) sfa="$sfa${sfa:+,}\"$STL_CID\"" ;; esac
 				done < "$mf"
@@ -29126,6 +29440,7 @@ _stl_spec() {
 			sdev)
 				[ "$b" = all ] || continue
 				dout=""; for t in $so; do [ "${t%%:*}" = "$a" ] && dout="${t#*:}"; done
+				[ -n "$dout" ] || { [ "$a" = main ] && dout="$mout"; }
 				[ -n "$dout" ] || continue
 				case " $dvs " in *" $c "*) continue ;; esac
 				dvs="$dvs $c"
@@ -29154,6 +29469,46 @@ _stl_spec() {
 	[ -n "$byp" ] && outs="$outs${outs:+,}\"$ST_DIRECT_OUT\":{\"kind\":\"direct\"}"
 	[ -n "$drules" ] && [ -n "$rules" ] && drules="$drules,"
 	rules="$drules$rules"
+	# Страховка: правило, указывающее на несуществующий выход, ядро отвергает вместе со всей
+	# спекой (Steer встаёт целиком). Такие правила выбрасываем поштучно.
+	if [ -n "$rules" ]; then
+		: > "$STL_TMP/drop.$$"
+		rules="$(printf '%s' "$rules" | awk -v o="$outs" -v D="$STL_TMP/drop.$$" '
+		{
+			# Режем по литералу "},{" через index(): в busybox awk (OpenWrt) третий
+			# аргумент split() — регулярка, и "},{" там не компилируется
+			# («bad regex»), из-за чего список правил выходил пустым.
+			n = 0; s = $0; sep = "},{"
+			while ((k = index(s, sep)) > 0) { p[++n] = substr(s, 1, k - 1); s = substr(s, k + 3) }
+			p[++n] = s
+			r = ""
+			for (i = 1; i <= n; i++) {
+				if (match(p[i], /"out":"[^"]*"/)) {
+					name = substr(p[i], RSTART + 7, RLENGTH - 8)
+					if (index(o, "\"" name "\":{") == 0) { print name > D; continue }
+				}
+				r = r (r == "" ? "" : "},{") p[i]
+			}
+			# Склейка после split("},{") теряет краевые скобки: восстанавливаем их,
+			# иначе при отбросе хвостовых правил JSON ломается (нет закрывающей "фигурной").
+			if (r != "") {
+				if (substr(r, 1, 1) != "{") r = "{" r
+				if (substr(r, length(r), 1) != "}") r = r "}"
+			}
+			printf "%s", r
+		}')"
+		if [ -s "$STL_TMP/drop.$$" ]; then
+			# Выходы, которых нет в спеке (подписка без рабочих узлов, интерфейс не задан):
+			# говорим об этом один раз и убираем их DNS — он тоже ссылается на выход.
+			for t in $(sort -u "$STL_TMP/drop.$$"); do
+				[ -z "$STL_DUP_SAID" ] && echo "   · правила с выходом «$t» пропущены — у него сейчас нет рабочего подключения" >&2
+				u=""; for d in $dnsn; do [ "${d#*:}" = "$t" ] || u="$u $d"; done; dnsn="${u# }"
+			done
+		fi
+		rm -f "$STL_TMP/drop.$$"
+		# После отсева ничего не осталось — применять нечего: пустую спеку ядру не отдаём.
+		[ -n "$rules" ] || return 2
+	fi
 	[ -n "$clients" ] && clients="\"clients\":{$clients},"
 	if [ -n "$dnsn" ]; then
 		dnsj=""
@@ -29208,13 +29563,19 @@ stl_apply() {
 	x="$(stl_version)"; _stl_ver_ok "$x" && ! _st_ver_lt "$x" 2.1.0 && tqok=1
 	mkdir -p "$STL_ETC" "$STL_TMP"
 	rm -f "$ST_DIR/nofam"
-	_stl_spec "$1" > "$new" || { rm -f "$new"; echo "ОШИБКА: в настройке нет ни одного списка"; return 1; }
+	_stl_spec "$1" > "$new"; x=$?
+	if [ "$x" != 0 ]; then
+		rm -f "$new"
+		if [ "$x" = 2 ]; then echo "ОШИБКА: ни у одного правила нет рабочего выхода — проверьте подписку, WARP или интерфейс на вкладке «Подключение»"
+		else echo "ОШИБКА: в настройке нет ни одного списка"; fi
+		return 1
+	fi
 	_stl_say "Проверяем правила: $(grep -o '"out":' "$new" | wc -l | tr -d ' ')"
 	err="$(_stl_check "$new")" && ck=1
 	while [ "$ck" = 0 ] && [ "$i" -lt 8 ]; do
 		i=$((i + 1))
 		x=""; [ -z "$plg" ] && stl_v2 && ! _st_ver_lt "$(stl_version)" 2.1.0 &&
-			x="$(printf '%s\n' "$err" | sed -n 's/.*нужен плагин \([a-z0-9_-]*\).*/\1/p; s/.*требует пакет steer-\([a-z0-9_-]*\).*/\1/p' | grep -E '^(vless|hysteria2|proxy)$' | awk '!s[$0]++' | tr '\n' ' ')"
+			x="$(printf '%s\n' "$err" | sed -n 's/.*нужен плагин \([a-z0-9_-]*\).*/\1/p; s/.*требует пакет steer-\([a-z0-9_-]*\).*/\1/p' | grep -E '^(vless|hysteria2|proxy|xsteer|obfs|tgws|warpbox|awg)$' | awk '!s[$0]++' | tr '\n' ' ')"
 		if [ -n "$(echo $x)" ]; then
 			plg=1
 			_stl_say "Ядро steer не нашло плагины протоколов: $(echo $x | sed 's/ /, /g') — ставим"
@@ -30620,22 +30981,43 @@ _st_via_say() {
 	echo "$1" >&2
 }
 
+# Скачался ли именно файл списка. Пустой ответ и HTML-страница — это не список:
+# так провайдер или точка доступа отдаёт заглушку вместо файла, и записывать её как
+# список нельзя (иначе правила соберутся из мусора и отладка потом ничего не объяснит).
+_st_dl_ok() {
+	local h
+	[ -s "$1" ] || return 1
+	h="$(head -c 64 "$1" 2>/dev/null | tr -d ' \t\r\n' | cut -c1)"
+	[ "$h" != "<" ]
+}
+
 _st_fetch() {
-	local tried=""
+	local tried="" bad=""
 	if [ -f "$ST_DIR/lists.via" ]; then
 		if _st_via_dev; then
 			_st_via_say "   · Списки сервисов качаем через ${ST_VIA_C#*|}"
 			tried=1
-			curl -fsSL --interface "$ST_VIA_D" --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null && [ -s "$2" ] && return 0
-			_st_via_say "   · Через ${ST_VIA_C#*|} не скачалось — качаем напрямую"
+			if curl -fsSL --interface "$ST_VIA_D" --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null; then
+				_st_dl_ok "$2" && return 0
+				bad=1
+				rm -f "$2"
+			fi
+			_st_via_say "   · Через ${ST_VIA_C#*|} не скачалось$([ -n "$bad" ] && echo ' (вместо файла пришла страница — похоже, подменяет провайдер)') — качаем напрямую"
 		else
 			_st_via_say "   · Подключение Steer сейчас не работает — списки сервисов качаем напрямую"
 		fi
 	fi
-	curl -fsSL --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null && [ -s "$2" ] && return 0
-	[ -z "$tried" ] || return 1
-	_st_via_dev || return 1
-	curl -fsSL --interface "$ST_VIA_D" --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null && [ -s "$2" ]
+	if curl -fsSL --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null; then
+		_st_dl_ok "$2" && return 0
+		rm -f "$2"
+	fi
+	[ -z "$tried" ] || { rm -f "$2"; return 1; }
+	_st_via_dev || { rm -f "$2"; return 1; }
+	if curl -fsSL --interface "$ST_VIA_D" --connect-timeout 6 --max-time 60 -o "$2" "$1" 2>/dev/null; then
+		_st_dl_ok "$2" && return 0
+	fi
+	rm -f "$2"
+	return 1
 }
 
 _st_b4_raw() {
@@ -32706,13 +33088,17 @@ steer_status() {
 	if [ "$vup" = true ] && [ "$vexit" = vpn ] && [ "$off" = false ]; then
 		_st_vpn_live; case $? in 0) vlive=true ;; 1) vlive=false ;; esac
 	fi
-	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","nopq":{"mode":"%s","auto":"%s","on":%s}}\n' \
+	# Почему последняя попытка обновить подписку через VPN не удалась (для карточки подписки)
+	local svwhy="" svage=null
+	# причина неудачи «через VPN» больше не нужна: опции нет
+	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s}}\n' \
 		"$running" "$(esc "$phase")" "$(esc "$blk")" "$installed" "$off" "$(esc "$ver")" "$run" "${chans:-0}" "$warp_up" "$(esc "$colo")" \
 		"$(esc "$host")" "$(esc "$port")" "$age" "${rx:-0}" "${tx:-0}" "$(_st_cron_get)" "$dns" "$doh" "$(_doh_force_mode)" \
-		"$vexit" "$vup" "$vlive" "$vsub" "$(esc "$(_st_sub_label)")" "$(esc "$latest")" "$ext" "$won" "$(_st_warp_modename)" "$(esc "$(_st_ext_if)")" "$(_st_warp_pick)" "$(_st_onfail)" "$(_st_own_saved && echo true || echo false)" "$(_st_tunnels_json)" "$active" "$(_st_cat_json)" "$(_st_wfix_json)" "$([ -f "$ST_DIR/lists.via" ] && echo true || echo false)" "$([ -f "$ST_SUB_VIA" ] && echo true || echo false)" "$(_st_lists_json)" "$failed" "$wfail" "$(_hosts_extra)" "$(_st_dnsmode)" "$(_st_realip)" "$(_st_cttl)" "$(_st_torrent)" "$(_st_quic)" "$(_st_devs_json)" "$svc" "$(esc "$(_st_sec_name main)")" "$(_st_sec_off main && echo true || echo false)" "$(esc "$(cat "$ST_DIR/exit" 2>/dev/null)")" "$mtun" "$(_st_sec_over main)" "$(_st_order_json)" "$ST_SEC_MAX" "$ST_SEC_VPN_MAX" "$(_st_secs_json)" \
+		"$vexit" "$vup" "$vlive" "$vsub" "$(esc "$(_st_sub_label)")" "$(esc "$latest")" "$ext" "$won" "$(_st_warp_modename)" "$(esc "$(_st_ext_if)")" "$(_st_warp_pick)" "$(_st_onfail)" "$(_st_own_saved && echo true || echo false)" "$(_st_tunnels_json)" "$active" "$(_st_cat_json)" "$(_st_wfix_json)" "$([ -f "$ST_DIR/lists.via" ] && echo true || echo false)" false "$(esc "$svwhy")" "$svage" "$(_st_lists_json)" "$failed" "$wfail" "$(_hosts_extra)" "$(_st_dnsmode)" "$(_st_realip)" "$(_st_cttl)" "$(_st_torrent)" "$(_st_quic)" "$(_st_devs_json)" "$svc" "$(esc "$(_st_sec_name main)")" "$(_st_sec_off main && echo true || echo false)" "$(esc "$(cat "$ST_DIR/exit" 2>/dev/null)")" "$mtun" "$(_st_sec_over main)" "$(_st_order_json)" "$ST_SEC_MAX" "$ST_SEC_VPN_MAX" "$(_st_secs_json)" \
 		"$(_st_owns "pkg kmod-amneziawg" || _st_owns "pkg amneziawg-tools" && echo true || echo false)" \
 		"$(uci -q -X show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | grep -cvE '^zmwarp[0-9]*$')" \
 		"$(_st_xsets_json)" "$(esc "$pin")" "$(esc "$newest")" "$STL_LEGACY" \
+		"$([ "$vexit" = vpn ] && [ "$vsub" = true ] && _st_sec_with main _st_sec_vpn_json || echo null)" \
 		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)"
 }
 
@@ -33441,12 +33827,12 @@ _st_autogrp_sync() {
 	mkdir -p "$ST_RUN" "$ST_VDIR"
 	: > "$ST_SUB_GRPS.chk"; : > "$ST_SUB_GRPS.v2"
 	[ -f "$ST_SUB_GRPS.all" ] || : > "$ST_SUB_GRPS.all"
-	dv=""; vm=""
+	dv=""; vm=""; ST_SUB_VPN_WHY=""; ST_SUB_RT_WHY=""
 	if [ -f "$ST_SUB_VIA" ]; then
-		dv="$(_st_sub_vpn_dev 2>/dev/null)" && _st_sub_route_on "$dv" "$u" && vm=1 || { [ -n "$quiet" ] || echo "   ! Не удалось направить группы АВТО через VPN (VPN не поднят или маршрут занят) — остались прежними"; return 1; }
+		_st_sub_vpn_dev && dv="$ST_SUB_VPN_DEV" && _st_sub_route_on "$dv" "$u" && vm=1 || { [ -n "$quiet" ] || echo "   ! Группы АВТО через VPN не обновились: $(_st_sub_via_err) — остались прежними"; return 1; }
 	fi
 	rm -f "$t"
-	curl -fsSL --compressed -m 25 --connect-timeout 10 --max-redirs 10 -b "" -A "Happ/1.0.0" ${ST_SUB_RESOLVE:+--resolve $ST_SUB_RESOLVE} -o "$t" "$u" 2>/dev/null || rm -f "$t"
+	curl ${vm:+-4} -fsSL --compressed -m 25 --connect-timeout 10 --max-redirs 10 -b "" ${vm:+--interface $dv} -A "Happ/1.0.0" ${ST_SUB_RESOLVE:+$ST_SUB_RESOLVE} -o "$t" "$u" 2>/dev/null || rm -f "$t"
 	[ -n "$vm" ] && _st_sub_route_off
 	if [ ! -s "$t" ]; then
 		rm -f "$t"
@@ -33730,6 +34116,7 @@ _st_sub_commit() {
 	mv -f "$ST_SUB.new" "$ST_SUB"
 	chmod 600 "$ST_SUB"
 	rm -f "$ST_SUB_NODES"
+	_st_sub_via_clear
 }
 
 _st_proto_names() {
@@ -33751,16 +34138,98 @@ _st_sub_check() {
 	return 1
 }
 
+# --- Устарело: опция «Обновлять подписку через VPN» убрана из панели.
+# Функции ниже (поиск устройства, ip rule/route в отдельную таблицу, curl --interface)
+# больше никем не вызываются — оставлены только чтобы не ломать старые сборки.
+
 _st_sub_vpn_dev() {
 	local d
-	d="$(_st_vpn_dev 2>/dev/null)" || return 1
-	[ -n "$d" ] && [ -d "/sys/class/net/$d" ] && ip -o link show dev "$d" 2>/dev/null | grep -q '[<,]UP[,>]' && ip -4 -o addr show dev "$d" 2>/dev/null | grep -q 'inet ' || return 1
-	echo "$d"
+	ST_SUB_VPN_WHY=""; ST_SUB_VPN_DEV=""
+	d="$(_st_vpn_dev 2>/dev/null)" || d=""
+	if [ -z "$d" ] || [ ! -d "/sys/class/net/$d" ]; then
+		for d in $STL_VPN_DEVS; do [ -n "$d" ] && [ -d "/sys/class/net/$d" ] && break; done
+		[ -n "$d" ] && [ -d "/sys/class/net/$d" ] || d=""
+	fi
+	[ -n "$d" ] || { ST_SUB_VPN_WHY="VPN раздела ${ST_SEC:-main} не поднят: нет туннельного интерфейса"; return 1; }
+	ip -o link show dev "$d" 2>/dev/null | grep -q '[<,]UP[,>]' || { ST_SUB_VPN_WHY="интерфейс $d выключен"; return 1; }
+	ip -4 -o addr show dev "$d" 2>/dev/null | grep -q 'inet ' || { ST_SUB_VPN_WHY="у интерфейса $d нет адреса IPv4"; return 1; }
+	ST_SUB_VPN_DEV="$d"
+	return 0
+}
+
+_st_sub_via_err() {
+	if [ -n "$ST_SUB_RT_WHY" ]; then printf '%s' "$ST_SUB_RT_WHY"
+	elif [ -n "$ST_SUB_VPN_WHY" ]; then printf '%s' "$ST_SUB_VPN_WHY"
+	else printf '%s' "VPN не поднят или маршрут занят"; fi
+}
+
+# Причина последней неудачи обновления подписки через VPN. Храним рядом с отметкой sub.via,
+# чтобы её видел не только журнал задания, но и карточка подписки: иначе человек, включивший
+# «Обновлять подписку через VPN», видит только застывший список без объяснения.
+_st_sub_via_note() {
+	local line
+	[ -n "$1" ] || return 0
+	mkdir -p "$ST_VDIR" 2>/dev/null
+	# причина всегда одной строкой: перенос строки ломает и чтение, и вывод в карточке
+	line="$(printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//')"
+	[ -n "$line" ] || return 0
+	{
+		printf '%s\n' "$(date +%s)"
+		printf '%s\n' "$line"
+	} > "$ST_SUB_VIA_ERR" 2>/dev/null
+	chmod 600 "$ST_SUB_VIA_ERR" 2>/dev/null
+	return 0
+}
+
+_st_sub_via_clear() { rm -f "$ST_SUB_VIA_ERR" 2>/dev/null; return 0; }
+
+# Читает заметку: ST_VIA_WHY — причина, ST_VIA_AGE — сколько секунд назад это было
+_st_sub_via_why() {
+	local t r n
+	ST_VIA_WHY=""; ST_VIA_AGE=""
+	[ -s "$ST_SUB_VIA_ERR" ] || return 1
+	t="$(sed -n '1p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
+	r="$(sed -n '2p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
+	r="$(printf '%s' "$r" | tr -d '\r')"
+	case "$t" in ''|*[!0-9]*) return 1 ;; esac
+	[ -n "$r" ] || return 1
+	n=$(( $(date +%s) - t ))
+	[ "$n" -ge 0 ] || n=0
+	ST_VIA_WHY="$r"; ST_VIA_AGE="$n"
+	return 0
+}
+
+_st_sub_host_ips() {
+	local h="$1" srv o ips a res=""
+	for srv in $2 ""; do
+		if [ -n "$srv" ]; then o="$(_zm_tmo 8 nslookup "$h" "$srv" 2>/dev/null)"
+		else o="$(_zm_tmo 8 nslookup "$h" 2>/dev/null)"; fi
+		ips="$(printf '%s\n' "$o" | awk '/^Name:/ { f = 1; next } f && /^Address/ { a = $0; sub(/^Address[ 0-9]*:[ \t]*/, "", a); sub(/[ \t#].*$/, "", a); if (a ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print a }')"
+		for a in $ips; do
+			case " $res " in *" $a "*) continue ;; esac
+			res="$res${res:+ }$a"
+		done
+	done
+	printf '%s' "$res"
+}
+
+_st_sub_route_ip() {
+	local a="$1" d="$2" src="$3" peer="$4"
+	if [ -n "$peer" ]; then
+		ip route replace "$a/32" via "$peer" dev "$d" src "$src" onlink table "$ST_SUB_RT" || return 1
+	else
+		ip route replace "$a/32" dev "$d" src "$src" table "$ST_SUB_RT" || return 1
+	fi
+	ip rule add pref "$ST_SUB_RT_PREF" to "$a/32" lookup "$ST_SUB_RT" || return 1
+	return 0
 }
 
 _st_sub_route_clean() {
 	while ip rule del pref "$ST_SUB_RT_PREF" >/dev/null 2>&1; do :; done
 	ip route flush table "$ST_SUB_RT" >/dev/null 2>&1
+	ST_SUB_RESOLVE=""
+	ST_SUB_RT_ALL=""
+	return 0
 }
 
 _st_sub_route_lock() {
@@ -33768,7 +34237,7 @@ _st_sub_route_lock() {
 	mkdir -p "$JOBS_DIR"
 	while ! mkdir "$ST_SUB_RT_LOCK" 2>/dev/null; do
 		if [ -n "$(find "$ST_SUB_RT_LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then rmdir "$ST_SUB_RT_LOCK" 2>/dev/null; continue; fi
-		i=$((i + 1)); [ "$i" -le 900 ] || return 1
+		i=$((i + 1)); [ "$i" -le 60 ] || return 1
 		sleep 1
 	done
 	return 0
@@ -33782,28 +34251,36 @@ _st_sub_route_off() {
 }
 
 _st_sub_route_on() {
-	local d="$1" u="$2" auth h port ip ips src peer first
+	local d="$1" u="$2" auth h port ips src peer a rst b dnss="1.1.1.1 8.8.8.8"
+	ST_SUB_RT_WHY=""
 	auth="${u#*://}"; auth="${auth%%/*}"
 	case "$u" in https://*) port=443 ;; *) port=80 ;; esac
 	case "$auth" in *:*) port="${auth##*:}"; h="${auth%%:*}" ;; *) h="$auth" ;; esac
-	case "$h" in ''|*[!0-9.]*) ips="$(nslookup "$h" 2>/dev/null | awk '/^Name:/ { f = 1; next } f && /^Address/ { a = $0; sub(/^Address[ 0-9]*:[ \t]*/, "", a); sub(/[ \t#].*$/, "", a); if (a ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print a }' | awk '!s[$0]++')" ;; *) ips="$h" ;; esac
-	[ -n "$ips" ] || return 1
+	[ -n "$h" ] || { ST_SUB_RT_WHY="в ссылке подписки нет адреса сервера"; return 1; }
 	src="$(ip -4 -o addr show dev "$d" 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')"
+	[ -n "$src" ] || { ST_SUB_RT_WHY="у интерфейса $d нет адреса IPv4"; return 1; }
 	peer="$(ip -4 -o addr show dev "$d" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "peer") { p = $(i + 1); sub(/\/.*/, "", p); print p; exit } }')"
-	[ -n "$src" ] || return 1
-	_st_sub_route_lock || return 1
+	_st_sub_route_lock || { ST_SUB_RT_WHY="маршрут занят другим обновлением подписки"; return 1; }
 	_st_sub_route_clean
-	for ip in $ips; do
-		if [ -n "$peer" ]; then
-			ip route replace "$ip/32" via "$peer" dev "$d" src "$src" onlink table "$ST_SUB_RT" || { _st_sub_route_off; return 1; }
-		else
-			ip route replace "$ip/32" dev "$d" src "$src" table "$ST_SUB_RT" || { _st_sub_route_off; return 1; }
-		fi
-		ip rule add pref "$ST_SUB_RT_PREF" to "$ip/32" lookup "$ST_SUB_RT" || { _st_sub_route_off; return 1; }
+	# Имя сервера подписки разрешаем через сам туннель: адреса публичных DNS известны заранее,
+	# их запросы уводим в VPN, чтобы ответ не подменял DNS провайдера
+	case "$h" in *[!0-9.]*)
+		command -v nslookup >/dev/null 2>&1 || { _st_sub_route_off; ST_SUB_RT_WHY="в системе нет nslookup — нечем узнать адрес сервера подписки"; return 1; }
+		for b in $dnss; do
+			_st_sub_route_ip "$b" "$d" "$src" "$peer" || { _st_sub_route_off; ST_SUB_RT_WHY="не удалось увести DNS в туннель $d"; return 1; }
+		done
+		ips="$(_st_sub_host_ips "$h" "$dnss")" ;;
+		*) ips="$h" ;; esac
+	[ -n "$ips" ] || { _st_sub_route_off; ST_SUB_RT_WHY="не удалось узнать адрес сервера подписки даже через VPN ($h)"; return 1; }
+	rst=""
+	for a in $ips; do
+		_st_sub_route_ip "$a" "$d" "$src" "$peer" || { _st_sub_route_off; ST_SUB_RT_WHY="не удалось направить $a в туннель $d"; return 1; }
+		case " $dnss " in *" $a "*) continue ;; esac
+		case "$h" in *[!0-9.]*) rst="$rst${rst:+ }--resolve $h:$port:$a" ;; esac
 	done
 	[ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && echo 2 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null
-	first="$(printf '%s\n' "$ips" | head -n1)"
-	ST_SUB_RESOLVE="$h:$port:$first"
+	ST_SUB_RESOLVE="$rst"
+	ST_SUB_RT_ALL=1
 	return 0
 }
 
@@ -33815,24 +34292,28 @@ _st_sub_happ_prep() {
 
 _st_sub_get_via() {
 	local c dv rc=1 u="$1"
-	c="$(_zm_bin curl)" || { echo "   · Через VPN подписку качать нечем (нет curl) — список не обновлён"; return 1; }
-	dv="$(_st_sub_vpn_dev)" || { echo "   ! VPN сейчас не поднят — подписку не обновили, остаётся прежний список"; return 1; }
-	_st_sub_route_on "$dv" "$u" || { echo "   ! Не удалось направить запрос подписки в VPN (маршрут занят или адрес сервера не узнан) — список не обновлён"; return 1; }
+	ST_SUB_VPN_WHY=""; ST_SUB_RT_WHY=""
+	c="$(_zm_bin curl)" || { _st_sub_via_note "в системе нет curl — качать нечем"; echo "   · Через VPN подписку качать нечем (нет curl) — список не обновлён"; return 1; }
+	_st_sub_vpn_dev || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! $(_st_sub_via_err) — подписку не обновили, остаётся прежний список"; return 1; }
+	dv="$ST_SUB_VPN_DEV"
+	_st_sub_route_on "$dv" "$u" || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! Не удалось направить запрос подписки в VPN ($(_st_sub_via_err)) — список не обновлён"; return 1; }
+	echo "   · Подписку качаем через VPN ($dv, раздел ${ST_SEC:-main})"
 	if [ -f "$ST_SUB_URL.happ" ]; then
 		_st_sub_happ_prep
-		echo "   · Подписку качаем как для Happ через VPN"
-		_st_sub_curl "$c" "" "$@" happ && rc=0
-		[ "$rc" = 0 ] || echo "   · Как для Happ подписка через VPN не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — пробуем как обычно"
+		_st_sub_curl "$c" "$dv" "$@" happ && rc=0
+		[ "$rc" = 0 ] || echo "   · Как для Happ через VPN не вышло${STL_SUB_ERR:+ ($STL_SUB_ERR)} — пробуем обычным клиентом, тоже через VPN"
 	fi
-	[ "$rc" = 0 ] || { _st_sub_curl "$c" "" "$@" && rc=0; }
+	if [ "$rc" != 0 ]; then _st_sub_curl "$c" "$dv" "$@" && rc=0; fi
 	_st_sub_route_off
-	[ "$rc" = 0 ] || echo "   ! Через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — прежний список остаётся"
+	if [ "$rc" != 0 ]; then
+		_st_sub_via_note "через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)}"
+		echo "   ! Через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — напрямую не качаем, прежний список остаётся"
+	fi
 	return $rc
 }
 
 _st_sub_get() {
 	local c
-	[ -f "$ST_SUB_VIA" ] && { _st_sub_get_via "$@"; return; }
 	if [ -f "$ST_SUB_URL.happ" ] && c="$(_zm_bin curl)"; then
 		_st_sub_happ_prep
 		echo "   · Подписку качаем как для Happ"
@@ -33843,9 +34324,9 @@ _st_sub_get() {
 }
 
 _st_sub_curl() {
-	local c="$1" dv="$2" u="$3" out="$4" info="$5" t="$4.via" h="$4.via.hdr" j id os md ua k v x try ifa=""
+	local c="$1" dv="$2" u="$3" out="$4" info="$5" t="$4.via" h="$4.via.hdr" j id os md ua k v x try ifa="" v4=""
 	STL_SUB_URL=""; STL_SUB_TITLE=""; STL_SUB_WARN=""; STL_SUB_ERR=""
-	[ -n "$dv" ] && ifa="--interface $dv"
+	[ -n "$dv" ] && { ifa="--interface $dv"; v4="-4"; }
 	j="$(_stl_t 10 steer sub-hwid 2>/dev/null)"
 	id="$(printf '%s' "$j" | jsonfilter -e '@.hwid' 2>/dev/null | tr -cd 'A-Za-z0-9._:-')"
 	os="$(printf '%s' "$j" | jsonfilter -e '@.os' 2>/dev/null | tr -d '\r\n')"
@@ -33854,10 +34335,10 @@ _st_sub_curl() {
 	for try in "$u" "${u%/}/json"; do
 		rm -f "$t" "$h"
 		if [ -n "$id" ]; then
-			"$c" -fsSL --compressed -m 60 --connect-timeout 10 --max-redirs 10 --max-filesize 67108864 -b "" $ifa ${ST_SUB_RESOLVE:+--resolve $ST_SUB_RESOLVE} -A "$ua" \
+			"$c" -fsSL --compressed -m 60 --connect-timeout 10 --max-redirs 10 --max-filesize 67108864 -b "" $v4 $ifa ${ST_SUB_RESOLVE:+$ST_SUB_RESOLVE} -A "$ua" \
 				-H "x-hwid: $id" -H "x-device-os: $os" -H "x-ver-os: $os" -H "x-device-model: $md" -D "$h" -o "$t" "$try" 2>/dev/null || rm -f "$t"
 		fi
-		[ -s "$t" ] || "$c" -fsSL --compressed -m 60 --connect-timeout 10 --max-redirs 10 --max-filesize 67108864 -b "" $ifa ${ST_SUB_RESOLVE:+--resolve $ST_SUB_RESOLVE} -A "$ua" \
+		[ -s "$t" ] || "$c" -fsSL --compressed -m 60 --connect-timeout 10 --max-redirs 10 --max-filesize 67108864 -b "" $v4 $ifa ${ST_SUB_RESOLVE:+$ST_SUB_RESOLVE} -A "$ua" \
 			-D "$h" -o "$t" "$try" 2>/dev/null || rm -f "$t"
 		[ -s "$t" ] || { STL_SUB_ERR="панель не ответила"; continue; }
 		if [ "$(head -c 2 "$t" | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then
@@ -34729,6 +35210,8 @@ _st_bind() {
 	ST_SUB_FELL="$d/sub.node.fell"; ST_NODE_POL="$d/node.pol"; ST_SUB_HOME="$d/sub.node.home"
 	ST_SUB_PICK="$d/sub.pick"; ST_LAT_MODE="$d/lat.mode"; ST_SUB_PING="$d/sub.ping"; ST_SUB_ORDER="$d/sub.order"
 	ST_SUB_GRP="$d/sub.group"; ST_SUB_GRPS="$d/sub.autogrp"
+	ST_SUB_VIA="$d/sub.via"; ST_SUB_VIA_ERR="$d/sub.via.err"
+	rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
 	STL_VPN_DEVS="$STL_VPN_DEV ${STL_VPN_PFX}_vless ${STL_VPN_PFX}_hy2 ${STL_VPN_PFX}_trojan ${STL_VPN_PFX}_ss ${STL_VPN_PFX}_socks ${STL_VPN_PFX}_http ${STL_VPN_PFX}_vmess"
 }
 
@@ -37508,7 +37991,7 @@ _si_components() {
 	_si_sec "Компоненты ZM"
 	_si_row "Zapret Manager" "$ZM_VERSION" ""
 	[ -f /etc/init.d/zapret ] && _si_row "Zapret" "$ZAPRET_VER · $(pgrep -f '/opt/zapre[t]/' >/dev/null && echo работает || echo остановлен)" "$(pgrep -f '/opt/zapre[t]/' >/dev/null && echo ok || echo bad)"
-	[ -f /etc/init.d/zapret2 ] && _si_row "Zapret2" "$(_si_pkgver zapret2) · $(/etc/init.d/zapret2 status >/dev/null 2>&1 && echo работает || echo остановлен)" ""
+	[ -f /etc/init.d/zapret2 ] && _si_row "Zapret2" "$(_si_pkgver zapret2) · $(_z2_run && echo работает || echo остановлен)" ""
 	_st_installed 2>/dev/null && _si_row "Steer" "установлен" ""
 	_fk_installed && _si_row "$(_fk_name)" "$(_fk_up && echo работает || echo выключен)" "$(_fk_up && echo ok)"
 	[ -x /usr/bin/bytetube ] && _si_row "ByeTube" "установлен" ""
@@ -37529,7 +38012,7 @@ _si_components() {
 	if [ -f /etc/init.d/zapret2 ]; then
 		_si_sec "Zapret2"
 		_si_row "Версия" "$(_si_pkgver zapret2)" ""
-		_si_run "$(/etc/init.d/zapret2 status >/dev/null 2>&1 && echo true || echo false)"
+		_si_run "$(_z2_run && echo true || echo false)"
 		_si_row "Автозапуск" "$(ls /etc/rc.d/S*zapret2 >/dev/null 2>&1 && echo да || echo нет)" ""
 		_si_end
 	fi
@@ -37552,7 +38035,6 @@ _si_components() {
 		_si_row "DNS" "$([ "$(_si_j "$j" '@.dnsmode')" = router ] && echo через роутер || echo через туннель) · DoH $(_si_j "$j" '@.doh_mode')" ""
 		_si_row "Если туннель упал" "$([ "$(_si_j "$j" '@.onfail')" = drop ] && echo без интернета || echo напрямую)" ""
 		_si_row "Списки сервисов через VPN" "$(_si_yes "$(_si_j "$j" '@.lists_via')")" ""
-		_si_row "Подписка через VPN" "$(_si_yes "$(_si_j "$j" '@.sub_via')")" ""
 		_si_row "Автоперезапуск" "$(_si_every "$(_si_j "$j" '@.autorestart')")" ""
 		_si_end
 	fi
@@ -38198,7 +38680,9 @@ ZM_AB_NEVER_EOF
 
 _ab_apps() {
 	cat << 'ZM_AB_APPS_EOF'
+# Служебные хосты сервисов: блокировка ломает сам сервис, поэтому всегда разрешены
 antibot.wildberries.ru
+widgets.kinopoisk.ru
 ZM_AB_APPS_EOF
 }
 
@@ -41292,6 +41776,9 @@ function cmd_set() {
 			if (x.name != sec && fold(x.label) == fold(label)) fail("секция «" + label + "» уже есть — выберите другое название");
 	let mode = s(d.mode);
 	if (index([ "links", "sub", "iface" ], mode) < 0) fail("неизвестный способ подключения");
+	// секция, настроенная вручную через outbound JSON, живёт без списка серверов: если в запросе серверов нет,
+	// её подключение не трогаем — иначе outbound_json затрётся и настроенный вручную выход пропадёт
+	let manual = !created && s(c.get(CFG, sec, "outbound_json")) != "";
 
 	let links = [];
 	for (let l in lines(d.links))
@@ -41307,6 +41794,7 @@ function cmd_set() {
 		if (!match(x, SCHEMES) && !(naive_ok && match(x, SCHEMES_NAIVE)) && !(ec.tuic && match(x, /^tuic:\/\/[^ \t\r\n]+$/i)) && !(ec.anytls && match(x, /^anytls:\/\/[^ \t\r\n]+$/i)))
 			fail(match(x, /^naive\+/i) ? (naive_ok ? "ссылке NaiveProxy нужны логин и пароль: naive+https://логин:пароль@сервер" : "NaiveProxy работает с движком Forkozz 0.9.11 и новее — обновите Forkozz") : match(x, /^(tuic|http|https|anytls|wireguard|hysteria):\/\//i) ? "Forkozz не поддерживает такие ссылки: " + substr(x, 0, 40) + " — подойдут vless, vmess, trojan, ss, socks5, hysteria2" + (naive_ok ? ", naive" : "") + more : "ссылка не поддерживается: " + substr(x, 0, 40));
 	let subs = uniq(lines(type(d.subs) == "array" && length(d.subs) ? d.subs : d.sub)), iface = trim(s(d.iface));
+	if (manual && !length(links) && !length(subs) && iface == "") mode = "keep";
 	if (mode == "links" && !length(links)) fail("добавьте хотя бы одну ссылку на сервер");
 	if (mode == "sub") {
 		if (!length(subs)) fail("вставьте ссылку на подписку");
@@ -41347,6 +41835,9 @@ function cmd_set() {
 	for (let x in sections(c, "section")) {
 		let n = x[".name"];
 		if (n == sec || !is_conn(x) || (n != p0.sec && index(p0.conns, n) < 0)) continue;
+		// выключенная секция движком пропускается целиком, поэтому дубли там безопасны: её можно заранее
+		// наполнить теми же списками и включить в аварию. Проверка повторится при включении.
+		if (n != p0.sec && s(x.disabled) == "1") continue;
 		for (let v in all) for (let w in all_ips(x)) if (device_ip_overlap(v, w))
 			fail("устройство " + v + " уже целиком идёт через секцию «" + sec_label(x, n == p0.sec) + "» — весь трафик устройства можно отдать только одной секции");
 		if (!device_scopes_overlap(full, device_ips(x))) continue;
@@ -41386,30 +41877,32 @@ function cmd_set() {
 	if (is_main || d.enabled !== false) c.delete(CFG, sec, "disabled"); else c.set(CFG, sec, "disabled", "1");
 	c.delete(CFG, sec, "global_proxy");
 
-	del_keys(c, sec, [ ...LINK_KEYS, "outbound_json", "subscription_url", "interface", "subscription_filter_exclude_keywords", "subscription_filter_include_keywords" ]);
-	if (mode == "iface") {
-		c.set(CFG, sec, "connection_type", "vpn");
-		c.delete(CFG, sec, "proxy_config_type");
-		c.set(CFG, sec, "interface", iface);
-		del_keys(c, sec, [ "zm_links", "zm_exclude", "zm_hide", "subscription_update_interval" ]);
-	} else {
-		c.set(CFG, sec, "connection_type", "proxy");
-		if (xstr != "") c.set(CFG, sec, "zm_exclude", xstr); else c.delete(CFG, sec, "zm_exclude");
-		if (mode == "links") {
-			c.set(CFG, sec, "proxy_config_type", "urltest");
-			c.set(CFG, sec, "zm_links", links);
-			c.delete(CFG, sec, "subscription_update_interval");
+	if (mode != "keep") {
+		del_keys(c, sec, [ ...LINK_KEYS, "outbound_json", "subscription_url", "interface", "subscription_filter_exclude_keywords", "subscription_filter_include_keywords" ]);
+		if (mode == "iface") {
+			c.set(CFG, sec, "connection_type", "vpn");
+			c.delete(CFG, sec, "proxy_config_type");
+			c.set(CFG, sec, "interface", iface);
+			del_keys(c, sec, [ "zm_links", "zm_exclude", "zm_hide", "subscription_update_interval" ]);
 		} else {
-			c.set(CFG, sec, "proxy_config_type", "subscription");
-			c.set(CFG, sec, "subscription_url", subs);
-			let iv = s(d.sub_interval);
-			if (index(SUB_IVS, iv) < 0) iv = "3h";
-			c.set(CFG, sec, "subscription_update_interval", iv);
-			c.delete(CFG, sec, "zm_links");
+			c.set(CFG, sec, "connection_type", "proxy");
+			if (xstr != "") c.set(CFG, sec, "zm_exclude", xstr); else c.delete(CFG, sec, "zm_exclude");
+			if (mode == "links") {
+				c.set(CFG, sec, "proxy_config_type", "urltest");
+				c.set(CFG, sec, "zm_links", links);
+				c.delete(CFG, sec, "subscription_update_interval");
+			} else {
+				c.set(CFG, sec, "proxy_config_type", "subscription");
+				c.set(CFG, sec, "subscription_url", subs);
+				let iv = s(d.sub_interval);
+				if (index(SUB_IVS, iv) < 0) iv = "3h";
+				c.set(CFG, sec, "subscription_update_interval", iv);
+				c.delete(CFG, sec, "zm_links");
+			}
+			apply_servers(c, sec);
 		}
-		apply_servers(c, sec);
+		write_sec_ext(c, sec, mode, d.x);
 	}
-	write_sec_ext(c, sec, mode, d.x);
 
 	set_lists(c, sec, { s: rsets, r: rsubs, n: rnets, l: lists }, services, domains, subnets);
 	if (own_on || !(length(keep.domains) || length(keep.subnets) || length(keep.lists))) {
@@ -41428,8 +41921,9 @@ function cmd_set() {
 			c.set(CFG, BYPASS, "zm_label", "Исключения");
 			c.set(CFG, BYPASS, "connection_type", "exclusion");
 			c.delete(CFG, BYPASS, "disabled");
-			set_lists(c, BYPASS, { s: [], r: [], n: [], l: [] }, [], bdom, bsub);
-			c.delete(CFG, BYPASS, "zm_refs");
+			let bm = c.get_all(CFG, BYPASS) || {};
+			// списки и community-наборы, добавленные мимо панели, сохраняем: панель правит только домены и адреса
+			set_lists(c, BYPASS, sec_refs(bm), uniq(words(bm.community_lists)), bdom, bsub);
 			c.reorder(CFG, BYPASS, 1);
 		}
 		else if (c.get(CFG, BYPASS) != null) c.delete(CFG, BYPASS);
@@ -42841,6 +43335,7 @@ function cmd_diag() {
 	if (!dm) push(checks, { verdict: "fail", what: "DNS роутера", why: "dnsmasq не установлен — у роутера нет DNS, а устройства не получают адреса по DHCP", fix: "dns_fix" });
 	else if (!dmr) push(checks, { verdict: "fail", what: "DNS роутера", why: "dnsmasq не запущен — сайты по именам не открываются", fix: "dns_fix" });
 	else if (dok && ru != "" && !length(rz) && !flag(ks0.dont_touch_dhcp)) push(checks, { verdict: "warn", what: "DNS роутера", why: "запросы идут через Forkozz, но российские сайты пока не переключены на " + (ru == "yandex" ? "Яндекс DNS" : "DNS провайдера"), fix: "dns_fix" });
+	else if (dok && ru != "" && flag(ks0.dont_touch_dhcp)) push(checks, { verdict: "warn", what: "DNS роутера", why: "российские сайты должны идти через " + (ru == "yandex" ? "Яндекс DNS" : "DNS провайдера") + ", но включено «Не менять настройки DNS роутера» — пересылка доменов не применяется. Отключите её в NetShift или направьте dnsmasq на 127.0.0.42 вручную", fix: "dns_fix" });
 	else if (dok) add("ok", "DNS роутера", "запросы идут через Forkozz" + (ru == "yandex" && length(rz) ? ", российские сайты — через Яндекс DNS" : ru == "isp" && length(rz) ? ", российские сайты — через DNS провайдера" : ""));
 	else if (flag(ks0.dont_touch_dhcp)) add("warn", "DNS роутера", "включено «Не менять настройки DNS роутера» — направьте dnsmasq на 127.0.0.42 вручную, иначе сайты по доменам пойдут мимо Forkozz");
 	else push(checks, { verdict: "fail", what: "DNS роутера", why: "dnsmasq не направлен на Forkozz — сайты по доменам идут мимо него", fix: "dns_fix" });
@@ -50537,7 +51032,7 @@ return view.extend({
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
-		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, viewKind = null, viewRes = null, viewBusy = false;
+		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false;
 		var warpPick = null, ownTa = null, ownOpen = false, ownLoaded = false;
 		var extPick = null, awgData = null, awgAt = 0, awgBusy = false;
 		function awgLoad(force) {
@@ -50832,13 +51327,23 @@ return view.extend({
 			var leg = String(data.legacy || '2.0.5'), cur = String(data.version || ''), pinned = !!data.pin;
 			var nv = data.newest && data.newest !== leg ? String(data.newest) : '';
 			var isLeg = sw && pinned, isNew = sw && !pinned;
+			if (isNew && !nv) nv = cur;
+			if (!nv && !engineDlg.tried) {
+				engineDlg.tried = true;
+				return zm.steerAction('engine_latest', '').then(function(r) {
+					if (r && r.latest && r.latest !== leg) data.newest = r.latest;
+				}, function() {}).then(function() {
+					engineDlg.tried = false;
+					return engineDlg(sw);
+				});
+			}
 			return zm.dialog({
 				wide: true,
 				title: sw ? 'Сменить версию ядра steer' : 'Какое ядро steer поставить?',
 				intro: sw ? 'Сейчас стоит ' + (cur || '—') + (pinned ? ', версия закреплена.' : '.') : 'Выбор можно поменять потом — кнопкой «Сменить версию» в карточке Steer.',
 				blocks: [
 					{ type: 'cards', id: 'v', value: sw ? (pinned ? 'latest' : 'legacy') : 'latest', options: [
-						{ id: 'latest', label: 'Последняя', sub: isNew ? 'стоит сейчас · ' + cur : nv ? 'версия ' + nv : 'новая версия', badge: isNew ? 'Стоит сейчас' : 'Рекомендуем', disabled: isNew,
+						{ id: 'latest', label: nv ? 'Steer ' + nv : 'Последняя', sub: isNew ? 'стоит сейчас' + (cur && cur !== nv ? ' · ' + cur : '') : nv ? 'последняя версия' : 'новая версия', badge: isNew ? 'Стоит сейчас' : 'Рекомендуем', disabled: isNew,
 							points: [ 'Все возможности панели и свежие исправления', 'Протоколы ставятся плагинами — меньше места', 'Панель сама находит обновления' ] },
 						{ id: 'legacy', label: 'Steer ' + leg, sub: isLeg ? 'стоит сейчас' : 'прежняя версия', badge: isLeg ? 'Стоит сейчас' : 'Без обновлений', tone: 'warn', disabled: isLeg,
 							points: [ 'Версия до перехода на плагины', 'Закрепляется — обновлений не будет', 'Нет «Торренты», «QUIC» и исправлений\u00a02.1' ] }
@@ -51147,8 +51652,8 @@ return view.extend({
 			var s = id === 'main' ? null : secObj(id), ex = secExit(id), kind = s ? s.kind : ex;
 			if (!s && ex === 'none') return [ 'Не подключено', 'выберите WARP или VPN' ];
 			if (kind === 'vpn') {
-				if (!s) return [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : ''), 'подписка или свои серверы' ];
-				var vp = s.vpn || {}, lab = vp.label || '', node = (vp.state && vp.state.up && vp.state.node) || vp.pinned || '';
+				if (!s && !(data.main_vpn && data.main_vpn.has)) return [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : ''), 'подписка или свои серверы' ];
+				var vp = (s ? s.vpn : data.main_vpn) || {}, lab = vp.label || '', node = (vp.state && vp.state.up && vp.state.node) || vp.pinned || '';
 				if (!vp.has) return [ 'VPN', 'подписка ещё не добавлена' ];
 				return [ 'VPN · ' + (node || lab || 'подписка'), (node && lab ? lab + ' · ' : '') + (vp.pinned ? 'узел выбран вручную' : 'узел выбирается сам') ];
 			}
@@ -51338,16 +51843,6 @@ return view.extend({
 					if (res.error) { zm.toast(res.error, 'error'); return; }
 					zm.toast(on ? 'Списки сервисов будут обновляться каждую ночь' : 'Списки сервисов будут обновляться только кнопкой', 'info');
 					refresh();
-				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
-			}));
-			setCard.appendChild(zm.swRow(!!data.sub_via, 'Обновлять подписку через VPN', 'Подписка будет скачиваться только через VPN. Если VPN сейчас не поднят — подписка не обновится, останется прежний список. Помогает, если сайт подписки у провайдера не открывается.', function() {
-				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
-				var on = !data.sub_via;
-				zm.steerAction('sub_via', on ? 'on' : 'off').then(function(res) {
-					if (res.error) { zm.toast(res.error, 'error'); return; }
-					data.sub_via = on;
-					zm.toast(on ? 'Подписка будет обновляться через VPN' : 'Подписка будет обновляться напрямую', 'info');
-					renderSet();
 				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 			}));
 		}
@@ -52222,17 +52717,68 @@ return view.extend({
 		}
 
 
+		function chkDiagList() {
+			var items = [], dg = diagRes || {};
+			var tn = dg.tunnels || [];
+			if (dg.vpn === 'on') items.push([ 'ok', dg.vpn_ip ? [ 'Трафик идёт через подписку (выход ', zm.secret(dg.vpn_ip), (dg.vpn_loc ? ', ' + dg.vpn_loc : '') + ')' ] : 'Трафик идёт через подписку', '' ]);
+			else if (dg.vpn === 'off') items.push([ 'fail', 'Трафик через подписку не идёт', 'проверьте задержку узлов на вкладке «VPN» или выберите другой узел' ]);
+			else if (tn.length) tn.forEach(function(t) {
+				var who = tn.length > 1 ? 'Туннель ' + t.n + ': ' : '';
+				var ownW = data.warp_mode === 'own', extW = data.warp_mode === 'iface';
+				if (t.warp === 'on') items.push([ 'ok', who + 'трафик идёт через ' + warpName() + (t.colo ? ' (сервер ' + t.colo + (t.city ? ', ' + t.city : '') + ')' : '') + (t.seen ? ' · сайты видят: ' + country(t.seen) : ''), '' ]);
+				else if (t.warp === 'notls') items.push([ 'warn', who + 'соединение есть, но HTTPS не открывается', 'WARP поднялся без TLS — часть сайтов может не открыться', extW ? 'нажмите «Подобрать точку входа» в «Подключении»' : ownW ? 'замените конфиг в «Подключении»' : 'нажмите «Сменить точки входа» в «Подключении»' ]);
+				else items.push([ tn.length > 1 && dg.warp === 'on' ? 'warn' : 'fail', who + 'трафик через ' + warpName() + ' не идёт',
+					extW ? 'нажмите «Перезапустить туннель» или «Подобрать точку входа» в «Подключении»' : ownW ? 'нажмите «Перезапустить туннель» или замените конфиг в «Подключении»' : 'нажмите «Перезапустить туннели» или «Сменить точки входа» в «Подключении»' ]);
+			});
+			else if (dg.warp === 'on') items.push([ 'ok', 'Трафик идёт через WARP' + (dg.colo ? ' (сервер ' + dg.colo + ')' : ''), '' ]);
+			else if (dg.warp === 'off') items.push([ 'fail', 'Трафик через WARP не идёт', 'нажмите «Перезапустить туннели» или «Сменить точки входа»' ]);
+			(dg.ifs || []).forEach(function(t) {
+				var who = 'Туннель ' + t.name + (t.label ? ' (' + t.label + ')' : '');
+				if (t.ip) items.push([ 'ok', [ who + ': трафик идёт (выход ', zm.secret(t.ip), ')' ], '' ]);
+				else if (!t.up) items.push([ 'fail', who + ' не подключён', t.kind === 'awg' ? 'включите его на вкладке AmneziaWG' : 'подключите его в LuCI, в разделе Сеть → Интерфейсы' ]);
+				else items.push([ 'fail', who + ': трафик через туннель не идёт', t.kind === 'awg' ? 'почините его на вкладке AmneziaWG' : 'проверьте подключение в Сеть → Интерфейсы' ]);
+			});
+			var d = dg.diag;
+			if (Array.isArray(dg.human) && dg.human.length) dg.human.forEach(function(c) { items.push([ c.v, c.what, c.why, c.tip, c.note ]); });
+			else if (d && d.checks) d.checks.forEach(function(c) {
+				if (c.verdict === 'ok' || c.verdict === 'warn' || c.verdict === 'fail') items.push([ c.verdict, c.what, c.why ]);
+			});
+			return items;
+		}
+
+		function chkGroups() {
+			var out = [], dl = diagRes ? chkDiagList() : [];
+			if (dl.length) out.push({ id: 'conn', title: 'Подключение', items: dl });
+			(chkRes && chkRes.groups ? chkRes.groups : []).forEach(function(g) {
+				var its = (g.items || []).map(function(i) { return [ i.v, i.what, i.why || '', i.tip || '', '' ]; });
+				if (its.length) out.push({ id: g.id || 'g', title: g.title || 'Проверка', items: its });
+			});
+			return out;
+		}
+
+		function chkTally() {
+			var t = { ok: 0, warn: 0, fail: 0 };
+			chkGroups().forEach(function(g) { g.items.forEach(function(i) { if (t[i[0]] !== undefined) t[i[0]]++; }); });
+			return t;
+		}
+
 		function runDiag(quiet) {
-			if (diagBusy) return;
-			diagBusy = true;
+			if (diagBusy || chkBusy) return;
+			diagBusy = true; chkBusy = true; chkRes = null;
 			renderCheck();
-			zm.steerAction('diag', '').then(function(res) {
-				diagBusy = false;
-				diagRes = res || {};
+			zm.steerAction('diag', '').catch(function() { return {}; }).then(function(d) {
+				diagRes = d || {};
+				return zm.steerAction('checkall', '').catch(function() { return null; });
+			}).then(function(c) {
+				chkRes = c && c.groups && c.groups.length ? c : null;
+				chkBusy = false; diagBusy = false;
 				renderCheck();
 				zm.steerStatus().then(function(r) { if (r) { data = r; renderMain(); renderSet(); } }).catch(function() {});
-				if (!quiet) zm.toast('Проверка закончена', 'info');
-			}).catch(function() { diagBusy = false; renderCheck(); });
+				if (!quiet) {
+					var t = chkTally();
+					zm.toast('Проверка закончена — ' + (t.fail ? 'есть поломка' : t.warn ? 'есть замечания' : 'всё в порядке'), (t.fail || t.warn) ? 'warning' : 'info');
+				}
+			}).catch(function() { chkBusy = false; diagBusy = false; renderCheck(); });
 		}
 
 		function renderCheck() {
@@ -52240,50 +52786,56 @@ return view.extend({
 			checkCard.style.display = data.installed && !data.blocker ? '' : 'none';
 			if (!data.installed || data.blocker) return;
 			checkCard.appendChild(E('h3', {}, 'Проверка'));
-			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Роутер проверит каждый туннель и спросит сам Steer, всё ли на месте.'));
-			if (diagRes) {
-				var items = [];
-				var tn = diagRes.tunnels || [];
-				if (diagRes.vpn === 'on') items.push([ 'ok', diagRes.vpn_ip ? [ 'Трафик идёт через подписку (выход ', zm.secret(diagRes.vpn_ip), (diagRes.vpn_loc ? ', ' + diagRes.vpn_loc : '') + ')' ] : 'Трафик идёт через подписку', '' ]);
-				else if (diagRes.vpn === 'off') items.push([ 'fail', 'Трафик через подписку не идёт', 'проверьте задержку узлов на вкладке «VPN» или выберите другой узел' ]);
-				else if (tn.length) tn.forEach(function(t) {
-					var who = tn.length > 1 ? 'Туннель ' + t.n + ': ' : '';
-					var ownW = data.warp_mode === 'own', extW = data.warp_mode === 'iface';
-					if (t.warp === 'on') items.push([ 'ok', who + 'трафик идёт через ' + warpName() + (t.colo ? ' (сервер ' + t.colo + (t.city ? ', ' + t.city : '') + ')' : '') + (t.seen ? ' · сайты видят: ' + country(t.seen) : ''), '' ]);
-					else if (t.warp === 'notls') items.push([ 'warn', who + 'соединение есть, но HTTPS через туннель не проходит', extW ? 'нажмите «Подобрать точку входа» в «Подключении»' : ownW ? 'замените конфиг в «Подключении»' : 'нажмите «Сменить точки входа» в «Подключении»' ]);
-					else items.push([ tn.length > 1 && diagRes.warp === 'on' ? 'warn' : 'fail', who + 'трафик через ' + warpName() + ' не идёт',
-						extW ? 'нажмите «Перезапустить туннель» или «Подобрать точку входа» в «Подключении»' : ownW ? 'нажмите «Перезапустить туннель» или замените конфиг в «Подключении»' : 'нажмите «Перезапустить туннели» или «Сменить точки входа» в «Подключении»' ]);
-				});
-				else if (diagRes.warp === 'on') items.push([ 'ok', 'Трафик идёт через WARP' + (diagRes.colo ? ' (сервер ' + diagRes.colo + ')' : ''), '' ]);
-				else if (diagRes.warp === 'off') items.push([ 'fail', 'Трафик через WARP не идёт', 'нажмите «Перезапустить туннели» или «Сменить точки входа»' ]);
-				(diagRes.ifs || []).forEach(function(t) {
-					var who = 'Туннель ' + t.name + (t.label ? ' (' + t.label + ')' : '');
-					if (t.ip) items.push([ 'ok', [ who + ': трафик идёт (выход ', zm.secret(t.ip), ')' ], '' ]);
-					else if (!t.up) items.push([ 'fail', who + ' не подключён', t.kind === 'awg' ? 'включите его на вкладке AmneziaWG' : 'подключите его в LuCI, в разделе Сеть → Интерфейсы' ]);
-					else items.push([ 'fail', who + ': трафик через туннель не идёт', t.kind === 'awg' ? 'почините его на вкладке AmneziaWG' : 'проверьте подключение в Сеть → Интерфейсы' ]);
-				});
-				var d = diagRes.diag;
-				if (Array.isArray(diagRes.human) && diagRes.human.length) diagRes.human.forEach(function(c) { items.push([ c.v, c.what, c.why, c.tip, c.note ]); });
-				else if (d && d.checks) d.checks.forEach(function(c) {
-					if (c.verdict === 'ok' || c.verdict === 'warn' || c.verdict === 'fail') items.push([ c.verdict, c.what, c.why ]);
-				});
-				var bad = items.filter(function(i) { return i[0] === 'fail'; }).length, warn = items.filter(function(i) { return i[0] === 'warn'; }).length;
-				checkCard.appendChild(chkRow(E('span', { 'class': 'zm-label' }, 'Итог'), bad ? badge('zm-bad', 'есть поломка') : warn ? badge('zm-warn', 'работает, есть замечания') : badge('zm-ok', 'всё в порядке')));
-				var CLS = { ok: 'zm-ok', warn: 'zm-warn', fail: 'zm-bad' }, TXT = { ok: 'ок', warn: 'внимание', fail: 'ошибка' };
-				items.forEach(function(i) {
-					var body = [ E('span', {}, [].concat(i[1], i[2] ? ' — ' + i[2] : '')) ];
-					if (i[3]) body.push(E('span', { 'class': 'zm-chk-tip' }, i[3]));
-					if (i[4]) body.push(E('span', { 'class': 'zm-chk-tip zm-chk-note' }, i[4]));
-					checkCard.appendChild(chkRow(badge(CLS[i[0]], TXT[i[0]]), body.length > 1 ? E('span', {}, body) : body[0]));
-				});
-			}
+			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Одна кнопка проверяет всё сразу: ядро и службу, подключение, правила и DNS.'));
+			var busyAll = diagBusy || chkBusy;
 			checkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
-				E('button', { 'class': 'cbi-button', 'disabled': diagBusy || busy ? '' : null, 'click': function() { runDiag(false); } },
-					diagBusy ? 'Проверяем…' : 'Проверить'),
+				E('button', { 'class': 'cbi-button cbi-button-action zm-chk-run', 'disabled': busyAll || busy ? '' : null, 'click': function() { runDiag(false); } },
+					busyAll ? 'Проверяем…' : 'Проверить всё'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'conns' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('conns'); } }, 'Соединения'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'dnslog' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('dnslog'); } }, 'Недавние сайты'),
 				viewKind ? E('button', { 'class': 'cbi-button', 'click': function() { viewKind = null; viewRes = null; renderCheck(); } }, 'Скрыть') : ''
 			]));
+			if (busyAll) {
+				checkCard.appendChild(E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]));
+				checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Смотрю ядро, службу, подключение и DNS — это несколько секунд.'));
+			}
+			var groups = chkGroups(), t = chkTally(), total = t.ok + t.warn + t.fail;
+			if (!total && !busyAll) {
+				checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Нажмите «Проверить всё» — панель спросит ядро steer, службу, подключение и DNS и покажет одну сводку.'));
+			}
+			if (total) {
+				var now = new Date();
+				var hh = ('0' + now.getHours()).slice(-2), mm = ('0' + now.getMinutes()).slice(-2);
+				checkCard.appendChild(E('div', { 'class': 'zm-chk-sum' }, [
+					t.fail ? badge('zm-bad', 'есть поломка') : t.warn ? badge('zm-warn', 'есть замечания') : badge('zm-ok', 'всё в порядке'),
+					E('span', { 'class': 'zm-chk-pill zm-ok' }, t.ok + ' ок'),
+					t.warn ? E('span', { 'class': 'zm-chk-pill zm-warn' }, t.warn + ' ' + plural(t.warn, 'замечание', 'замечания', 'замечаний')) : '',
+					t.fail ? E('span', { 'class': 'zm-chk-pill zm-bad' }, t.fail + ' ' + plural(t.fail, 'поломка', 'поломки', 'поломок')) : '',
+					E('span', { 'class': 'zm-chk-when' }, 'проверено в ' + hh + ':' + mm + ' · ' + total + ' ' + plural(total, 'проверка', 'проверки', 'проверок'))
+				]));
+			}
+			var CLS = { ok: 'zm-ok', warn: 'zm-warn', fail: 'zm-bad' }, TXT = { ok: 'ок', warn: 'внимание', fail: 'ошибка' };
+			groups.forEach(function(g) {
+				var bad = g.items.filter(function(i) { return i[0] === 'fail'; }).length;
+				var warn = g.items.filter(function(i) { return i[0] === 'warn'; }).length;
+				var sec = E('div', { 'class': 'zm-chk-sec' + (chkOpen[g.id] === false ? ' zm-fold' : '') });
+				sec.appendChild(E('button', { 'class': 'zm-chk-sec-h', 'type': 'button', 'click': function() { chkOpen[g.id] = chkOpen[g.id] === false; renderCheck(); } }, [
+					E('span', { 'class': 'zm-chk-sec-t' }, g.title),
+					E('span', { 'class': 'zm-chk-pill ' + (bad ? 'zm-bad' : warn ? 'zm-warn' : 'zm-ok') }, bad ? String(bad) : warn ? String(warn) : String(g.items.length)),
+					E('span', { 'class': 'zm-chk-caret' }, '›')
+				]));
+				if (chkOpen[g.id] !== false) {
+					var box = E('div', { 'class': 'zm-chk-list' });
+					g.items.forEach(function(i) {
+						var body = [ E('span', {}, [].concat(i[1], i[2] ? ' — ' + i[2] : '')) ];
+						if (i[3]) body.push(E('span', { 'class': 'zm-chk-tip' }, i[3]));
+						if (i[4]) body.push(E('span', { 'class': 'zm-chk-tip zm-chk-note' }, i[4]));
+						box.appendChild(chkRow(badge(CLS[i[0]] || 'zm-off', TXT[i[0]] || 'инфо'), body.length > 1 ? E('span', {}, body) : body[0]));
+					});
+					sec.appendChild(box);
+				}
+				checkCard.appendChild(sec);
+			});
 			if (!viewKind) return;
 			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, viewKind === 'conns'
 				? 'Что прямо сейчас идёт через туннель: устройство, адрес назначения и выход. Список берётся из памяти роутера в момент нажатия, никуда не сохраняется и не отправляется.'
@@ -58754,8 +59306,14 @@ return view.extend({
 			}
 
 			var grid = E('div', { 'class': 'zm-svc-grid' });
-			var busy = false, devices = data.devices || [], pick = null;
-			function saved() { var m = {}; devices.forEach(function(d) { if (d.excluded) m[d.ip] = true; }); return m; }
+			var busy = false, devices = data.devices || [], devices6 = data.devices6 || [], pick = null;
+			function v6of(d) { return String((d && d.ip6) || '').split(/\s+/).filter(Boolean); }
+			function saved() {
+				var m = {};
+				devices.forEach(function(d) { if (d.excluded) m[d.ip] = true; });
+				devices6.forEach(function(d) { if (d.excluded && d.ip6) m[d.ip6] = true; });
+				return m;
+			}
 			function sel() { return pick || saved(); }
 			function sig(m) { return Object.keys(m).sort().join(','); }
 			function dirty() { return !!pick && sig(pick) !== sig(saved()); }
@@ -58774,8 +59332,10 @@ return view.extend({
 				onSave: function() { return save(); }
 			});
 
-			function tileFor(ip, name, on) {
-				return zm.svcCard({ name: name || ip, sub: name ? ip : 'без имени', key: ip, on: on,
+			function tileFor(ip, name, on, v6) {
+				var sub = name ? ip : 'без имени';
+				if (v6 && v6.length) sub += ' · IPv6: ' + v6[0] + (v6.length > 1 ? ' +' + (v6.length - 1) : '');
+				return zm.svcCard({ name: name || ip, sub: sub, key: ip, on: on,
 					'click': function() { edit(function(m) { if (m[ip]) delete m[ip]; else m[ip] = true; }); }
 				});
 			}
@@ -58786,7 +59346,12 @@ return view.extend({
 				devices.forEach(function(d) {
 					if (seen[d.ip]) return;
 					seen[d.ip] = true;
-					grid.appendChild(tileFor(d.ip, d.name, !!s[d.ip]));
+					grid.appendChild(tileFor(d.ip, d.name, !!s[d.ip], v6of(d)));
+				});
+				devices6.forEach(function(d) {
+					if (!d.ip6 || seen[d.ip6]) return;
+					seen[d.ip6] = true;
+					grid.appendChild(tileFor(d.ip6, d.name, !!s[d.ip6]));
 				});
 				Object.keys(s).sort().forEach(function(ip) { if (!seen[ip]) { seen[ip] = true; grid.appendChild(tileFor(ip, '', true)); } });
 				if (!Object.keys(seen).length)
@@ -58798,7 +59363,7 @@ return view.extend({
 
 			function reload() {
 				return zm.exclusionsStatus().then(function(r) {
-					if (r && !r.error) devices = r.devices || [];
+					if (r && !r.error) { devices = r.devices || []; devices6 = r.devices6 || []; }
 					renderGrid();
 					return r;
 				});
@@ -58806,10 +59371,14 @@ return view.extend({
 
 			function save() {
 				if (busy) return Promise.resolve(false);
-				var ips = Object.keys(sel()).sort();
+				var s0 = sel(), ips = Object.keys(s0).sort(), all = {};
+				ips.forEach(function(k) { all[k] = true; });
+				// IPv6 устройства исключается вместе с его IPv4 — иначе трафик по IPv6 продолжит идти через Zapret
+				devices.forEach(function(d) { if (s0[d.ip]) v6of(d).forEach(function(a) { all[a] = true; }); });
+				var list = Object.keys(all).sort();
 				busy = true; renderGrid();
 				zm.toast('Применяем исключения и перезапускаем Zapret', 'warning');
-				return zm.exclusionsSet(ips.join(' ')).then(function(res) {
+				return zm.exclusionsSet(list.join(' ')).then(function(res) {
 					busy = false;
 					if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderGrid(); return false; }
 					pick = null;
@@ -58818,10 +59387,18 @@ return view.extend({
 				}).catch(function() { busy = false; renderGrid(); zm.toast('Роутер не ответил', 'error'); return false; });
 			}
 
-			var manualInput = E('input', { 'type': 'text', 'placeholder': '192.168.1.100', 'class': 'cbi-input-text', 'inputmode': 'decimal', 'autocomplete': 'off', 'spellcheck': 'false' });
+			var manualInput = E('input', { 'type': 'text', 'placeholder': '192.168.1.100 или 2a02:…::100', 'class': 'cbi-input-text', 'autocomplete': 'off', 'autocapitalize': 'off', 'spellcheck': 'false' });
+			function isV6(a) {
+				if (!/^[0-9a-f:]+$/i.test(a) || a.indexOf(':') < 0 || a.length > 45) return false;
+				if (a.split('::').length > 2) return false;
+				var g = a.split(':'), dbl = a.indexOf('::') >= 0;
+				if (g.some(function(x) { return x.length > 4; })) return false;
+				return dbl ? g.length <= 9 : g.length === 8;
+			}
 			function addManual() {
-				var ip = manualInput.value.trim();
-				if (!/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(ip)) { zm.toast('Введите IPv4-адрес, например 192.168.1.100', 'error'); manualInput.focus(); return; }
+				var ip = manualInput.value.trim().toLowerCase();
+				if (!/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(ip) && !isV6(ip)) { zm.toast('Введите IPv4- или IPv6-адрес, например 192.168.1.100 или 2a02:1234:5678::100', 'error'); manualInput.focus(); return; }
+				if (/^fe80:/.test(ip)) { zm.toast('Локальный адрес fe80:: не подходит — укажите глобальный IPv6 устройства', 'error'); manualInput.focus(); return; }
 				if (sel()[ip]) { zm.toast(ip + ' уже отмечен', 'info'); return; }
 				manualInput.value = '';
 				edit(function(m) { m[ip] = true; });
@@ -58833,7 +59410,7 @@ return view.extend({
 			var card = E('div', { 'class': 'zm-card' }, [
 				E('h3', {}, 'Исключение устройств из Zapret'),
 				grid,
-				E('p', { 'class': 'zm-hint' }, 'Включённые устройства ходят мимо Zapret.'),
+				E('p', { 'class': 'zm-hint' }, 'Включённые устройства ходят мимо Zapret — и по IPv4, и по IPv6: известные IPv6-адреса устройства исключаются вместе с ним. Вручную можно добавить и IPv6-адрес.'),
 				E('div', { 'class': 'zm-actions' }, [
 					E('button', {
 						'class': 'cbi-button',
@@ -59985,7 +60562,9 @@ function z2StratCard(view) {
 					}, !!(view.busy2 || view.vsBusy)));
 			}
 
-			cards.appendChild(z2Card);
+			var z2Container = E('div', {});
+			z2Container.appendChild(z2Card);
+			cards.appendChild(z2Container);
 			if (d.zapret2 === 'installed') {
 				var z2Reopen = !view.z2Shown, z2Had = !!view.z2StratNode;
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
@@ -60004,12 +60583,12 @@ function z2StratCard(view) {
 			} else {
 				view.z2Shown = false;
 			}
+			z2Container.appendChild(logEl);
 		}
 
 		renderCards(data);
 		wrap.appendChild(cards);
 		wrap.appendChild(z2PanelBox);
-		wrap.appendChild(logEl);
 		wrap.appendChild(bannerEl);
 
 		this.logEl = logEl;
@@ -60140,8 +60719,32 @@ html.zm-theme-dark .zm-card {
 .zm-chk-tip { display: block; margin-top: 3px; font-size: 12px; line-height: 1.45; opacity: .78; }
 .zm-chk-tip::before { content: "→ "; opacity: .7; }
 .zm-chk-note::before { content: "· "; }
+.zm-chk-run { font-weight: 700; letter-spacing: .01em; }
+.zm-chk-bar { position: relative; height: 3px; margin: 2px 0 8px; border-radius: 3px; background: rgba(127,127,127,.16); overflow: hidden; }
+.zm-chk-bar > i { position: absolute; top: 0; bottom: 0; left: -42%; width: 42%; border-radius: 3px; background: linear-gradient(90deg, rgba(14,143,208,0), #0e8fd0, rgba(14,143,208,0)); animation: zm-chk-slide 1.15s ease-in-out infinite; }
+@keyframes zm-chk-slide { 0% { left: -42%; } 100% { left: 100%; } }
+.zm-chk-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 4px 0 10px; }
+.zm-chk-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.zm-chk-pill.zm-ok { background: rgba(46,160,67,.13); color: #1a7f37; }
+.zm-chk-pill.zm-warn { background: rgba(191,135,0,.14); color: #9a6700; }
+.zm-chk-pill.zm-bad { background: rgba(207,34,46,.12); color: #cf222e; }
+html.zm-theme-dark .zm-chk-pill.zm-ok { color: #3fb950; }
+html.zm-theme-dark .zm-chk-pill.zm-warn { color: #e3b341; }
+html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
+.zm-chk-when { font-size: 12px; opacity: .6; margin-left: auto; }
+.zm-chk-sec { border: 1px solid rgba(127,127,127,.18); border-radius: 12px; padding: 1px 10px 5px; margin: 0 0 8px; transition: border-color .15s; }
+.zm-chk-sec:hover { border-color: rgba(127,127,127,.32); }
+.zm-chk-sec-h { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.zm-chk-sec-t { flex: 1 1 auto; font-weight: 700; font-size: 13px; }
+.zm-chk-caret { opacity: .45; font-size: 15px; line-height: 1; transform: rotate(90deg); transition: transform .15s; }
+.zm-chk-sec.zm-fold .zm-chk-caret { transform: rotate(0deg); }
+.zm-chk-sec .zm-row.zm-chk { border-top: 1px solid rgba(127,127,127,.12); }
+.zm-chk-sec .zm-row.zm-chk:first-child { border-top: 0; }
+@media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
 
-.zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 100%; }
+.zm-row > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.zm-row > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
 .zm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 @keyframes zm-dot-live { 0% { transform: scale(1); opacity: .55; } 70% { transform: scale(2.5); opacity: 0; } 100% { transform: scale(2.5); opacity: 0; } }
 .zm-ok .zm-dot, .zm-sx-info .zm-dot { position: relative; }
@@ -60657,13 +61260,14 @@ html.zm-theme-dark .zm-config-editor { border-color: rgba(255,255,255,.14); }
 
 .zm-lists-intro { margin: 0 0 12px; }
 .zm-list-card { padding: 0; margin-bottom: 12px; overflow: hidden; }
-.zm-list-head { display: flex; align-items: center; gap: 14px; padding: 14px 20px; cursor: pointer; user-select: none; outline: none; transition: background .15s; }
+.zm-list-head { display: flex; align-items: center; gap: 10px 14px; padding: 14px 20px; cursor: pointer; user-select: none; outline: none; transition: background .15s; flex-wrap: wrap; }
+.zm-list-head > .zm-list-chev, .zm-list-head > .zm-badge, .zm-list-head > .zm-list-count, .zm-list-head > .zm-list-dirty { flex: 0 0 auto; }
 @media (hover: hover) { .zm-list-head:hover { background: rgba(127,127,127,.06); } }
 .zm-list-head:focus-visible { box-shadow: inset 0 0 0 2px rgba(34,158,217,.55); }
 .zm-list-chev { flex: 0 0 22px; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; background: rgba(127,127,127,.12); font-size: 16px; font-weight: 700; line-height: 1; transition: transform .2s; }
 .zm-list-open .zm-list-chev { transform: rotate(90deg); }
-.zm-list-titles { flex: 1 1 auto; min-width: 0; }
-.zm-list-title { font-size: 15px; font-weight: 600; line-height: 1.3; }
+.zm-list-titles { flex: 1 1 150px; min-width: 0; }
+.zm-list-title { font-size: 15px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 .zm-list-path { margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; opacity: .6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zm-list-count { flex: 0 0 auto; min-width: 92px; justify-content: center; }
 .zm-list-body { padding: 4px 20px 18px; border-top: 1px solid rgba(127,127,127,.15); }
@@ -71028,7 +71632,9 @@ html.zm-theme-dark .zm-card {
 .zm-row .zm-label { opacity: .65; flex-shrink: 0; }
 .zm-row > span:last-child { overflow-wrap: anywhere; }
 
-.zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 100%; }
+.zm-row > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.zm-row > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
 .zm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 @keyframes zm-dot-live { 0% { transform: scale(1); opacity: .55; } 70% { transform: scale(2.5); opacity: 0; } 100% { transform: scale(2.5); opacity: 0; } }
 .zm-ok .zm-dot, .zm-sx-info .zm-dot { position: relative; }
@@ -71148,13 +71754,14 @@ html.zm-theme-dark .zm-config-editor { border-color: rgba(255,255,255,.14); }
 
 .zm-lists-intro { margin: 0 0 12px; }
 .zm-list-card { padding: 0; margin-bottom: 12px; overflow: hidden; }
-.zm-list-head { display: flex; align-items: center; gap: 14px; padding: 14px 20px; cursor: pointer; user-select: none; outline: none; transition: background .15s; }
+.zm-list-head { display: flex; align-items: center; gap: 10px 14px; padding: 14px 20px; cursor: pointer; user-select: none; outline: none; transition: background .15s; flex-wrap: wrap; }
+.zm-list-head > .zm-list-chev, .zm-list-head > .zm-badge, .zm-list-head > .zm-list-count, .zm-list-head > .zm-list-dirty { flex: 0 0 auto; }
 @media (hover: hover) { .zm-list-head:hover { background: rgba(127,127,127,.06); } }
 .zm-list-head:focus-visible { box-shadow: inset 0 0 0 2px rgba(34,158,217,.55); }
 .zm-list-chev { flex: 0 0 22px; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; background: rgba(127,127,127,.12); font-size: 16px; font-weight: 700; line-height: 1; transition: transform .2s; }
 .zm-list-open .zm-list-chev { transform: rotate(90deg); }
-.zm-list-titles { flex: 1 1 auto; min-width: 0; }
-.zm-list-title { font-size: 15px; font-weight: 600; line-height: 1.3; }
+.zm-list-titles { flex: 1 1 150px; min-width: 0; }
+.zm-list-title { font-size: 15px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 .zm-list-path { margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; opacity: .6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zm-list-count { flex: 0 0 auto; min-width: 92px; justify-content: center; }
 .zm-list-body { padding: 4px 20px 18px; border-top: 1px solid rgba(127,127,127,.15); }
