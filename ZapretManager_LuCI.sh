@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.099
+# Version: 5.100
 ZM_VERSION_EOF
 set -e
 
@@ -6404,7 +6404,14 @@ STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
 # С 2.2.0 все протоколы — плагины одного пакета steer-core; старые пакеты steer-<модуль> ядро снимает само
-STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg"
+# net1 — библиотечный плагин сетевого стека (TLS/REALITY, HTTP/2, QUIC, TUN). С 2.2.0 от него зависят
+# vless, hysteria2, proxy, warpbox и xsteer. Протоколом он не является и в панели не выбирается, но
+# наличие его надо проверять вместе с остальными модулями — иначе панель считает ядро целым, когда
+# сетевой библиотеки нет. Отдельным пакетом steer-net1 он не выпускался: STL_LIB_MODS не даёт
+# подставить такое имя старым ядрам 2.0/2.1, где плагинов ещё не было.
+STL_LIB_MODS="net1"
+STL_LIB_VER="2.2.0"
+STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
 STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@ https://gitlab.com/xyzmean/steer/-/raw/dist}"
 STL_WARP_OUT="zm_warp"
@@ -6435,12 +6442,37 @@ _stl_tq() {
 _st_cttl() { local v; v="$(cat /etc/zm-steer/dns.ttlmin 2>/dev/null)"; case "$v" in 300|900|3600) echo "$v" ;; *) echo 0 ;; esac; }
 _stl_t() { _zm_tmo "$@"; }
 _stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
-_stl_ver_ok() { _zm_re "$1" '^[0-9]+\.[0-9]+\.[0-9]+$' && [ "${1%%.*}" -ge 2 ]; }
+# Версия ядра в виде major.minor.patch. В сборках встречаются «v2.2.0», «2.2.0-rc1», «2.2.0+build7»,
+# «2.2» — раньше такие версии считались невалидными, ядро 2.2 определялось как legacy, и панель
+# сносила его целиком. Приводим только для проверок: сами версии не переписываются, имена пакетов
+# и файлов загрузки собираются из исходной строки.
+_stl_ver_norm() {
+	printf '%s' "$1" | awk '{
+		v = $0
+		gsub(/[ \t\r\n]/, "", v)
+		sub(/^[vV]/, "", v)
+		sub(/[-+_~].*$/, "", v)
+		if (v !~ /^[0-9]+(\.[0-9]+)*$/) exit 1
+		n = split(v, p, ".")
+		while (n < 3) { v = v ".0"; n++ }
+		print v
+	}'
+}
+# Ядро 2.0.0 или новее — то есть с плагинами и спекой вместо legacy-конфига
+_stl_ver_ok() {
+	local v
+	v="$(_stl_ver_norm "$1")" || return 1
+	[ -n "$v" ] || return 1
+	case "${v%%.*}" in ''|*[!0-9]*) return 1 ;; esac
+	[ "${v%%.*}" -ge 2 ]
+}
 
 # Оболочка запоминает, где лежала команда: после удаления пакета «command -v» в том же процессе ещё находит
 # её — поэтому проверяем сам файл
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
-stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { print $2 }'; }
+# Первое поле первой строки, похожее на версию: «steer 2.2.0», «steer v2.2.0», «2.2.0», «steer version 2.2.0».
+# Значение не нормализуется — из него собираются имена загружаемых пакетов.
+stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 # Установленный плагин ядра. 2.1/2.2 раскладывают его как <id>/bin/… с MANIFEST; старые сборки — отдельным
 # бинарником steer-<id> или <id>/plugin.json. Считаем плагин стоящим по любому из признаков.
@@ -6459,6 +6491,7 @@ stl_has() {
 		hy2|hysteria2) _stl_mod_x hysteria2 ;;
 		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_x proxy ;;
 		xsteer|obfs|warpbox|awg|tgws) _stl_mod_x "$1" ;;
+		net1) stl_v2 && ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_x net1 ;;
 		*) return 1 ;;
 	esac
 }
@@ -6881,10 +6914,22 @@ _rb_fetch_pkg() {
 	rm -f "$2"; return 1
 }
 
+# Сравнение версий. Обе стороны приводятся к major.minor.patch прямо в awk: иначе «v2.2.0» считалось
+# как 0.2.0, и ядро 2.2 принималось за версию ниже 2.1.
 _st_ver_lt() {
-	awk -v a="$1" -v b="$2" 'BEGIN { n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
-		for (i = 1; i <= k; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
-		exit 1 }'
+	awk -v a="$1" -v b="$2" '
+		function vnorm(s,   p, n) {
+			gsub(/[ \t\r\n]/, "", s); sub(/^[vV]/, "", s); sub(/[-+_~].*$/, "", s)
+			if (s !~ /^[0-9]+(\.[0-9]+)*$/) return s
+			n = split(s, p, "."); while (n < 3) { s = s ".0"; n++ }
+			return s
+		}
+		BEGIN {
+			a = vnorm(a); b = vnorm(b)
+			n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
+			for (i = 1; i <= k; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
+			exit 1
+		}'
 }
 
 _st_vpn_ok() { stl_has vpn || { stl_present && ! stl_v2; }; }
@@ -28959,6 +29004,23 @@ _stl_arch_fix() {
 
 _stl_plug_run() { ( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 600 steer plugin "$@" ); }
 
+# Знает ли само ядро плагин $1: список плагинов печатает только 2.2+ своим плагин-менеджером.
+# Сравниваем по словам, а не подстрокой: иначе net1 «нашёлся» бы внутри steer-net1.
+# Если спросить не удалось — считаем, что не знает, и ничего не навязываем.
+_stl_plug_known() {
+	local l
+	l="$(_stl_plug_run list 2>/dev/null)" || return 1
+	[ -n "$l" ] || return 1
+	printf '%s\n' "$l" | ZM_PK="$1" awk '
+		{
+			s = $0
+			gsub(/[",:;\[\]{}()=]+/, " ", s)
+			n = split(s, w, /[ \t]+/)
+			for (i = 1; i <= n; i++) if (w[i] == ENVIRON["ZM_PK"]) { f = 1; exit }
+		}
+		END { exit !f }'
+}
+
 _stl_plug_add() {
 	local m
 	_stl_arch_fix
@@ -29018,7 +29080,7 @@ stl_engine_install() {
 		mods="$(for m in $mods $(_stl_mods_present); do echo "$m"; done | awk '!s[$0]++' | tr '\n' ' ')"
 	fi
 	_st_ver_lt "$ver" 2.1.0 || { p21=1; for m in $mods; do [ "$m" = tgws ] || plug="$plug $m"; done; }
-	pkgs="steer-core$([ -n "$p21" ] || for m in $mods; do printf ' steer-%s' "$m"; done)"
+	pkgs="steer-core$([ -n "$p21" ] || for m in $mods; do case " $STL_LIB_MODS " in *" $m "*) continue ;; esac; printf ' steer-%s' "$m"; done)"
 	[ -z "$p21" ] && [ -z "$STL_PURGE" ] && stl_v2 && _pkg_is_installed steer-extended && pkgs="$pkgs steer-extended"
 	if [ -n "$STL_MODS_ONLY" ] && stl_v2 && [ "$(stl_version)" = "$ver" ] && [ -n "$p21" ]; then
 		STL_NEW=""; STL_PKGS=""
@@ -29128,6 +29190,15 @@ stl_engine_install() {
 		_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
 	fi
 	[ -n "$plug" ] && { _stl_plug_add $plug || rc=1; }
+	# Ядро 2.2+ держит сетевой стек в плагине net1: без него не поднимаются vless, hysteria2, proxy,
+	# warpbox и xsteer. Дотягиваем его молча и только если ядро само его знает — сбой здесь не должен
+	# валить установку, потому что пакет ядра может принести net1 с собой.
+	if [ -n "$p21" ] && ! _st_ver_lt "$ver" "$STL_LIB_VER" && stl_v2 && ! _stl_mod_x "$STL_LIB_MODS" && _stl_plug_known "$STL_LIB_MODS"; then
+		_stl_plug_add "$STL_LIB_MODS" >&2 || _stl_say "Плагин $STL_LIB_MODS (сетевой стек ядра) не встал — проверьте vless/hysteria2/proxy после установки"
+	fi
+	# Пакет ядра перезаписывает /etc/init.d/steer и стирает строку zm-nopq — возвращаем её до перезапуска,
+	# иначе демон поднимается без STEER_NOPQ=1 и ловит таймауты рукопожатия на ТСПУ
+	_st_nopq_want && _st_nopq_patch >/dev/null 2>&1
 	if [ -n "$was_on" ]; then stl_restart >/dev/null 2>&1; else stl_stop; fi
 	[ "$rc" = 0 ] || return 1
 	STL_VER_C=""
@@ -30030,6 +30101,8 @@ _st_install_steer() {
 	fi
 	for p in $STL_NEW; do _st_own "pkg $p"; done
 	_rb_rpcd_ensure
+	# Покрывает engine, engine_ver, первую установку и автообновление: если строка не легла, человек увидит предупреждение
+	_st_nopq_sync || :
 	return 0
 }
 
@@ -51914,7 +51987,7 @@ return view.extend({
 						]),
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
-				} else if (data.exit === 'vpn') mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + ' ', vpnBadge() ])));
+				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
 				else if (data.exit === 'warp') mainCard.appendChild(row('Сервисы идут через', badge(ts[1], warpName() + ' · ' + ts[0])));
 				else mainCard.appendChild(row('Сервисы идут через', badge('zm-warn', 'выберите VPN или WARP')));
 				var dAll = devAllCount();
@@ -52746,12 +52819,22 @@ return view.extend({
 			return items;
 		}
 
+		function chkClean(x) {
+			if (Array.isArray(x)) return x.map(chkClean);
+			if (typeof x !== 'string') return x;
+			return x.replace(/\s*—\s*masquerade не нужен.*$/, '');
+		}
+		function chkItemClean(i) { return [ i[0], chkClean(i[1]), chkClean(i[2]), chkClean(i[3]), i[4] ]; }
+		function chkUniq(items) {
+			var seen = {};
+			return items.filter(function(i) { var k = i[0] + '|' + JSON.stringify(i[1]) + '|' + JSON.stringify(i[2]); if (seen[k]) return false; seen[k] = true; return true; });
+		}
 		function chkGroups() {
 			var out = [], dl = diagRes ? chkDiagList() : [];
-			if (dl.length) out.push({ id: 'conn', title: 'Подключение', items: dl });
+			if (dl.length) out.push({ id: 'conn', title: 'Подключение', items: chkUniq(dl.map(chkItemClean)) });
 			(chkRes && chkRes.groups ? chkRes.groups : []).forEach(function(g) {
 				var its = (g.items || []).map(function(i) { return [ i.v, i.what, i.why || '', i.tip || '', '' ]; });
-				if (its.length) out.push({ id: g.id || 'g', title: g.title || 'Проверка', items: its });
+				if (its.length) out.push({ id: g.id || 'g', title: g.title || 'Проверка', items: chkUniq(its.map(chkItemClean)) });
 			});
 			return out;
 		}
@@ -52818,13 +52901,14 @@ return view.extend({
 			groups.forEach(function(g) {
 				var bad = g.items.filter(function(i) { return i[0] === 'fail'; }).length;
 				var warn = g.items.filter(function(i) { return i[0] === 'warn'; }).length;
-				var sec = E('div', { 'class': 'zm-chk-sec' + (chkOpen[g.id] === false ? ' zm-fold' : '') });
-				sec.appendChild(E('button', { 'class': 'zm-chk-sec-h', 'type': 'button', 'click': function() { chkOpen[g.id] = chkOpen[g.id] === false; renderCheck(); } }, [
+				var isOpen = chkOpen[g.id] !== undefined ? chkOpen[g.id] : (bad > 0 || warn > 0);
+				var sec = E('div', { 'class': 'zm-chk-sec' + (isOpen ? '' : ' zm-chk-closed') });
+				sec.appendChild(E('button', { 'class': 'zm-chk-sec-h', 'type': 'button', 'aria-expanded': isOpen ? 'true' : 'false', 'click': function() { chkOpen[g.id] = !isOpen; renderCheck(); } }, [
 					E('span', { 'class': 'zm-chk-sec-t' }, g.title),
 					E('span', { 'class': 'zm-chk-pill ' + (bad ? 'zm-bad' : warn ? 'zm-warn' : 'zm-ok') }, bad ? String(bad) : warn ? String(warn) : String(g.items.length)),
 					E('span', { 'class': 'zm-chk-caret' }, '›')
 				]));
-				if (chkOpen[g.id] !== false) {
+				if (isOpen) {
 					var box = E('div', { 'class': 'zm-chk-list' });
 					g.items.forEach(function(i) {
 						var body = [ E('span', {}, [].concat(i[1], i[2] ? ' — ' + i[2] : '')) ];
@@ -60721,8 +60805,10 @@ html.zm-theme-dark .zm-card {
 .zm-chk-note::before { content: "· "; }
 .zm-chk-run { font-weight: 700; letter-spacing: .01em; }
 .zm-chk-bar { position: relative; height: 3px; margin: 2px 0 8px; border-radius: 3px; background: rgba(127,127,127,.16); overflow: hidden; }
-.zm-chk-bar > i { position: absolute; top: 0; bottom: 0; left: -42%; width: 42%; border-radius: 3px; background: linear-gradient(90deg, rgba(14,143,208,0), #0e8fd0, rgba(14,143,208,0)); animation: zm-chk-slide 1.15s ease-in-out infinite; }
-@keyframes zm-chk-slide { 0% { left: -42%; } 100% { left: 100%; } }
+.zm-chk-bar > i { position: absolute; top: 0; bottom: 0; left: 0; width: 42%; border-radius: 3px; background: linear-gradient(90deg, rgba(14,143,208,0), #0e8fd0, rgba(14,143,208,0)); transform: translateX(-100%); animation: zm-chk-slide 1.15s ease-in-out infinite; will-change: transform; }
+@keyframes zm-chk-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(238%); } }
+/* Ход проверки — индикатор состояния, а не украшение: под «уменьшенным движением» оставляем его живым */
+@media (prefers-reduced-motion: reduce) { html .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; } }
 .zm-chk-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 4px 0 10px; }
 .zm-chk-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .zm-chk-pill.zm-ok { background: rgba(46,160,67,.13); color: #1a7f37; }
@@ -60737,9 +60823,11 @@ html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
 .zm-chk-sec-h { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .zm-chk-sec-t { flex: 1 1 auto; font-weight: 700; font-size: 13px; }
 .zm-chk-caret { opacity: .45; font-size: 15px; line-height: 1; transform: rotate(90deg); transition: transform .15s; }
-.zm-chk-sec.zm-fold .zm-chk-caret { transform: rotate(0deg); }
-.zm-chk-sec .zm-row.zm-chk { border-top: 1px solid rgba(127,127,127,.12); }
-.zm-chk-sec .zm-row.zm-chk:first-child { border-top: 0; }
+.zm-chk-sec.zm-chk-closed .zm-chk-caret { transform: rotate(0deg); }
+.zm-chk-sec-h { min-height: 36px; }
+.zm-chk-sec-h .zm-chk-pill { flex: 0 0 34px; box-sizing: border-box; width: 34px; height: 22px; padding: 0; justify-content: center; }
+.zm-chk-sec-h .zm-chk-caret { flex: 0 0 12px; width: 12px; text-align: center; }
+.zm-chk-sec .zm-row.zm-chk { border-top: 0; border-bottom: 0; background: none; box-shadow: none; }
 @media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
 
 .zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 100%; }
@@ -61936,6 +62024,7 @@ html.zm-theme-dark .zm-tt-tile { border-color: rgba(255,255,255,.12); background
 .zm-rkn-src .zm-seg { max-width: 420px; }
 .zm-rkn-src .zm-hint { margin: 6px 0 0; }
 @media (prefers-reduced-motion: reduce) { html .zm-badge.zm-busy .zm-dot { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; } }
+@media (prefers-reduced-motion: reduce) { html .zm-tt-run-t::before { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; } }
 .zm-tt-nowbox { display: flex; flex-direction: column; gap: 7px; font-size: 13px; font-weight: 400; min-width: 0; }
 .zm-tt-now-o { font-size: 12px; font-weight: 600; opacity: .7; }
 .zm-tt-now-l { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
@@ -77981,6 +78070,8 @@ html.zm-theme-dark .zmw-body .zm-toast-spin, html.zm-theme-dark.zmw-body .zm-toa
 	html .zmw-nav-item[data-route="thanks"] .zmw-nav-ico .zmw-i, html .zm-kv-thx .zm-kv-i svg { animation-duration: 1.8s !important; animation-iteration-count: infinite !important; }
 	html .zm-ok .zm-dot::after, html .zm-sx-info .zm-dot::after, html .zmw-nav-dot.zmw-on::after { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
 	html .zmw-nav-dot.zmw-stop { animation-duration: 1.6s !important; animation-iteration-count: infinite !important; }
+	html .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
+	html .zm-tt-run-t::before, html .zm-badge.zm-busy .zm-dot { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; }
 }
 #zmw-view .zm-node { border-color: var(--border); background: var(--surface-2); border-radius: 14px; }
 html.zm-theme-dark #zmw-view .zm-node:not(.zm-active) { background: var(--surface-2); border-color: var(--border); }
@@ -79395,6 +79486,7 @@ html[data-zm-tint]:not(.zm-dust-on) .zmw-top { --zmw-top-bg: var(--bg) !importan
 html[data-zm-tint]:not(.zm-dust-on) :is(#zmw-view .zm-card, .zmw-theme-menu, #zmw-view .zm-actions.zmw-tabs) { background-color: var(--surface-solid) !important; }
 html[data-zm-motion="0"] *, html[data-zm-motion="0"] *::before, html[data-zm-motion="0"] *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 html[data-zm-motion="0"] .zm-toast-spin, html[data-zm-motion="0"] .zm-reboot-spin, html[data-zm-motion="0"] .zmw-btn-primary.zmw-loading::after, html[data-zm-motion="0"] .zm-find-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
+html[data-zm-motion="0"] .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
 html.zm-dust-on[data-zm-glass="0"] { --zm-glass: 100% !important; --zm-glass-side: 100% !important; --zm-glass-auto: 100% !important; --zm-glass-on: 100% !important; --zm-glass-in: 100% !important; --zm-glass-in3: 100% !important; }
 html.zm-dust-on[data-zm-glass="0"] .zmw-top { --zmw-top-bg: var(--bg) !important; }
 html[data-zm-radio="0"] .zmw-radio, html[data-zm-radio="0"] .zmw-radio-menu { display: none !important; }
