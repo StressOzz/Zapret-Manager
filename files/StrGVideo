@@ -89,3 +89,8 @@
 --dpi-desync-split-pos=midsld
 --dpi-desync-fooling=md5sig,badsum
 --dpi-desync-repeats=2
+#gVideo12
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+--dpi-desync=multidisorder
+--dpi-desync-split-pos=1,midsld-1
