@@ -76,6 +76,7 @@ bambulab.com
 skillbox.pro
 tarantool.io
 kalay.net.cn
+koronapay.com
 fanatical.com
 mchose.com.cn
 voidboost.one
@@ -756,12 +757,14 @@ blizcon.com
 blizzard.cn
 blizzard.kr
 blizzard.tw
+wowhead.com
 blizzard.com
 warcraft.com
 blzstatic.com
 overwatch.com
 starcraft.com
 blizzard.games
+curseforge.com
 starcraft2.com
 blizzardapp.com
 bnetstorage.com
