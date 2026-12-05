@@ -286,6 +286,7 @@ tiktokrow-cdn.com
 tiktokglobalshopv.com
 #################################### Hoyoverse
 hoyo.link
+mihoyo.com
 hoyolab.com
 yuanshen.com
 hoyoverse.com
