@@ -25323,9 +25323,7 @@ _mx_default_device() {
 }
 
 _mx_vpn_groups() {
-	printf '%s\n' 'proxy-groups:' '  - name: VPN' '    type: select' '    proxies:' \
-		'      - VPN-Auto' '    use:' '      - Подписка' '' \
-		'  - name: VPN-Auto' '    type: fallback' '    use:' '      - Подписка' \
+	printf '%s\n' 'proxy-groups:' '  - name: VPN' '    type: fallback' '    use:' '      - Подписка' \
 		'    empty-fallback: REJECT' '    url: https://google.com/generate_204' \
 		'    interval: 300' '    expected-status: 204' ''
 	if [ "${1:-}" = dual ]; then
