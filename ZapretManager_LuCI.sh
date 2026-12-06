@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.104
+# Version: 5.105
 ZM_VERSION_EOF
 set -e
 
@@ -3421,6 +3421,9 @@ _hosts_block() {
 			"216.24.57.251 www.tapeop.dev tapeop.dev" \
 			"216.24.57.3 www.tapeop.dev tapeop.dev" ;;
 		finland) echo "#Discord Finland"; awk 'BEGIN { for (i = 10000; i <= 10199; i++) print "104.25.158.178 finland" i ".discord.media" }' ;;
+		ytpics) printf '%s\n' \
+			"#Youtube pictures" \
+			"142.251.147.6 i.ytimg.com" ;;
 		*) return 1 ;;
 	esac
 }
@@ -3434,7 +3437,7 @@ _hosts_drop_lines() {
 	rm -f "$tmp" "$list"
 }
 
-HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox githubraw github tapeop finland"
+HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics githubraw github tapeop finland"
 _hosts_src() {
 	if grep -q '^### dns.malw.link: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then echo malw
 	elif grep -q '^### geohide.ru: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then
@@ -6493,6 +6496,9 @@ STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
+# Минимум net1 берём из version.json (products.steer.net1_min), это запасное значение.
+# Выше того, что реально лежит в индексе плагинов, не пинить: net1 1.9.2 из 2.4.2 —
+# переиздание, индекс отдаёт 1.9.1, и запрос 1.9.2 гонял бы ensure на каждом прогоне.
 STL_NET1_VER="1.7.0"
 STL_NET1_CORE="2.3.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
@@ -7181,7 +7187,7 @@ _st_warp_first() {
 }
 
 ST_WARP_POOLS="188.114.96. 188.114.97. 188.114.98. 188.114.99. 162.159.192. 162.159.193. 162.159.195. 8.34.70. 8.34.146. 8.39.214. 8.39.204. 8.6.112. 8.35.211. 8.39.125. 8.47.69."
-ST_WARP_PORTS="2408 500 1701 4500"
+ST_WARP_PORTS="2408 500 1701 4500 987"
 ST_WARP_PORTS_EXT="854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 946 955 968 987 988 1002 1010 1014 1018 1070 1074 1180 1387 1843 2371 2506 3138 3476 3581 3854 4177 4198 4233 5279 5956 7103 7152 7156 7281 7559 8319 8742 8854 8886"
 ST_WARP_RAND=10
 ST_WARP_HS_WAIT=8
@@ -11058,9 +11064,31 @@ do_tg_remove_socks5() {
 	_zm_rm_done "$rc" "TG WS Proxy SOCKS5"
 }
 
+_tg_rs_pkgs() {
+	local p miss="" bad=""
+	for p in ip-full kmod-nft-tproxy; do
+		_pkg_is_installed "$p" || miss="$miss $p"
+	done
+	[ -z "$miss" ] && return 0
+	echo "==> Для Rust-прокси не хватает пакетов:$miss — устанавливаем"
+	$UPDATE >&2
+	# shellcheck disable=SC2086
+	$INSTALL $miss >&2
+	for p in $miss; do
+		_pkg_is_installed "$p" || bad="$bad $p"
+	done
+	if [ -n "$bad" ]; then
+		echo "!! Не установилось:$bad — прокси поставится, но прозрачное проксирование (TPROXY) может не заработать"
+	else
+		echo "   ✓ Зависимости на месте:$miss"
+	fi
+	return 0
+}
+
 do_tg_install_rust() {
 	_ensure_deps
 	echo "==> Устанавливаем TG WS Proxy Rust"
+	_tg_rs_pkgs
 	local file url tmp_archive tmp_dir secret tag
 	_tg_arch_init
 	file="$(_tg_arch_rs)" || { echo "ОШИБКА: архитектура не поддерживается ($TG_ARCH)"; return 1; }
@@ -29186,7 +29214,7 @@ _stl_plug_known() {
 	printf '%s\n' "$l" | ZM_PK="$1" awk '
 		{
 			s = $0
-			gsub(/[",:;\[\]{}()=]+/, " ", s)
+			gsub(/[^A-Za-z0-9_.-]+/, " ", s)
 			n = split(s, w, /[ \t]+/)
 			for (i = 1; i <= n; i++) if (w[i] == ENVIRON["ZM_PK"]) { f = 1; exit }
 		}
@@ -30651,13 +30679,33 @@ _st_warp_prescreen() {
 }
 
 _st_warp_ports() {
-	local f="$ST_DIR/warp.ports" ok="" p list="$ST_WARP_PORTS" t
+	local f="$ST_DIR/warp.ports" ok="" p list="$ST_WARP_PORTS" t chk rc
 	if [ -s "$f" ]; then
 		t="$(date -r "$f" +%s 2>/dev/null || echo 0)"
-		[ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ] && { cat "$f"; return 0; }
-		rm -f "$f"
+		chk="$f.chk"
+		if [ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ]; then
+			# Порты, которые были открыты 12 часов назад, могли закрыть: возраст файла
+			# ничего не говорит о том, что живы UDP-порты. Проверяем кеш дешёвым
+			# рукопожатием, но не чаще раза в 10 минут — иначе лишняя задержка.
+			if [ -z "$3" ] || { [ -f "$chk" ] && [ -z "$(find "$chk" -mmin +10 2>/dev/null)" ]; }; then
+				cat "$f"; return 0
+			fi
+			ok="$(cat "$f")"; p=""
+			for t in $ok; do p="$p $3:$t"; done
+			ok="$(_st_warp_prescreen "$1" $p)"; rc=$?
+			if [ "$rc" = 2 ]; then cat "$f"; return 0; fi
+			if [ -n "$ok" ]; then
+				ok="$(printf '%s\n' $ok | sed 's/.*://' | tr '\n' ' ')"
+				ok="${ok% }"
+				echo "$ok" > "$f"
+				touch "$chk"
+				printf '%s\n' "$ok"; return 0
+			fi
+			ok=""
+		fi
+		rm -f "$f" "$chk"
 	fi
-	local ST_WARP_HS_WAIT="$ST_WARP_HS_WAIT" eps="" got rc
+	local ST_WARP_HS_WAIT="$ST_WARP_HS_WAIT" eps="" got
 	[ "$4" = ext ] && { list="$ST_WARP_PORTS_EXT"; ST_WARP_HS_WAIT=3; }
 	for p in $list; do eps="$eps $3:$p"; done
 	got="$(_st_warp_prescreen "$1" $eps)"; rc=$?
@@ -30676,6 +30724,7 @@ _st_warp_ports() {
 	fi
 	[ -n "$ok" ] || return 1
 	echo "$ok" > "$f"
+	touch "$f.chk"
 	echo "$ok"
 }
 
@@ -55189,6 +55238,7 @@ var LABELS = {
 	rutracker: [ 'rutracker.org', 'Торренты' ],
 	scell: [ 'Supercell', 'Clash, Brawl Stars' ],
 	roblox: [ 'Картинки Roblox', 'tr.rbxcdn.com — аватары и превью' ],
+	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — превью и миниатюры' ],
 	githubraw: [ 'GitHub Raw', 'githubusercontent.com' ],
 	github: [ 'GitHub', 'Код и релизы' ],
 	tapeop: [ 'tapeop.dev', 'Сайт' ],
