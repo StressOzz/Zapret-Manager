@@ -25298,10 +25298,6 @@ _mt_has_lists() {
 
 _mx_controller_default() {
 	local ip
-	if [ ! -f "$MX_OPEN" ]; then
-		printf '%s\n' '0.0.0.0:9090'
-		return
-	fi
 	ip="$(_zm_lan_ip | awk -F. '
 		NF == 4 && $0 != "0.0.0.0" {
 			for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit
@@ -25325,9 +25321,10 @@ _mx_default_device() {
 _mx_vpn_groups() {
 	printf '%s\n' 'proxy-groups:' '  - name: VPN' '    type: fallback' '    use:' '      - Подписка' \
 		'    empty-fallback: REJECT' '    url: https://google.com/generate_204' \
-		'    interval: 300' '    expected-status: 204' ''
+		'    interval: 300' '    expected-status: 204'
 	if [ "${1:-}" = dual ]; then
-		printf '%s\n' '  - name: WARP' '    type: select' '    proxies:' '      - WARP-Cloudflare' '' \
+		printf '%s\n' '    exclude-type: Direct|Pass|Compatible' '' \
+			'  - name: WARP' '    type: select' '    proxies:' '      - WARP-Cloudflare' '' \
 			'  - name: GLOBAL' '    type: select' '    proxies:' '      - VPN' '      - WARP' ''
 	fi
 	printf '%s\n' 'rules:' '  - MATCH,VPN' ''
@@ -25346,7 +25343,9 @@ _mx_provider() {
 }
 
 _mx_layout_tail() {
-	printf '%s\n' 'listeners:' '  - name: zm-mihomo-warp' '    type: socks' \
+	printf '%s\n' 'listeners:' '  - name: zm-mihomo-vpn' '    type: mixed' \
+		'    listen: 127.0.0.1' '    port: 7890' '    udp: true' '    proxy: VPN' '' \
+		'  - name: zm-mihomo-warp' '    type: socks' \
 		'    listen: 127.0.0.1' '    port: 7891' '    udp: true' '    proxy: WARP' '' \
 		'proxies:' '  - name: WARP-Cloudflare' '    type: reject' ''
 	_mx_vpn_groups dual
@@ -25354,10 +25353,28 @@ _mx_layout_tail() {
 	_mx_provider clear
 }
 
-_mx_layout_wired() {
-	[ "$(uci -q get network.Mihomo.device)" = MihomoVPN ] &&
+_mx_tunnels_wired() {
+	local device=Mihomo file=main.yml zone instance
+	if [ -n "$(_mx_layout_first)" ]; then
+		device=MihomoVPN
+		file=zm-vpn.yml
+		# Builds distributed before this change used main.yml for the first instance.
+		[ -f /etc/hev-socks5-tunnel/zm-vpn.yml ] || file=main.yml
 		[ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ] &&
-		[ "$(uci -q get hev-socks5-tunnel.zm_warp.conffile)" = /etc/hev-socks5-tunnel/zm-warp.yml ]
+			[ "$(uci -q get hev-socks5-tunnel.zm_warp.enabled)" = 1 ] &&
+			[ "$(uci -q get hev-socks5-tunnel.zm_warp.conffile)" = /etc/hev-socks5-tunnel/zm-warp.yml ] &&
+			grep -qx '  name: MihomoWARP' /etc/hev-socks5-tunnel/zm-warp.yml || return 1
+	fi
+	[ "$(uci -q get network.Mihomo.device)" = "$device" ] &&
+		grep -qx "  name: $device" "/etc/hev-socks5-tunnel/$file" || return 1
+	instance="$(uci -q -X show hev-socks5-tunnel | awk -F= -v path="'/etc/hev-socks5-tunnel/$file'" '
+		$1 ~ /\.conffile$/ && $2==path {sub(/\.conffile$/, "", $1);print $1}')"
+	[ "$(uci -q get "$instance.enabled")" = 1 ] || return 1
+	zone="$(uci -q -X show firewall | sed -n "s/^\(firewall\.[^.]*\)\.name='Mihomo'$/\1/p")"
+	case "$zone" in firewall.*) ;; *) return 1 ;; esac
+	case " $(uci -q get "$zone.network") " in *' Mihomo '*) ;; *) return 1 ;; esac
+	case "$device: $(uci -q get "$zone.network") " in Mihomo:*|*' MihomoWARP '*) return 0 ;; esac
+	return 1
 }
 
 _mx_layout_available() {
@@ -25368,7 +25385,9 @@ _mx_layout_available() {
 		! uci -q get hev-socks5-tunnel.zm_warp >/dev/null || return 1
 	routes="$(ip -4 route show table all match 198.18.1.1/32)" || return 1
 	[ -z "$(printf '%s\n' "$routes" | awk 'NF && $1!="default" && $2!="default"')" ] || return 1
-	! netstat -ln 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ && $4 ~ /:7891$/ { used=1 } END { exit !used }'
+	routes="$(ip -4 route show table all match 198.18.0.1/32)" || return 1
+	[ -z "$(printf '%s\n' "$routes" | awk 'NF && $1!="default" && $2!="default"')" ] || return 1
+	! netstat -ln 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ && $4 ~ /:789[01]$/ { used=1 } END { exit !used }'
 }
 
 _mx_hev_config() {
@@ -25395,9 +25414,9 @@ _mx_wait_layout() {
 	return 1
 }
 
-_mx_layout_edit() (
+_mx_with_lock() (
 	umask 077
-	local dir lock="$JOBS_DIR/mixomo.config.lock" lock_dir=""
+	local lock="$JOBS_DIR/mixomo.config.lock" lock_dir=""
 	mkdir -p "$JOBS_DIR" || return 1
 	if command -v flock >/dev/null 2>&1; then
 		exec 9>"$lock" || return 1
@@ -25407,8 +25426,16 @@ _mx_layout_edit() (
 		find "$lock_dir" -maxdepth 0 -type d -mmin +10 -exec rmdir {} \; 2>/dev/null || :
 		mkdir "$lock_dir" || { echo '{"error":"идёт изменение конфигурации Mixomo"}'; return 1; }
 	fi
-	trap '[ -z "${dir:-}" ] || rm -rf "$dir"; [ -z "$lock_dir" ] || rmdir "$lock_dir"' EXIT
+	trap '[ -z "$lock_dir" ] || rmdir "$lock_dir"' EXIT
+	"$@"
+)
+
+_mx_layout_edit() { _mx_with_lock _mx_layout_session "$@"; }
+
+_mx_layout_session() (
+	local dir
 	dir="$(mktemp -d "$MIHOMO_DIR/.zm-exit.XXXXXX")" || return 1
+	trap 'rm -rf "$dir"' EXIT
 	cp -p "$MIHOMO_CONF" "$dir/original" || return 1
 	"$@"
 )
@@ -25440,11 +25467,30 @@ _mx_layout_apply() {
 	[ -s "$dir/config" ] &&
 		GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$dir/config" >/dev/null 2>&1 &&
 		cmp -s "$dir/original" "$MIHOMO_CONF" || return 1
-	cmp -s "$dir/config" "$MIHOMO_CONF" && _mx_layout_ports && return 0
+	if cmp -s "$dir/config" "$MIHOMO_CONF" && _mx_layout_ports; then
+		_mx_layout_probe "${1:-}"
+		return
+	fi
 	cp "$dir/original" "$dir/backup" && mv -f "$dir/backup" "$MIHOMO_CONF.bak" &&
 		cp "$dir/config" "$dir/config.applied" && mv -f "$dir/config" "$MIHOMO_CONF" || return 1
-	if /etc/init.d/mihomo restart >/dev/null 2>&1 && _mx_wait_layout; then return 0; fi
+	if /etc/init.d/mihomo restart >/dev/null 2>&1 && _mx_wait_layout && _mx_layout_probe "${1:-}"; then return 0; fi
 	_mx_layout_restore || echo '   · не удалось полностью восстановить Mihomo' >&2
+	return 1
+}
+
+_mx_layout_probe() {
+	local port url result alternate
+	case "$1" in
+		WARP) port=7891; alternate=https://1.1.1.1/cdn-cgi/trace ;;
+		VPN) port=7890; alternate=https://google.com/generate_204 ;;
+		*) return 0 ;;
+	esac
+	for url in https://www.cloudflare.com/cdn-cgi/trace "$alternate"; do
+		result="$(curl -q --noproxy '' --socks5-hostname "127.0.0.1:$port" \
+			--connect-timeout 4 --max-time 8 -fsS "$url" 2>/dev/null)" || continue
+		[ "$1" = VPN ] && return 0
+		printf '%s\n' "$result" | tr -d '\r' | grep -Eq '^warp=(on|plus)$' && return 0
+	done
 	return 1
 }
 
@@ -25466,11 +25512,17 @@ _mt_route_groups() {
 _mx_warp_first_lists() {
 	local running=0
 	[ -s "$MAGITRICKLE_CONF" ] || return 0
+	[ -s "$MIHOMO_DIR/.zm_magi_seed" ] &&
+		[ "$(sha256sum "$MAGITRICKLE_CONF")" = "$(cat "$MIHOMO_DIR/.zm_magi_seed")" ] || return 0
 	_mt_route_groups "$MAGITRICKLE_CONF" MihomoVPN MihomoWARP > "$dir/check-magi" || return 1
 	cmp -s "$dir/check-magi" "$MAGITRICKLE_CONF" && return 0
 	if pidof magitrickled >/dev/null 2>&1; then
 		/etc/init.d/magitrickle stop >/dev/null 2>&1 || return 1
 		running=1
+	fi
+	if [ "$(sha256sum "$MAGITRICKLE_CONF")" != "$(cat "$MIHOMO_DIR/.zm_magi_seed")" ]; then
+		[ "$running" = 0 ] || { /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; }
+		return
 	fi
 	if cp -p "$MAGITRICKLE_CONF" "$dir/magi.original" &&
 		cp -p "$MAGITRICKLE_CONF" "$dir/magi.next" &&
@@ -25489,7 +25541,9 @@ _mx_warp_first_lists() {
 }
 
 
-do_mixomo_install() {
+do_mixomo_install() { _mx_with_lock _mx_install; }
+
+_mx_install() {
 	if [ ! -s "$MIHOMO_CONF" ] && ! _mx_layout_available; then
 		echo "ОШИБКА: имя интерфейса, порт 7891 или адрес 198.18.1.1 заняты — проверьте настройки перед установкой Mixomo"
 		return 1
@@ -25581,7 +25635,7 @@ do_mixomo_install() {
 	rm -f "$tmp"
 	"$MIHOMO_BIN" -v >/dev/null 2>&1 || { echo "ОШИБКА: ядро Mihomo не запускается — возможно, неверная архитектура"; return 1; }
 
-	if [ -f "$MIHOMO_CONF" ] && grep -q "mixed-port: 7890" "$MIHOMO_CONF"; then
+	if [ -n "$(_mx_layout_first)" ] || grep -q '^mixed-port:[[:space:]]*7890\([[:space:]]\|$\)' "$MIHOMO_CONF" 2>/dev/null; then
 		echo "==> Используем существующую конфигурацию"
 	else
 		if [ -f "$MIHOMO_CONF" ]; then
@@ -25589,13 +25643,9 @@ do_mixomo_install() {
 			echo "==> Найден старый конфиг без mixed-port — сохранён как config.yaml.bak"
 		fi
 		echo "==> Создаём базовую конфигурацию"
-		if [ ! -e "$MIHOMO_CONF" ] && [ ! -e "$ZM_STATE_DIR/mx.secret" ]; then
-			mkdir -p "$ZM_STATE_DIR" && : > "$MX_OPEN" ||
-				{ echo "ОШИБКА: не удалось сохранить режим доступа к панели Mihomo"; return 1; }
-		fi
 		{
 			printf '%s\n' \
-				'# ZM Mixomo first: none' 'mode: rule' 'ipv6: false' 'mixed-port: 7890' 'log-level: error' 'allow-lan: false' \
+				'# ZM Mixomo first: none' 'mode: rule' 'ipv6: false' 'log-level: error' 'allow-lan: false' \
 				'unified-delay: true' 'tcp-concurrent: false' 'find-process-mode: off' \
 				"external-controller: $(_mx_controller_default)" 'external-ui: ./ui' 'routing-mark: 2' \
 				'profile:' '  store-selected: true' '  store-fake-ip: true' '  tracing: true' \
@@ -25614,7 +25664,7 @@ do_mixomo_install() {
 				''
 			_mx_layout_tail
 		} > "$MIHOMO_CONF.new" &&
-			chmod 600 "$MIHOMO_CONF.new" &&
+			chmod 600 "$MIHOMO_CONF.new" && _mx_prepare_access "$MIHOMO_CONF.new" &&
 			GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$MIHOMO_CONF.new" >/dev/null 2>&1 &&
 			mv -f "$MIHOMO_CONF.new" "$MIHOMO_CONF" || {
 			rm -f "$MIHOMO_CONF.new"
@@ -25646,9 +25696,14 @@ do_mixomo_install() {
 	else
 		opkg list-installed 2>/dev/null | grep -q '^hev-socks5-tunnel ' || { echo "ОШИБКА: не удалось установить hev-socks5-tunnel — проверьте интернет и репозитории пакетов"; return 1; }
 	fi
-	if ! _mx_layout_wired; then
+	if ! _mx_tunnels_wired; then
 		_mx_install_tunnels || { echo "ОШИБКА: не удалось настроить интерфейсы Mixomo"; return 1; }
+	elif [ ! -e "/sys/class/net/$(uci -q get network.Mihomo.device)" ] ||
+		{ [ -n "$(_mx_layout_first)" ] && [ ! -e /sys/class/net/MihomoWARP ]; }; then
+		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || return 1
 	fi
+	/etc/init.d/hev-socks5-tunnel enable >/dev/null 2>&1 ||
+		{ echo "ОШИБКА: не удалось включить автозапуск интерфейсов Mixomo"; return 1; }
 
 	echo "==> Устанавливаем MagiTrickle"
 	local seed_mt=0
@@ -25657,7 +25712,11 @@ do_mixomo_install() {
 
 	if [ -x /etc/init.d/magitrickle ] && [ "$seed_mt" = 1 ]; then
 		echo "==> Загружаем список ITDog в MagiTrickle. По умолчанию группы выключены"
-		_mt_apply_list "$MT_URL_ITDOG" disabled || echo "!! Не удалось подготовить список ITDog — его можно выбрать позже на вкладке Mixomo"
+		if _mt_apply_list "$MT_URL_ITDOG" disabled; then
+			sha256sum "$MAGITRICKLE_CONF" > "$MIHOMO_DIR/.zm_magi_seed"
+		else
+			echo "!! Не удалось подготовить список ITDog — его можно выбрать позже на вкладке Mixomo"
+		fi
 	fi
 
 	echo "==> Запускаем сервисы"
@@ -25682,81 +25741,156 @@ do_mixomo_install() {
 	echo "==> Готово, Mixomo установлен"
 }
 
-_mx_install_tunnels() {
-	local device=Mihomo dual=0 confdir=/etc/hev-socks5-tunnel
+_mx_stage_uci() { uci -c "$stage/uci" -P "$stage/delta" "$@"; }
+
+_mx_network_rollback() {
+	local file path failed=0
+	for file in $written; do
+		case "$file" in *.yml) path="$confdir/$file" ;; *) path="/etc/config/$file" ;; esac
+		if ! cmp -s "$stage/uci/$file" "$path"; then
+			failed=1
+		elif [ -f "$stage/$file" ]; then
+			mv -f "$stage/$file" "$path" || failed=1
+		else
+			rm -f "$path" || failed=1
+		fi
+	done
+	if [ "$reloaded" = 1 ]; then
+		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || failed=1
+		/etc/init.d/network reload >/dev/null 2>&1 || failed=1
+		/etc/init.d/firewall reload >/dev/null 2>&1 || failed=1
+	fi
+	return "$failed"
+}
+
+_mx_install_tunnels() (
+	umask 077
+	local device=Mihomo dual=0 confdir=/etc/hev-socks5-tunnel vpn=main.yml
+	local file package sections stage written='' reloaded=0 success=0 lan
 	if [ -n "$(_mx_layout_first)" ]; then
 		_mx_layout_available || return 1
 		device=MihomoVPN
 		dual=1
+		vpn=zm-vpn.yml
 	fi
-	mkdir -p "$confdir" &&
-		_mx_hev_config "$device" 198.18.0.1 7890 > "$confdir/main.yml" &&
-		chmod 600 "$confdir/main.yml" || return 1
-	if [ "$dual" = 1 ]; then
-		_mx_hev_config MihomoWARP 198.18.1.1 7891 > "$confdir/zm-warp.yml" &&
-			chmod 600 "$confdir/zm-warp.yml" || return 1
-	fi
-
-	echo "==> Настраиваем сетевой интерфейс и firewall"
-	uci -q delete network.Mihomo
-	local fw_section
-	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.name='Mihomo'" | sed "s/\.name.*//" | sort -u); do
-		uci -q delete "$fw_section"
+	# Refuse an unknown setup rather than rewriting a user-owned zone or TUN.
+	! uci -q get network.Mihomo >/dev/null &&
+		! uci -q get hev-socks5-tunnel.zm_vpn >/dev/null &&
+		! uci -q get firewall.zm_mixomo >/dev/null &&
+		! uci -q get firewall.zm_mixomo_lan >/dev/null &&
+		! uci -q -X show firewall | grep -Eq "^firewall\.[^.]+\.name='Mihomo'$" || {
+		echo 'ОШИБКА: имя интерфейса или зоны Mixomo уже используется'
+		return 1
+	}
+	[ ! -e "$confdir/$vpn" ] && [ ! -e "$confdir/zm-warp.yml" ] || return 1
+	mkdir -p "$confdir" || return 1
+	stage="$(mktemp -d /etc/config/.zm-mixomo.XXXXXX)" || return 1
+	trap '[ "$success" = 1 ] || _mx_network_rollback || echo "ОШИБКА: не удалось полностью восстановить настройки сети" >&2; rm -rf "$stage"' EXIT
+	trap 'exit 1' HUP INT TERM
+	mkdir "$stage/uci" "$stage/delta" || return 1
+	for package in network firewall hev-socks5-tunnel; do
+		[ -z "$(uci changes "$package")" ] &&
+			cp -p "/etc/config/$package" "$stage/$package" &&
+			cp -p "$stage/$package" "$stage/uci/$package" || return 1
 	done
-	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.(src|dest)='Mihomo'" | sed -E "s/\.(src|dest).*//" | sort -u); do
-		uci -q delete "$fw_section"
+	_mx_hev_config "$device" 198.18.0.1 7890 > "$stage/uci/$vpn" || return 1
+	sections="$vpn"
+	lan="$(_zm_lan_zone)"
+	case "$lan" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+	_mx_stage_uci -q -X show firewall | grep -Fq ".name='$lan'" || return 1
+	_mx_stage_uci batch <<-EOF_UCI || return 1
+		set network.Mihomo=interface
+		set network.Mihomo.proto=none
+		set network.Mihomo.device=$device
+		set hev-socks5-tunnel.zm_vpn=instance
+		set hev-socks5-tunnel.zm_vpn.enabled=1
+		set hev-socks5-tunnel.zm_vpn.conffile=$confdir/$vpn
+		set firewall.zm_mixomo=zone
+		set firewall.zm_mixomo.name=Mihomo
+		set firewall.zm_mixomo.input=REJECT
+		set firewall.zm_mixomo.output=REJECT
+		set firewall.zm_mixomo.forward=REJECT
+		set firewall.zm_mixomo.masq=1
+		set firewall.zm_mixomo.mtu_fix=1
+		add_list firewall.zm_mixomo.network=Mihomo
+		add_list firewall.zm_mixomo.device=$device
+		set firewall.zm_mixomo_lan=forwarding
+		set firewall.zm_mixomo_lan.src=$lan
+		set firewall.zm_mixomo_lan.dest=Mihomo
+	EOF_UCI
+	if [ "$dual" = 1 ]; then
+		_mx_hev_config MihomoWARP 198.18.1.1 7891 > "$stage/uci/zm-warp.yml" || return 1
+		sections="$sections zm-warp.yml"
+		_mx_stage_uci batch <<-EOF_UCI || return 1
+			set network.MihomoWARP=interface
+			set network.MihomoWARP.proto=none
+			set network.MihomoWARP.device=MihomoWARP
+			set hev-socks5-tunnel.zm_warp=instance
+			set hev-socks5-tunnel.zm_warp.enabled=1
+			set hev-socks5-tunnel.zm_warp.conffile=$confdir/zm-warp.yml
+			add_list firewall.zm_mixomo.network=MihomoWARP
+			add_list firewall.zm_mixomo.device=MihomoWARP
+		EOF_UCI
+	fi
+	for package in firewall network hev-socks5-tunnel; do
+		_mx_stage_uci commit "$package" && [ -z "$(uci changes "$package")" ] &&
+			cmp -s "$stage/$package" "/etc/config/$package" || return 1
 	done
-	uci -q delete firewall.Mihomo
-	uci -q delete firewall.lan_to_Mihomo
-
-	if ! uci -q get hev-socks5-tunnel.@instance[0] >/dev/null 2>&1; then
-		uci add hev-socks5-tunnel instance >/dev/null
-	fi
-	uci set 'hev-socks5-tunnel.@instance[0].enabled=1' &&
-		uci set "hev-socks5-tunnel.@instance[0].conffile=$confdir/main.yml" || return 1
-	if [ "$dual" = 1 ]; then
-		uci set hev-socks5-tunnel.zm_warp=instance &&
-			uci set hev-socks5-tunnel.zm_warp.enabled=1 &&
-			uci set "hev-socks5-tunnel.zm_warp.conffile=$confdir/zm-warp.yml" || return 1
-	fi
-	uci commit hev-socks5-tunnel || return 1
-	/etc/init.d/hev-socks5-tunnel restart >/dev/null 2>&1 || return 1
-	sleep 2
-
-	uci set network.Mihomo=interface &&
-		uci set network.Mihomo.proto=none &&
-		uci set "network.Mihomo.device=$device" || return 1
-	if [ "$dual" = 1 ]; then
-		uci set network.MihomoWARP=interface &&
-			uci set network.MihomoWARP.proto=none &&
-			uci set network.MihomoWARP.device=MihomoWARP || return 1
-	fi
-	uci commit network || return 1
-
-	local fw_zone fw_fwd
-	fw_zone=$(uci add firewall zone) &&
-		uci set "firewall.${fw_zone}.name=Mihomo" &&
-		uci set "firewall.${fw_zone}.input=REJECT" &&
-		uci set "firewall.${fw_zone}.output=REJECT" &&
-		uci set "firewall.${fw_zone}.forward=REJECT" &&
-		uci set "firewall.${fw_zone}.masq=1" &&
-		uci set "firewall.${fw_zone}.mtu_fix=1" &&
-		uci add_list "firewall.${fw_zone}.network=Mihomo" || return 1
-	if [ "$dual" = 1 ]; then
-		uci add_list "firewall.${fw_zone}.network=MihomoWARP" &&
-			uci add_list "firewall.${fw_zone}.device=MihomoVPN" &&
-			uci add_list "firewall.${fw_zone}.device=MihomoWARP" || return 1
-	fi
-	fw_fwd=$(uci add firewall forwarding) &&
-		uci set "firewall.${fw_fwd}.src=$(_zm_lan_zone)" &&
-		uci set "firewall.${fw_fwd}.dest=Mihomo" &&
-		uci commit firewall || return 1
+	# fw4 reads the system UCI files. Validate before applying any service changes.
+	for package in firewall network hev-socks5-tunnel; do
+		cp -p "$stage/uci/$package" "$stage/next" &&
+			cmp -s "$stage/$package" "/etc/config/$package" &&
+			mv -f "$stage/next" "/etc/config/$package" || return 1
+		written="$written $package"
+	done
 	if command -v fw4 >/dev/null 2>&1; then fw4 check >/dev/null 2>&1 || return 1; fi
-	/etc/init.d/network reload >/dev/null 2>&1 && /etc/init.d/firewall restart >/dev/null 2>&1
+	for file in $sections; do
+		[ ! -e "$confdir/$file" ] && cp -p "$stage/uci/$file" "$stage/next" &&
+			mv -f "$stage/next" "$confdir/$file" || return 1
+		written="$written $file"
+	done
+	reloaded=1
+	/etc/init.d/network reload >/dev/null 2>&1 &&
+		/etc/init.d/firewall reload >/dev/null 2>&1 &&
+		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || return 1
+	_mx_tunnels_wired || return 1
+	local i=0
+	while [ "$i" -lt 10 ]; do
+		if [ -e "/sys/class/net/$device" ] && { [ "$dual" = 0 ] || [ -e /sys/class/net/MihomoWARP ]; }; then
+			success=1
+			return 0
+		fi
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+)
+
+# Leave the shared package and other users' instances intact.
+_mx_remove_hev() {
+	local file section changed=0
+	for file in zm-vpn.yml zm-warp.yml main.yml; do
+		grep -qxE '  name: (Mihomo|MihomoVPN|MihomoWARP)' "/etc/hev-socks5-tunnel/$file" 2>/dev/null || continue
+		for section in $(uci -q -X show hev-socks5-tunnel | awk -F= -v path="'/etc/hev-socks5-tunnel/$file'" '
+			$1 ~ /\.conffile$/ && $2==path {sub(/\.conffile$/, "", $1);print $1}'); do
+			uci -q delete "$section" || return 1
+			changed=1
+		done
+	done
+	[ "$changed" = 0 ] || { uci commit hev-socks5-tunnel && /etc/init.d/hev-socks5-tunnel reload; } >/dev/null 2>&1 || return 1
+	for file in zm-vpn.yml zm-warp.yml main.yml; do
+		if grep -qxE '  name: (Mihomo|MihomoVPN|MihomoWARP)' "/etc/hev-socks5-tunnel/$file" 2>/dev/null; then
+			rm -f "/etc/hev-socks5-tunnel/$file" || return 1
+		fi
+	done
 }
 
-do_mixomo_remove() {
-	local fw_section rc=0 dual
+do_mixomo_remove() { _mx_with_lock _mx_remove; }
+
+_mx_remove() {
+	local fw_section rc=0 dual package
+	for package in network firewall hev-socks5-tunnel; do
+		[ -z "$(uci changes "$package")" ] || { echo "ОШИБКА: сначала примените или отмените несохранённые сетевые настройки в LuCI"; return 1; }
+	done
 	dual="$(_mx_layout_first)"
 	echo "==> Останавливаем Mihomo"
 	_zm_svc_off mihomo
@@ -25773,35 +25907,27 @@ do_mixomo_remove() {
 	_zm_wipe "$MIHOMO_DIR" /tmp/mihomo* && echo "   ✓ Файлы Mihomo удалены, остатков нет" || rc=1
 
 	echo "==> Убираем hev-socks5-tunnel"
-	_zm_svc_off hev-socks5-tunnel
-	if [ -x /etc/init.d/bytetube ]; then
-		echo "   · hev-socks5-tunnel нужен ByeTube — пакет оставляем, убираем только настройки Mixomo"
-		uci -q delete hev-socks5-tunnel.@instance[0]
-		[ -z "$dual" ] || uci -q delete hev-socks5-tunnel.zm_warp
-		uci commit hev-socks5-tunnel 2>/dev/null
-	else
-		_zm_pkg_purge hev-socks5-tunnel || rc=1
-		_zm_wipe /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /usr/bin/hev-socks5-tunnel || rc=1
-	fi
-	_zm_wipe /etc/hev-socks5-tunnel || rc=1
+	_mx_remove_hev || rc=1
 
 	echo "==> Удаляем интерфейс Mihomo и зону файрвола"
 	if [ -n "$dual" ] && [ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ]; then
 		uci -q delete network.MihomoWARP
 	fi
-	uci -q delete network.Mihomo
-	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.name='Mihomo'" | sed "s/\.name.*//" | sort -u); do
-		uci -q delete "$fw_section"
-	done
-	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.(src|dest)='Mihomo'" | sed -E "s/\.(src|dest).*//" | sort -u); do
-		uci -q delete "$fw_section"
-	done
-	uci -q delete firewall.Mihomo
-	uci -q delete firewall.lan_to_Mihomo
-	uci commit network
-	uci commit firewall
-	/etc/init.d/network reload >/dev/null 2>&1
-	/etc/init.d/firewall restart >/dev/null 2>&1
+	case "$(uci -q get network.Mihomo.device)" in Mihomo|MihomoVPN) uci -q delete network.Mihomo ;; esac
+	if [ "$(uci -q get firewall.zm_mixomo.name)" = Mihomo ]; then
+		uci -q delete firewall.zm_mixomo
+		[ "$(uci -q get firewall.zm_mixomo_lan.dest)" != Mihomo ] || uci -q delete firewall.zm_mixomo_lan
+	else
+		for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "^(firewall\.[^.]+)\.name='Mihomo'$" | sed "s/\.name.*//"); do
+			uci -q delete "$fw_section"
+		done
+		for fw_section in $(uci -X show firewall 2>/dev/null | sed -n 's/^\(firewall\.[^.=]*\)=forwarding$/\1/p'); do
+			if [ "$(uci -q get "$fw_section.src")" = "$(_zm_lan_zone)" ] &&
+				[ "$(uci -q get "$fw_section.dest")" = Mihomo ]; then uci -q delete "$fw_section"; fi
+		done
+	fi
+	uci commit network && uci commit firewall || rc=1
+	/etc/init.d/network reload >/dev/null 2>&1 && /etc/init.d/firewall reload >/dev/null 2>&1 || rc=1
 	echo "   ✓ Интерфейс и правила файрвола убраны"
 
 	echo "==> Удаляем MagiTrickle и его списки"
@@ -25811,7 +25937,7 @@ do_mixomo_remove() {
 	_zm_wipe /etc/magitrickle /etc/init.d/magitrickle /etc/rc.d/*magitrickle /etc/config/magitrickle /var/run/magitrickle* || rc=1
 
 	_zm_cron_drop 'mihomo|magitrickle' "Mixomo"
-	_zm_rm_listed mixomo || rc=1
+	_zm_wipe /tmp/metacubexd /tmp/metacubexd.tgz /tmp/zashboard /tmp/zashboard.zip /etc/config/magitrickle-opkg || rc=1
 	rm -f "$MX_OPEN" "$ZM_STATE_DIR/mx.secret"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	_zm_after_remove "Mixomo"
@@ -25949,6 +26075,10 @@ _mx_access() {
 	local r
 	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
+	if [ -n "$(_mx_layout_first)" ]; then
+		_mx_layout_edit _mx_layout_access "$1"
+		return
+	fi
 	if [ "$1" = open ]; then
 		: > "$MX_OPEN"
 		_mx_secret_clear && r=1
@@ -25965,10 +26095,38 @@ _mx_access() {
 	mixomo_status
 }
 
+_mx_layout_access() {
+	local endpoint
+	if [ "$1" = open ]; then
+		if grep -qE '^external-controller-(tls|unix|pipe):' "$dir/original"; then
+			echo '{"error":"Для доступа без пароля оставьте в профиле один локальный контроллер Mihomo."}'
+			return 1
+		fi
+		endpoint="$(_mx_controller_default)"
+		endpoint="${endpoint%:*}:$(_mx_api_port)"
+		awk -v endpoint="$endpoint" '
+			/^external-controller:/ {count++; print "external-controller: " endpoint; next}
+			{print} END {exit count != 1}' "$dir/original" > "$dir/config" || return 1
+		_mx_secret_clear "$dir/config" || :
+		[ -z "$(_mx_secret_get "$dir/config")" ] || return 1
+	else
+		cp -p "$dir/original" "$dir/config" || return 1
+		_mx_secret_ensure "$dir/config" required || :
+		[ -n "$(_mx_secret_get "$dir/config")" ] || return 1
+	fi
+	_mx_layout_apply || { echo '{"error":"Не удалось применить режим доступа к Mihomo."}'; return 1; }
+	if [ "$1" = open ]; then
+		: > "$MX_OPEN" || { _mx_layout_restore; return 1; }
+	else
+		rm -f "$MX_OPEN" || { _mx_layout_restore; return 1; }
+	fi
+	mixomo_status
+}
+
 _mx_secret_ensure() {
 	local f="${1:-$MIHOMO_CONF}" sec t
 	[ -s "$f" ] || return 1
-	[ -f "$MX_OPEN" ] && { _mx_secret_clear "$f"; return 1; }
+	if [ -f "$MX_OPEN" ] && [ "${2:-}" != required ]; then _mx_secret_clear "$f"; return 1; fi
 	grep -q '^external-controller:' "$f" || return 1
 	[ -n "$(_mx_secret_get "$f")" ] && return 1
 	sec="$(head -c 512 /dev/urandom 2>/dev/null | tr -dc 'A-HJ-NP-Za-km-z2-9' | head -c 24)"
@@ -25982,6 +26140,15 @@ _mx_secret_ensure() {
 	if [ -s "$t" ] && grep -q "^secret: $sec\$" "$t"; then cat "$t" > "$f"; chmod 600 "$f" 2>/dev/null; rm -f "$t"; return 0; fi
 	rm -f "$t"
 	return 1
+}
+
+_mx_prepare_access() {
+	_mx_secret_ensure "$1" || :
+	if [ -f "$MX_OPEN" ]; then
+		[ -z "$(_mx_secret_get "$1")" ]
+	else
+		[ -n "$(_mx_secret_get "$1")" ]
+	fi
 }
 
 mixomo_secure() {
@@ -26032,7 +26199,9 @@ _mx_filter_apply() {
 	if [ -n "$line" ]; then printf '%s\n' "$line" > "$MIHOMO_DIR/.zm_filter_line"; else rm -f "$MIHOMO_DIR/.zm_filter_line"; fi
 }
 
-mixomo_filter_set() {
+mixomo_filter_set() { _mx_with_lock _mx_set_filter "$@"; }
+
+_mx_set_filter() {
 	local m="$1" was=0 nf="$JOBS_DIR/mixomo.hide.in" mk="" hasmk=0
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	case "$m" in
@@ -26296,7 +26465,7 @@ _mx_layout_subscription() {
 			_mx_layout_replace "$dir/original" proxy-providers '  Подписка:' "$dir/provider" "$set_first" > "$dir/config" &&
 			_mx_apply_filters "$dir" || { echo '{"error":"не удалось подготовить подписку VPN"}'; return 1; }
 	fi
-	_mx_layout_apply || { echo '{"error":"не удалось применить подписку VPN"}'; return 1; }
+	_mx_layout_apply VPN || { echo '{"error":"Не удалось подтвердить выход через VPN. Проверьте ссылку и доступность серверов подписки."}'; return 1; }
 	_mx_save_filter_state "$dir"
 	rm -f "$MIHOMO_DIR/.zm_names" "$MIHOMO_DIR/.zm_names_all"
 	printf '{"ok":true,"mode":"%s","parallel":true}\n' "$mode"
@@ -26353,7 +26522,9 @@ mixomo_subscription_set() {
 	printf '{"ok":true,"mode":"created"}\n'
 }
 
-mixomo_magitrickle_list_set() {
+mixomo_magitrickle_list_set() { _mx_with_lock _mx_set_list "$@"; }
+
+_mx_set_list() {
 	local id="$1" url
 	case "$id" in
 		itdog) url="$MT_URL_ITDOG" ;;
@@ -26440,24 +26611,29 @@ mixomo_ui_action() {
 }
 
 mixomo_warp_status() {
-	local exists="false" content=""
+	local exists=false configured=false content=""
 	if [ -s "$MIXOMO_WARP_CONF" ]; then
 		exists="true"
 		content=$(cat "$MIXOMO_WARP_CONF")
 	fi
-	printf '{"exists":%s,"content":"%s"}\n' "$exists" "$(esc_ml "$content")"
+	if [ -n "$(_mx_layout_first)" ]; then
+		awk '
+			/^  - name:/ { warp=($0=="  - name: WARP-Cloudflare") }
+			warp && /^    type: wireguard[ \t\r]*$/ { found=1 }
+			END {exit !found}' "$MIHOMO_CONF" && configured=true
+	fi
+	printf '{"exists":%s,"configured":%s,"content":"%s"}\n' "$exists" "$configured" "$(esc_ml "$content")"
 }
 
 mixomo_warp_config_set() {
-	local content="$1"
+	local content="$1" tmp
 	[ -n "$content" ] || { echo '{"error":"пустая конфигурация — сохранение отменено"}'; return 1; }
 	echo "$content" | grep -q '^\[Interface\]' || { echo '{"error":"файл должен начинаться с секции [Interface]"}'; return 1; }
 	echo "$content" | grep -q '^\[Peer\]' || { echo '{"error":"в файле нет секции [Peer]"}'; return 1; }
 	echo "$content" | grep -q '^PrivateKey' || { echo '{"error":"в секции [Interface] нет PrivateKey"}'; return 1; }
 	echo "$content" | grep -q '^PublicKey' || { echo '{"error":"в секции [Peer] нет PublicKey"}'; return 1; }
-	mkdir -p "$(dirname "$MIXOMO_WARP_CONF")"
-	printf '%s' "$content" > "$MIXOMO_WARP_CONF"
-	chmod 600 "$MIXOMO_WARP_CONF"
+	mkdir -p "$(dirname "$MIXOMO_WARP_CONF")" && tmp="$(mktemp "$MIXOMO_WARP_CONF.XXXXXX")" || return 1
+	printf '%s' "$content" > "$tmp" && mv -f "$tmp" "$MIXOMO_WARP_CONF" || { rm -f "$tmp"; return 1; }
 	printf '{"ok":true}\n'
 }
 
@@ -26519,7 +26695,7 @@ _mx_layout_warp() {
 		sed -e '1d' -e 's/^  - name: WARP$/  - name: WARP-Cloudflare/' > "$dir/warp" || return 1
 	[ -s "$dir/warp" ] &&
 		_mx_layout_replace "$dir/original" proxies '  - name: WARP-Cloudflare' "$dir/warp" "$set_first" > "$dir/config" &&
-		_mx_layout_apply || { echo "ОШИБКА: не удалось настроить выход MihomoWARP"; return 1; }
+		_mx_layout_apply WARP || { echo "ОШИБКА: не удалось подтвердить выход через WARP. Проверьте ключ и точку входа."; return 1; }
 	if [ "$set_first" = WARP ] && ! _mx_warp_first_lists; then
 		_mx_layout_restore || echo "   · не удалось полностью восстановить Mihomo" >&2
 		echo "ОШИБКА: не удалось назначить MihomoWARP группам MagiTrickle"
@@ -57300,7 +57476,7 @@ return view.extend({
 				: 'Вставьте ссылку на VPN-подписку. Для одновременной работы подписки и WARP нужна чистая установка Mixomo.';
 			subOn = !!(d && d.subscription);
 			subHead.innerHTML = '';
-			subHead.appendChild(document.createTextNode('Подписка '));
+			subHead.appendChild(document.createTextNode(d && d.parallel ? 'Подписка · MihomoVPN ' : 'Подписка '));
 			subHead.appendChild(zm.badge(subOn, 'настроена', 'не настроена'));
 			subClearBtn.style.display = subOn ? '' : 'none';
 		}
@@ -57654,6 +57830,10 @@ return view.extend({
 				E('span', { 'class': 'zm-label' }, 'WARP.conf'),
 				zm.badge(w.exists === true, 'сгенерирован', 'не сгенерирован')
 			]));
+			if (data.parallel) warpStatusCard.appendChild(E('div', { 'class': 'zm-row' }, [
+				E('span', { 'class': 'zm-label' }, 'MihomoWARP'),
+				zm.badge(w.configured === true, 'настроен', 'не настроен')
+			]));
 			warpStatusCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', {
 					'class': 'cbi-button cbi-button-positive',
@@ -57675,7 +57855,10 @@ return view.extend({
 							zm.pollJob('mixomo_warp_integrate', warpLogEl, function(ok) {
 								warpIntegrateBusy = false;
 								zm.toast(ok ? (data.parallel ? 'WARP настроен для MihomoWARP' : 'WARP добавлен в Mihomo') : 'Ошибка интеграции', ok ? 'info' : 'error');
-								if (ok) refreshConfig();
+								if (ok) {
+									refreshConfig();
+									zm.mixomoWarpStatus().then(renderWarpStatus);
+								}
 							});
 						}).catch(function() { warpIntegrateBusy = false; });
 					}
