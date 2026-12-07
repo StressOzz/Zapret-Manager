@@ -1265,6 +1265,8 @@ mixomo_config_set() { _zmL mixomo && mixomo_config_set "$@"; }
 mixomo_secure() { _zmL mixomo && mixomo_secure "$@"; }
 mixomo_filter_set() { _zmL mixomo && mixomo_filter_set "$@"; }
 _mx_has_sub() { _zmL mixomo && _mx_has_sub "$@"; }
+_mx_is_dual() { _zmL mixomo && _mx_is_dual "$@"; }
+_mx_warp_configured() { _zmL mixomo && _mx_warp_configured "$@"; }
 mixomo_subscription_set() { _zmL mixomo && mixomo_subscription_set "$@"; }
 mixomo_magitrickle_list_set() { _zmL mixomo && mixomo_magitrickle_list_set "$@"; }
 mixomo_autorestart_set() { _zmL mixomo && mixomo_autorestart_set "$@"; }
@@ -5496,13 +5498,14 @@ mixomo_status() {
 		esac
 	fi
 
-	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","api_open":%s,"parallel":%s}\n' \
+	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","api_open":%s,"parallel":%s,"warp_configured":%s,"mt_all_interface":"%s"}\n' \
 		"$mihomo" "$mihomo_running" "$(esc "$mihomo_ver")" "$(esc "$mihomo_latest")" \
 		"$magitrickle" "$magitrickle_running" "$(esc "$mt_ver")" "$(esc "$mt_latest")" \
 		"$hev" "$hev_running" "$(esc "$hev_ver")" \
 		"$(esc "$lan_ip")" "$subscription" "$mt_list" "$(esc "$autorestart")" "$(esc "$ui_panel")" \
 		"$(_fk_installed && echo true || echo false)" "$(_fk_name)" "$(_bt_installed && echo true || echo false)" "$(esc "$(cat "$MIXOMO_EXCL" 2>/dev/null)")" \
-		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" "$([ -f "$MX_OPEN" ] && echo true || echo false)" "$(grep -qE '^# ZM Mixomo first: (none|VPN|WARP)$' "$MIHOMO_CONF" 2>/dev/null && echo true || echo false)"
+		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" "$([ -f "$MX_OPEN" ] && echo true || echo false)" \
+		"$(_mx_is_dual && echo true || echo false)" "$(_mx_warp_configured && echo true || echo false)" "$(_mt_all_on interface)"
 }
 
 _bt_installed() { [ -x /usr/bin/bytetube ] || [ -x /etc/init.d/bytetube ]; }
@@ -5511,12 +5514,19 @@ _mx_installed() { [ -x "$MIHOMO_BIN" ] || [ -x /etc/init.d/mihomo ]; }
 MT_ALL_GID="2a11c0de"
 MT_ALL_RID="2a11c0d1"
 _mt_all_on() {
-	[ -f "$MAGITRICKLE_CONF" ] && awk -v g="$MT_ALL_GID" '
+	[ -f "$MAGITRICKLE_CONF" ] && awk -v g="$MT_ALL_GID" -v mode="${1:-}" '
 		/^- id:/ { v = $0; sub(/^- id:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v); ing = (v == g); if (ing) found = 1; next }
 		/^[^ -]/ { ing = 0 }
+		ing && /^  interface:/ {
+			device=$0; sub(/^  interface:[ \t]*/, "", device); sub(/[ \t]+#.*$/, "", device)
+			gsub(/["\047 \t\r]/, "", device)
+		}
 		ing && /^  enable:[ \t]*["\047]?false/ { goff = 1 }
 		ing && /^    enable:/ { rany = 1; if ($0 ~ /^    enable:[ \t]*["\047]?true/) ron = 1 }
-		END { exit !(found && !goff && (ron || !rany)) }' "$MAGITRICKLE_CONF"
+		END {
+			if (!(found && !goff && (ron || !rany))) exit 1
+			if (mode=="interface") { if (device !~ /^[A-Za-z0-9_.-]+$/) exit 1; print device }
+		}' "$MAGITRICKLE_CONF"
 }
 
 _mx_secret_get() {
@@ -25177,103 +25187,123 @@ _mt_all_strip() {
 }
 
 _mt_all_add() {
-	local ifc
-	ifc="$(awk '/^groups:/ { g = 1; next } /^[^ -]/ { g = 0 } g && /^  interface:/ { sub(/^  interface:[ \t]*/, ""); gsub(/["\047\r]/, ""); print; exit }' "$1")"
-	printf '%s' "$ifc" | grep -qE '^[A-Za-z0-9_.-]+$' || ifc="$(_mx_default_device)"
-	awk -v ID="$MT_ALL_GID" -v RID="$MT_ALL_RID" -v IF="$ifc" '
+	awk -v ID="$MT_ALL_GID" -v RID="$MT_ALL_RID" -v IF="$2" '
 		function blk() {
 			print "- id: " ID; print "  name: Весь трафик через Mixomo"; print "  color: \047#f97316\047"; print "  interface: " IF; print "  enable: true"
 			print "  rules:"; print "  - id: " RID; print "    name: \"\""; print "    type: subnet"; print "    rule: 0.0.0.0/0"; print "    enable: true"
 		}
-		!done && /^groups:[ \t]*\[\][ \t]*$/ { print "groups:"; blk(); done = 1; next }
-		!done && /^groups:[ \t]*$/ { print; blk(); done = 1; next }
+		!done && /^groups:[ \t]*(\[\])?[ \t]*$/ { print "groups:"; blk(); done=1; next }
 		{ print }
 		END { if (!done) { print "groups:"; blk() } }' "$1"
 }
 
-_mt_all_set() {
-	local want="$1" tmp="$MAGITRICKLE_CONF.zmall" bak="$MAGITRICKLE_CONF.zmall-bak" run=0
+_mt_all_exit() {
+	local vpn=0 warp=0
+	_mx_has_sub && vpn=1
+	_mx_warp_configured && warp=1
+	case "$1:$vpn$warp" in
+		vpn:10|vpn:11|:10) echo VPN ;;
+		warp:01|warp:11|:01) echo WARP ;;
+		:11) return 2 ;;
+		*) return 1 ;;
+	esac
+}
+
+_mt_all_set() (
+	local want="$1" exit_name device=Mihomo dir
 	[ -x /etc/init.d/magitrickle ] || { echo '{"error":"MagiTrickle не установлен"}'; return 1; }
-	[ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF" || { echo '{"error":"конфигурация MagiTrickle не найдена — сначала выберите готовый список"}'; return 1; }
-	if [ "$want" = on ] && _mt_all_on; then printf '{"ok":true,"mt_all":true}\n'; return 0; fi
-	if [ "$want" = off ] && ! _mt_all_on; then printf '{"ok":true,"mt_all":false}\n'; return 0; fi
-	pidof magitrickled >/dev/null 2>&1 && run=1
-	cp -f "$MAGITRICKLE_CONF" "$bak"
-	_mt_all_strip "$bak" > "$tmp.s"
-	if [ "$want" = on ]; then _mt_all_add "$tmp.s" > "$tmp"; else cat "$tmp.s" > "$tmp"; fi
-	rm -f "$tmp.s"
-	if [ ! -s "$tmp" ] || ! grep -q '^app:' "$tmp" || { [ "$want" = on ] && ! grep -q "^- id: $MT_ALL_GID\$" "$tmp"; }; then
-		rm -f "$tmp" "$bak"; echo '{"error":"не удалось изменить конфигурацию MagiTrickle — она не тронута"}'; return 1
+	[ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF" || { echo '{"error":"конфигурация MagiTrickle не найдена"}'; return 1; }
+	if [ "$want" = on ] && _mt_all_on; then _mt_all_result; return; fi
+	if [ "$want" = off ] && ! _mt_all_on; then _mt_all_result; return; fi
+	if [ "$want" = on ] && _mx_is_dual; then
+		exit_name="$(_mt_all_exit "${2:-}")" || {
+			case $? in
+				2) echo '{"error":"Выберите VPN или WARP для всего трафика."}' ;;
+				*) echo '{"error":"Сначала настройте выбранный выход VPN или WARP."}' ;;
+			esac
+			return 1
+		}
+		_mx_layout_probe "$exit_name" || { echo '{"error":"Выбранный выход недоступен. Настройки MagiTrickle сохранены."}'; return 1; }
+		device="Mihomo$exit_name"
 	fi
-	[ "$run" = 1 ] && /etc/init.d/magitrickle stop >/dev/null 2>&1
-	mv -f "$tmp" "$MAGITRICKLE_CONF"
-	if [ "$run" = 1 ]; then
-		/etc/init.d/magitrickle start >/dev/null 2>&1
-		if ! _mt_wait_running; then
-			cp -f "$bak" "$MAGITRICKLE_CONF"; rm -f "$bak"
-			/etc/init.d/magitrickle start >/dev/null 2>&1
-			echo '{"error":"MagiTrickle не запустился с новым правилом — вернули прежнюю конфигурацию"}'; return 1
-		fi
+	dir="$(mktemp -d "${MAGITRICKLE_CONF%/*}/.zm-magi.XXXXXX")" || return 1
+	trap 'rm -rf "$dir"' EXIT
+	cp -p "$MAGITRICKLE_CONF" "$dir/original" && _mt_all_strip "$dir/original" > "$dir/next" || return 1
+	if [ "$want" = on ]; then
+		_mt_all_add "$dir/next" "$device" > "$dir/all" && mv -f "$dir/all" "$dir/next" || return 1
 	fi
-	rm -f "$bak"
-	logger -t zapret-manager "Mixomo: весь трафик через туннель — $([ "$want" = on ] && echo включено || echo выключено)"
-	printf '{"ok":true,"mt_all":%s,"running":%s}\n' "$(_mt_all_on && echo true || echo false)" "$([ "$run" = 1 ] && echo true || echo false)"
+	_mt_apply_config || { echo '{"error":"Не удалось применить правило всего трафика в MagiTrickle."}'; return 1; }
+	_mt_all_result
+)
+
+_mt_all_result() {
+	local device running=false
+	if ! _mt_all_on; then
+		printf '{"ok":true,"mt_all":false}\n'
+		return
+	fi
+	device="$(_mt_all_on interface || :)"
+	pidof magitrickled >/dev/null 2>&1 && running=true
+	printf '{"ok":true,"mt_all":true,"mt_all_interface":"%s","running":%s}\n' "$device" "$running"
 }
 
-_mt_apply_list() {
-	local new="$MAGITRICKLE_CONF.new" out="$MAGITRICKLE_CONF.zmtmp" keep=""
-	if [ "${2:-}" != disabled ] && _mt_all_on; then keep=1; fi
-	mkdir -p "$(dirname "$MAGITRICKLE_CONF")"
-	rm -f "$new" "$out"
-	_zm_fetch "$1" "$new" 30
-	if [ ! -s "$new" ] || ! grep -q '^groups:' "$new"; then
-		rm -f "$new"
-		return 1
+_mt_apply_config() {
+	local was=0
+	pidof magitrickled >/dev/null 2>&1 && was=1
+	if cmp -s "$dir/original" "$dir/next"; then
+		[ "${1:-}" != start ] || [ "$was" = 1 ] || { /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; }
+		return
 	fi
-	if [ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF"; then
-		{
-			awk '/^(groups|subscriptions):/ { exit } { print }' "$MAGITRICKLE_CONF"
-			awk '/^groups:/ { on = 1 } on' "$new"
-		} > "$out"
+	[ "$was" = 0 ] || /etc/init.d/magitrickle stop >/dev/null 2>&1 || return 1
+	if { cmp -s "$dir/original" "$MAGITRICKLE_CONF" || { [ ! -e "$dir/original" ] && [ ! -e "$MAGITRICKLE_CONF" ]; }; } &&
+		cp -p "$dir/next" "$dir/applied" && mv -f "$dir/next" "$MAGITRICKLE_CONF"; then
+		[ "$was" = 1 ] || [ "${1:-}" = start ] || return 0
+		if /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; then return 0; fi
+		/etc/init.d/magitrickle stop >/dev/null 2>&1 || :
+		if cmp -s "$dir/applied" "$MAGITRICKLE_CONF"; then
+			if [ -e "$dir/original" ]; then mv -f "$dir/original" "$MAGITRICKLE_CONF" || return 1
+			else rm -f "$MAGITRICKLE_CONF" || return 1; fi
+		fi
+	fi
+	[ "$was" = 0 ] || /etc/init.d/magitrickle start >/dev/null 2>&1 || :
+	return 1
+}
+
+_mt_apply_list() (
+	local mode="${2:-}" dir device=Mihomo keep=''
+	mkdir -p "${MAGITRICKLE_CONF%/*}" || return 1
+	dir="$(mktemp -d "${MAGITRICKLE_CONF%/*}/.zm-magi.XXXXXX")" || return 1
+	trap 'rm -rf "$dir"' EXIT
+	[ ! -e "$MAGITRICKLE_CONF" ] || cp -p "$MAGITRICKLE_CONF" "$dir/original" || return 1
+	if [ "$mode" != disabled ] && _mt_all_on; then keep="$(_mt_all_on interface)" || return 1; fi
+	_zm_fetch "$1" "$dir/download" 30 && grep -q '^groups:' "$dir/download" || return 1
+	if grep -q '^app:' "$dir/original" 2>/dev/null; then
+		awk '/^(groups|subscriptions):/ { exit } { print }' "$dir/original" > "$dir/next" || return 1
 	else
-		cp -f "$new" "$out"
+		awk '/^groups:/ { exit } { print }' "$dir/download" > "$dir/next" || return 1
 	fi
-	rm -f "$new"
-	[ -s "$out" ] && grep -q '^groups:' "$out" || { rm -f "$out"; return 1; }
-	local device="$(_mx_default_device)"
-	if [ "$device" != Mihomo ]; then
-		if ! _mt_route_groups "$out" Mihomo "$device" > "$new" || ! mv -f "$new" "$out"; then
-			rm -f "$out" "$new"
-			return 1
-		fi
-	fi
-	if [ "${2:-}" = disabled ]; then
-		if ! _mt_disable_groups "$out" > "$new" || ! mv -f "$new" "$out"; then
-			rm -f "$out" "$new"
-			return 1
-		fi
-	fi
-	mv -f "$out" "$MAGITRICKLE_CONF" || { rm -f "$out"; return 1; }
-	if [ -n "$keep" ] && ! _mt_all_on; then
-		_mt_all_add "$MAGITRICKLE_CONF" > "$out" && grep -q '^groups:' "$out" && mv -f "$out" "$MAGITRICKLE_CONF"
-		rm -f "$out"
-	fi
-	return 0
-}
-
-_mt_disable_groups() {
-	awk '
-		function finish() { if (group && flags != 1) bad = 1 }
-		/^groups:[ \t\r]*$/ { in_groups = 1; print; next }
-		/^[^[:space:]#-]/ { finish(); in_groups = group = 0 }
-		in_groups && /^- id:/ { finish(); group = 1; flags = 0; count++ }
-		group && /^  enable:[ \t]*(true|false)([ \t\r]|$)/ {
+	_mx_is_dual && device=MihomoVPN
+	awk -v device="$device" -v mode="$mode" '
+		function finish() { if (group && mode=="disabled" && flags!=1) bad=1 }
+		/^groups:/ { output=groups=1; print; next }
+		!output { next }
+		/^[^[:space:]#-]/ { finish(); groups=group=0 }
+		groups && /^- id:/ { finish(); group=1; flags=0; count++ }
+		group && /^  interface:/ {
+			value=$0; sub(/^  interface:[ \t]*/, "", value); sub(/[ \t]+#.*$/, "", value)
+			gsub(/["\047 \t\r]/, "", value)
+			if (value=="Mihomo") sub(/Mihomo/, device)
+		}
+		group && mode=="disabled" && /^  enable:[ \t]*(true|false)([ \t\r]|$)/ {
 			sub(/(true|false)/, "false"); flags++
 		}
 		{ print }
-		END { finish(); exit (bad || !count) }
-	' "$1"
-}
+		END { finish(); exit (bad || !count) }' "$dir/download" >> "$dir/next" || return 1
+	if [ -n "$keep" ]; then
+		_mt_all_strip "$dir/next" > "$dir/stripped" && _mt_all_add "$dir/stripped" "$keep" > "$dir/next" || return 1
+	fi
+	_mt_apply_config "$mode"
+)
 
 _mt_wait_running() {
 	local i=0
@@ -25306,16 +25336,8 @@ _mx_controller_default() {
 	printf '%s:9090\n' "${ip:-127.0.0.1}"
 }
 
-_mx_layout_first() {
-	sed -nE 's/^# ZM Mixomo first: (none|VPN|WARP)$/\1/p' "${1:-$MIHOMO_CONF}" 2>/dev/null | sed -n '1p'
-}
-
-_mx_default_device() {
-	case "$(_mx_layout_first)" in
-		WARP) echo MihomoWARP ;;
-		VPN|none) echo MihomoVPN ;;
-		*) echo Mihomo ;;
-	esac
+_mx_is_dual() {
+	grep -qE '^# ZM Mixomo(: dual| first: (none|VPN|WARP))$' "${1:-$MIHOMO_CONF}" 2>/dev/null
 }
 
 _mx_vpn_groups() {
@@ -25355,7 +25377,7 @@ _mx_layout_tail() {
 
 _mx_tunnels_wired() {
 	local device=Mihomo file=main.yml zone instance
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		device=MihomoVPN
 		file=zm-vpn.yml
 		# Builds distributed before this change used main.yml for the first instance.
@@ -25440,12 +25462,10 @@ _mx_layout_session() (
 	"$@"
 )
 
-# Only replace the expected stock entry in the specified section.
-_mx_layout_replace() {
-	awk -v section="$2" -v entry="$3" -v part="$4" -v first="$5" '
-		/^# ZM Mixomo first: none$/ && first != "" { print "# ZM Mixomo first: " first; next }
-		/^[^[:space:]#]/ { block=($0==section ":"); skip=0 }
-		block && $0==entry {
+_mx_replace_warp() {
+	awk -v part="$dir/warp" '
+		/^[^[:space:]#]/ { block=($0=="proxies:"); skip=0 }
+		block && $0=="  - name: WARP-Cloudflare" {
 			count++
 			while ((getline value < part) > 0) print value
 			close(part)
@@ -25454,7 +25474,7 @@ _mx_layout_replace() {
 		skip && /^    / { next }
 		{ skip=0; print }
 		END { exit count!=1 }
-	' "$1"
+	' "$dir/original" > "$dir/config"
 }
 
 _mx_layout_restore() {
@@ -25493,53 +25513,6 @@ _mx_layout_probe() {
 	done
 	return 1
 }
-
-_mt_route_groups() {
-	awk -v from="$2" -v to="$3" '
-		/^groups:/ { groups=1; print; next }
-		/^[^[:space:]#-]/ { groups=0 }
-		groups && /^  interface:/ {
-			value=$0
-			sub(/^  interface:[ \t]*/, "", value)
-			sub(/[ \t]+#.*$/, "", value)
-			gsub(/["\047 \t\r]/, "", value)
-			if (value==from) sub(from, to)
-		}
-		{ print }
-	' "$1"
-}
-
-_mx_warp_first_lists() {
-	local running=0
-	[ -s "$MAGITRICKLE_CONF" ] || return 0
-	[ -s "$MIHOMO_DIR/.zm_magi_seed" ] &&
-		[ "$(sha256sum "$MAGITRICKLE_CONF")" = "$(cat "$MIHOMO_DIR/.zm_magi_seed")" ] || return 0
-	_mt_route_groups "$MAGITRICKLE_CONF" MihomoVPN MihomoWARP > "$dir/check-magi" || return 1
-	cmp -s "$dir/check-magi" "$MAGITRICKLE_CONF" && return 0
-	if pidof magitrickled >/dev/null 2>&1; then
-		/etc/init.d/magitrickle stop >/dev/null 2>&1 || return 1
-		running=1
-	fi
-	if [ "$(sha256sum "$MAGITRICKLE_CONF")" != "$(cat "$MIHOMO_DIR/.zm_magi_seed")" ]; then
-		[ "$running" = 0 ] || { /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; }
-		return
-	fi
-	if cp -p "$MAGITRICKLE_CONF" "$dir/magi.original" &&
-		cp -p "$MAGITRICKLE_CONF" "$dir/magi.next" &&
-		_mt_route_groups "$dir/magi.original" MihomoVPN MihomoWARP > "$dir/magi.next" &&
-		cmp -s "$dir/magi.original" "$MAGITRICKLE_CONF" &&
-		cp -p "$dir/magi.next" "$dir/magi.applied" &&
-		mv -f "$dir/magi.next" "$MAGITRICKLE_CONF" &&
-		{ [ "$running" = 0 ] || { /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; }; }; then
-		return 0
-	fi
-	if cmp -s "$dir/magi.applied" "$MAGITRICKLE_CONF"; then
-		mv -f "$dir/magi.original" "$MAGITRICKLE_CONF" || return 1
-	fi
-	[ "$running" = 0 ] || /etc/init.d/magitrickle start >/dev/null 2>&1
-	return 1
-}
-
 
 do_mixomo_install() { _mx_with_lock _mx_install; }
 
@@ -25635,7 +25608,7 @@ _mx_install() {
 	rm -f "$tmp"
 	"$MIHOMO_BIN" -v >/dev/null 2>&1 || { echo "ОШИБКА: ядро Mihomo не запускается — возможно, неверная архитектура"; return 1; }
 
-	if [ -n "$(_mx_layout_first)" ] || grep -q '^mixed-port:[[:space:]]*7890\([[:space:]]\|$\)' "$MIHOMO_CONF" 2>/dev/null; then
+	if _mx_is_dual || grep -q '^mixed-port:[[:space:]]*7890\([[:space:]]\|$\)' "$MIHOMO_CONF" 2>/dev/null; then
 		echo "==> Используем существующую конфигурацию"
 	else
 		if [ -f "$MIHOMO_CONF" ]; then
@@ -25645,7 +25618,7 @@ _mx_install() {
 		echo "==> Создаём базовую конфигурацию"
 		{
 			printf '%s\n' \
-				'# ZM Mixomo first: none' 'mode: rule' 'ipv6: false' 'log-level: error' 'allow-lan: false' \
+				'# ZM Mixomo: dual' 'mode: rule' 'ipv6: false' 'log-level: error' 'allow-lan: false' \
 				'unified-delay: true' 'tcp-concurrent: false' 'find-process-mode: off' \
 				"external-controller: $(_mx_controller_default)" 'external-ui: ./ui' 'routing-mark: 2' \
 				'profile:' '  store-selected: true' '  store-fake-ip: true' '  tracing: true' \
@@ -25699,7 +25672,7 @@ _mx_install() {
 	if ! _mx_tunnels_wired; then
 		_mx_install_tunnels || { echo "ОШИБКА: не удалось настроить интерфейсы Mixomo"; return 1; }
 	elif [ ! -e "/sys/class/net/$(uci -q get network.Mihomo.device)" ] ||
-		{ [ -n "$(_mx_layout_first)" ] && [ ! -e /sys/class/net/MihomoWARP ]; }; then
+		{ _mx_is_dual && [ ! -e /sys/class/net/MihomoWARP ]; }; then
 		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || return 1
 	fi
 	/etc/init.d/hev-socks5-tunnel enable >/dev/null 2>&1 ||
@@ -25712,16 +25685,12 @@ _mx_install() {
 
 	if [ -x /etc/init.d/magitrickle ] && [ "$seed_mt" = 1 ]; then
 		echo "==> Загружаем список ITDog в MagiTrickle. По умолчанию группы выключены"
-		if _mt_apply_list "$MT_URL_ITDOG" disabled; then
-			sha256sum "$MAGITRICKLE_CONF" > "$MIHOMO_DIR/.zm_magi_seed"
-		else
-			echo "!! Не удалось подготовить список ITDog — его можно выбрать позже на вкладке Mixomo"
-		fi
+		_mt_apply_list "$MT_URL_ITDOG" disabled || echo "!! Не удалось подготовить список ITDog — его можно выбрать позже на вкладке Mixomo"
 	fi
 
 	echo "==> Запускаем сервисы"
 	/etc/init.d/mihomo restart >/dev/null 2>&1
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_wait_layout && [ -e /sys/class/net/MihomoVPN ] && [ -e /sys/class/net/MihomoWARP ] || {
 			echo "ОШИБКА: оба выхода Mixomo не запустились — проверьте системный журнал"
 			return 1
@@ -25767,7 +25736,7 @@ _mx_install_tunnels() (
 	umask 077
 	local device=Mihomo dual=0 confdir=/etc/hev-socks5-tunnel vpn=main.yml
 	local file package sections stage written='' reloaded=0 success=0 lan
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_available || return 1
 		device=MihomoVPN
 		dual=1
@@ -25891,7 +25860,8 @@ _mx_remove() {
 	for package in network firewall hev-socks5-tunnel; do
 		[ -z "$(uci changes "$package")" ] || { echo "ОШИБКА: сначала примените или отмените несохранённые сетевые настройки в LuCI"; return 1; }
 	done
-	dual="$(_mx_layout_first)"
+	dual=0
+	_mx_is_dual && dual=1
 	echo "==> Останавливаем Mihomo"
 	_zm_svc_off mihomo
 	killall mihomo >/dev/null 2>&1
@@ -25910,7 +25880,7 @@ _mx_remove() {
 	_mx_remove_hev || rc=1
 
 	echo "==> Удаляем интерфейс Mihomo и зону файрвола"
-	if [ -n "$dual" ] && [ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ]; then
+	if [ "$dual" = 1 ] && [ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ]; then
 		uci -q delete network.MihomoWARP
 	fi
 	case "$(uci -q get network.Mihomo.device)" in Mihomo|MihomoVPN) uci -q delete network.Mihomo ;; esac
@@ -25990,7 +25960,7 @@ mixomo_config_get() {
 mixomo_config_set() {
 	local content="$1"
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_edit _mx_layout_config_set "$content"
 		return
 	fi
@@ -26012,8 +25982,8 @@ mixomo_config_set() {
 
 _mx_layout_config_set() {
 	printf '%s' "$1" > "$dir/config" || return 1
-	[ "$(_mx_layout_first "$dir/config")" = "$(_mx_layout_first "$dir/original")" ] || {
-		echo '{"error":"сохраните строку ZM Mixomo first — она связывает настройки двух выходов"}'
+	_mx_is_dual "$dir/config" || {
+		echo '{"error":"сохраните служебную строку ZM Mixomo, чтобы профиль остался двухвыходным"}'
 		return 1
 	}
 	_mx_apply_filters "$dir" && _mx_layout_apply ||
@@ -26075,7 +26045,7 @@ _mx_access() {
 	local r
 	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_edit _mx_layout_access "$1"
 		return
 	fi
@@ -26255,8 +26225,8 @@ _mx_set_filter() {
 
 _mx_has_sub() {
 	[ -f "$MIHOMO_CONF" ] || return 1
-	if [ -n "$(_mx_layout_first)" ]; then
-		_mx_http_provider "$MIHOMO_CONF" managed
+	if _mx_is_dual; then
+		[ "$(_mx_managed_provider "$MIHOMO_CONF" state)" = active ]
 		return
 	fi
 	awk '{ t = $0; sub(/\r$/, "", t) } t ~ /^[^ \t#]/ { s = (t ~ /^proxy-providers:[ \t]*(#.*)?$/) } s && t ~ /^[ \t]+url:[ \t]*["\047]?https?:/ { f = 1; exit } END { exit !f }' "$MIHOMO_CONF"
@@ -26311,7 +26281,7 @@ mixomo_subscription_clear() {
 	local tmp="$MIHOMO_CONF.zm-clear" was="" how
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	[ -f "$MIHOMO_CONF" ] || { echo '{"error":"конфигурация Mihomo не найдена"}'; return 1; }
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_edit _mx_layout_subscription clear
 		return
 	fi
@@ -26345,77 +26315,71 @@ mixomo_subscription_clear() {
 	printf '{"ok":true,"mode":"%s","warp":%s}\n' "$how" "$(grep -q 'type:[[:space:]]*wireguard' "$MIHOMO_CONF" 2>/dev/null && echo true || echo false)"
 }
 
-_mx_http_provider() {
-	[ -s "$1" ] || return 1
-	# Record only direct provider fields. A health-check URL is never a subscription.
-	# Reread the file when updating so comments and unrelated providers stay intact.
-	ZM_URL="${3:-}" awk -v scope="$2" '
-		function scalar(s, q, i) {
-			sub(/^[ \t]+/, "", s)
-			q = substr(s, 1, 1)
-			if (q == "\"" || q == "\047") {
-				i = index(substr(s, 2), q)
-				if (!i || substr(s, i + 2) !~ /^[ \t]*(#.*)?$/) return ""
-				return substr(s, 2, i - 1)
+# Read or edit the provider created by Mixomo, leaving other providers alone.
+_mx_managed_provider() {
+	ZM_VALUE="${3:-}" awk -v action="$2" '
+		function scalar(value, quote, end) {
+			sub(/^[ \t]+/, "", value)
+			quote=substr(value, 1, 1)
+			if (quote=="\042" || quote=="\047") {
+				end=index(substr(value, 2), quote)
+				if (!end || substr(value, end+2) !~ /^[ \t]*(#.*)?$/) return ""
+				return substr(value, 2, end-1)
 			}
-			sub(/[ \t]+#.*$/, "", s)
-			sub(/[ \t]+$/, "", s)
-			return s
+			sub(/[ \t]+#.*$/, "", value); sub(/[ \t]+$/, "", value)
+			return value
 		}
-		function finish() {
-			if (type == "http" && old ~ /^https?:\/\/[^ \t"\\]+$/ && (scope == "any" || managed)) {
-				found = 1
-				if (url != "" && url != old && path_line && !path_ok) invalid = 1
-				if (url != "" && url != old) {
-					replace = url_line
-					remove = path_line
+		function finish( i, line) {
+			if (!owned) return
+			owned=0
+			if (types==1 && kind=="http" && urls==1 && old ~ /^https?:\/\/[^ \t"\\]+$/) state="active"
+			else if (types==1 && kind=="inline" && !urls && nodes==1 && disabled==1 && reject==1) state="empty"
+			else { invalid=1; return }
+			if (action=="replace") {
+				while ((getline line < value) > 0) print line
+				close(value)
+				for (i=2; i<=n; i++) if (rows[i] ~ /^ ? ?#/) print rows[i]
+			} else if (action=="url") {
+				if (state!="active" || (old!=value && (paths>1 || badpath))) { invalid=1; return }
+				for (i=1; i<=n; i++) {
+					if (old!=value && i==url_line) print "    url: \"" value "\"" (rows[i] ~ /\r$/ ? "\r" : "")
+					else if (old==value || i!=path_line) print rows[i]
 				}
 			}
-			type = old = ""; path_line = url_line = path_ok = path_nested = 0; field = -1
 		}
-		BEGIN { url = ENVIRON["ZM_URL"]; entry = -1; field = -1 }
-		url != "" && FNR != NR {
-			if (!found) finish()
-			if (FNR == replace) {
-				match($0, /^ */)
-				print substr($0, 1, RLENGTH) "url: \"" url "\"" ($0 ~ /\r$/ ? "\r" : "")
-			} else if (FNR != remove) print
-			next
-		}
-		found { next }
+		BEGIN { value=ENVIRON["ZM_VALUE"] }
 		{
-			line = $0; sub(/\r$/, "", line)
-			if (line ~ /^[ \t]*(#.*)?$/) next
-			if (line ~ /^[^ \t]/) {
-				if (section) finish()
-				section = line ~ /^proxy-providers:[ \t]*(#.*)?$/
-				entry = -1; next
-			}
-			if (!section) next
-			match(line, /^ */)
-			indent = RLENGTH
-			line = substr(line, indent + 1)
-			if (entry < 0) entry = indent
-			if (indent == entry) {
+			line=$0; sub(/\r$/, "", line)
+			if (line ~ /^[^[:space:]#]/) {
 				finish()
-				managed = line ~ /^Подписка:[ \t]*(#.*)?$/
-				next
+				providers=(line ~ /^proxy-providers:[ \t]*(#.*)?$/)
+				if (providers) sections++
+			} else if (providers && line ~ /^  [^[:space:]#]/) {
+				finish()
+				if (line ~ /^  (Подписка|\042Подписка\042|\047Подписка\047):[ \t]*(#.*)?$/) {
+					owned=1; count++
+					n=types=urls=paths=badpath=in_path=nodes=disabled=reject=url_line=path_line=0
+				}
 			}
-			if (field < 0) field = indent
-			if (indent != field) {
-				if (path_nested) path_ok = 0
-				next
+			if (!owned) { if (action!="state") print; next }
+			rows[++n]=$0
+			if (line ~ /^    type:[ \t]/) { kind=scalar(substr(line, 10)); types++ }
+			if (line ~ /^    url:[ \t]/) { old=scalar(substr(line, 9)); urls++; url_line=n }
+			if (line ~ /^    [^[:space:]#]/) in_path=(line ~ /^    path:/)
+			if (line ~ /^    path:/) {
+				paths++; path_line=n
+				if (scalar(substr(line, 10)) !~ /^[^|>!&*[{]/) badpath=1
 			}
-			path_nested = 0
-			if (line ~ /^type:[ \t]/) type = scalar(substr(line, 6))
-			if (line ~ /^url:[ \t]/) { old = scalar(substr(line, 5)); url_line = FNR }
-			if (line ~ /^path:[ \t]/) {
-				path_line = FNR
-				path_ok = scalar(substr(line, 6)) ~ /^[^|>!&*[{]/
-				path_nested = 1
-			}
+			if (in_path && line ~ /^     +[^[:space:]#]/) badpath=1
+			if (line ~ /^      - name:/) nodes++
+			if (line ~ /^      - name: VPN отключён[ \t]*$/) disabled++
+			if (line ~ /^        type: reject[ \t]*$/) reject++
 		}
-		END { if (!found) finish(); exit (!found || invalid) }' "$1" ${3:+"$1"}
+		END {
+			finish()
+			if (invalid || sections!=1 || count!=1) exit 1
+			if (action=="state") print state
+		}' "$1"
 }
 
 _mx_apply_filters() {
@@ -26442,33 +26406,40 @@ _mx_save_filter_state() {
 }
 
 _mx_layout_subscription() {
-	local url="$1" first set_first="" mode=created warp=false
-	first="$(_mx_layout_first "$dir/original")"
-	grep -q '^    type: wireguard$' "$dir/original" && warp=true
-	if [ "$url" = clear ]; then
-		if _mx_http_provider "$dir/original" managed; then
-			_mx_provider clear > "$dir/provider" &&
-				_mx_layout_replace "$dir/original" proxy-providers '  Подписка:' "$dir/provider" "" > "$dir/config" &&
-				_mx_layout_apply || { echo '{"error":"не удалось очистить подписку VPN"}'; return 1; }
-		fi
-		rm -f "$MIHOMO_DIR/.zm_names" "$MIHOMO_DIR/.zm_names_all"
-		printf '{"ok":true,"mode":"removed","warp":%s,"parallel":true}\n' "$warp"
-		return 0
+	local url="$1" state mode=created probe=VPN warp=false
+	state="$(_mx_managed_provider "$dir/original" state)" || {
+		echo '{"error":"Не найден штатный блок Подписка в proxy-providers. Проверьте конфигурацию Mihomo."}'
+		return 1
+	}
+	case "$url:$state" in
+		clear:*)
+			mode=removed; probe=''
+			if [ "$state" = active ]; then
+				if [ "$(_mt_all_on interface)" = MihomoVPN ]; then
+					echo '{"error":"Сначала выключите режим всего трафика через MihomoVPN."}'
+					return 1
+				fi
+				_mx_provider clear > "$dir/provider" &&
+					_mx_managed_provider "$dir/original" replace "$dir/provider" > "$dir/config" || return 1
+			fi ;;
+		*:active)
+			mode=updated
+			_mx_managed_provider "$dir/original" url "$url" > "$dir/config" ||
+				{ echo '{"error":"Не удалось обновить ссылку. Проверьте поля url и path блока Подписка."}'; return 1; } ;;
+		*)
+			_mx_provider "$url" > "$dir/provider" &&
+				_mx_managed_provider "$dir/original" replace "$dir/provider" > "$dir/config" &&
+				_mx_apply_filters "$dir" || { echo '{"error":"Не удалось подготовить подписку VPN."}'; return 1; } ;;
+	esac
+	if [ -f "$dir/config" ] && ! _mx_layout_apply "$probe"; then
+		if [ "$url" = clear ]; then echo '{"error":"Не удалось очистить подписку VPN."}'
+		else echo '{"error":"Не удалось подтвердить выход через VPN. Проверьте ссылку и доступность серверов подписки."}'; fi
+		return 1
 	fi
-	if _mx_http_provider "$dir/original" managed; then
-		mode=updated
-		_mx_http_provider "$dir/original" managed "$url" > "$dir/config" ||
-			{ echo '{"error":"не удалось обновить ссылку подписки VPN"}'; return 1; }
-	else
-		[ "$first" != none ] || set_first=VPN
-		_mx_provider "$url" > "$dir/provider" &&
-			_mx_layout_replace "$dir/original" proxy-providers '  Подписка:' "$dir/provider" "$set_first" > "$dir/config" &&
-			_mx_apply_filters "$dir" || { echo '{"error":"не удалось подготовить подписку VPN"}'; return 1; }
-	fi
-	_mx_layout_apply VPN || { echo '{"error":"Не удалось подтвердить выход через VPN. Проверьте ссылку и доступность серверов подписки."}'; return 1; }
 	_mx_save_filter_state "$dir"
 	rm -f "$MIHOMO_DIR/.zm_names" "$MIHOMO_DIR/.zm_names_all"
-	printf '{"ok":true,"mode":"%s","parallel":true}\n' "$mode"
+	_mx_warp_configured && warp=true
+	printf '{"ok":true,"mode":"%s","warp":%s,"parallel":true}\n' "$mode" "$warp"
 }
 
 mixomo_subscription_set() {
@@ -26480,7 +26451,7 @@ mixomo_subscription_set() {
 	esac
 	case "$sub_url" in *[[:space:]\"\\]*) echo '{"error":"в ссылке не должно быть пробелов, кавычек и обратных косых черт"}'; return 1 ;; esac
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_edit _mx_layout_subscription "$sub_url"
 		return
 	fi
@@ -26531,13 +26502,14 @@ _mx_set_list() {
 		ih1) url="$MT_URL_IH1" ;;
 		ih2) url="$MT_URL_IH2" ;;
 		all_on|all_off) _mt_all_set "${id#all_}"; return ;;
+		all_on_vpn|all_on_warp) _mt_all_set on "${id#all_on_}"; return ;;
 		*) echo '{"error":"неизвестный список"}'; return 1 ;;
 	esac
 	[ -x /etc/init.d/magitrickle ] || { echo '{"error":"MagiTrickle не установлен"}'; return 1; }
-	_mt_apply_list "$url" || { echo '{"error":"не удалось скачать список — текущие группы MagiTrickle не тронуты"}'; return 1; }
-	/etc/init.d/magitrickle enable >/dev/null 2>&1
-	/etc/init.d/magitrickle restart >/dev/null 2>&1
-	[ -x /etc/init.d/mihomo ] && /etc/init.d/mihomo restart >/dev/null 2>&1
+	/etc/init.d/magitrickle enable >/dev/null 2>&1 && _mt_apply_list "$url" start || {
+		echo '{"error":"Не удалось загрузить список или применить его в MagiTrickle."}'
+		return 1
+	}
 	printf '{"ok":true}\n'
 }
 
@@ -26610,18 +26582,20 @@ mixomo_ui_action() {
 	job_start mixomo_ui_install do_mixomo_ui_install "$1"
 }
 
+_mx_warp_configured() {
+	_mx_is_dual && awk '
+		/^  - name:/ { warp=($0=="  - name: WARP-Cloudflare") }
+		warp && /^    type: wireguard[ \t\r]*$/ { found=1 }
+		END {exit !found}' "$MIHOMO_CONF"
+}
+
 mixomo_warp_status() {
 	local exists=false configured=false content=""
 	if [ -s "$MIXOMO_WARP_CONF" ]; then
 		exists="true"
 		content=$(cat "$MIXOMO_WARP_CONF")
 	fi
-	if [ -n "$(_mx_layout_first)" ]; then
-		awk '
-			/^  - name:/ { warp=($0=="  - name: WARP-Cloudflare") }
-			warp && /^    type: wireguard[ \t\r]*$/ { found=1 }
-			END {exit !found}' "$MIHOMO_CONF" && configured=true
-	fi
+	_mx_warp_configured && configured=true
 	printf '{"exists":%s,"configured":%s,"content":"%s"}\n' "$exists" "$configured" "$(esc_ml "$content")"
 }
 
@@ -26666,7 +26640,7 @@ do_mixomo_warp_integrate() {
 	echo "==> Интегрируем WARP.conf в Mihomo"
 	grep -qiE '^[[:space:]]*(I2|RandomTrailers|DisableCookies)[[:space:]]*=' "$MIXOMO_WARP_CONF" &&
 		echo "   · I2, RandomTrailers и DisableCookies в Mihomo не переносим — с ними WARP в Mihomo не запускается. WARP.conf не меняется"
-	if [ -n "$(_mx_layout_first)" ]; then
+	if _mx_is_dual; then
 		_mx_layout_edit _mx_layout_warp
 		return
 	fi
@@ -26686,21 +26660,12 @@ do_mixomo_warp_integrate() {
 }
 
 _mx_layout_warp() {
-	local first set_first=""
-	first="$(_mx_layout_first "$dir/original")"
-	[ "$first" != none ] || set_first=WARP
 	_mx_parse_warp "$dir/parsed-warp" 2>/dev/null ||
 		{ echo "ОШИБКА: не удалось прочитать обязательные поля WARP.conf"; return 1; }
 	sed -n '/^proxies:$/,$p' "$dir/parsed-warp" |
 		sed -e '1d' -e 's/^  - name: WARP$/  - name: WARP-Cloudflare/' > "$dir/warp" || return 1
-	[ -s "$dir/warp" ] &&
-		_mx_layout_replace "$dir/original" proxies '  - name: WARP-Cloudflare' "$dir/warp" "$set_first" > "$dir/config" &&
-		_mx_layout_apply WARP || { echo "ОШИБКА: не удалось подтвердить выход через WARP. Проверьте ключ и точку входа."; return 1; }
-	if [ "$set_first" = WARP ] && ! _mx_warp_first_lists; then
-		_mx_layout_restore || echo "   · не удалось полностью восстановить Mihomo" >&2
-		echo "ОШИБКА: не удалось назначить MihomoWARP группам MagiTrickle"
-		return 1
-	fi
+	[ -s "$dir/warp" ] && _mx_replace_warp && _mx_layout_apply WARP ||
+		{ echo "ОШИБКА: не удалось подтвердить выход через WARP. Проверьте ключ и точку входа."; return 1; }
 	echo "==> Выход MihomoWARP настроен. Выберите его для нужных групп в MagiTrickle"
 }
 
@@ -57702,7 +57667,7 @@ return view.extend({
 			renderAll(d);
 		}
 
-		var allBusy = false;
+		var allBusy = false, allExit = '';
 		function renderAll(d) {
 			allCard.innerHTML = '';
 			allCard.appendChild(E('h3', {}, 'Весь трафик'));
@@ -57711,17 +57676,40 @@ return view.extend({
 				return;
 			}
 			var on = !!d.mt_all;
+			var exits = [];
+			if (d.subscription) exits.push(['vpn', 'MihomoVPN']);
+			if (d.warp_configured) exits.push(['warp', 'MihomoWARP']);
+			var selected = exits.length === 1 ? exits[0][0] : allExit;
+			if (d.parallel && !on) {
+				if (!exits.length) {
+					allCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сначала настройте VPN или WARP.'));
+					return;
+				}
+				if (exits.length === 2) {
+					var select = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Выход для всего трафика' }, [
+						E('option', { 'value': '' }, 'Выберите выход')
+					].concat(exits.map(function(exit) { return E('option', { 'value': exit[0] }, exit[1]); })));
+					select.value = selected;
+					select.disabled = allBusy;
+					select.addEventListener('change', function() { allExit = selected = select.value; });
+					allCard.appendChild(select);
+				}
+			}
+			var iface = on ? d.mt_all_interface : d.parallel && exits.length === 1 ? exits[0][1] : '';
 			allCard.appendChild(zm.swRow(on, allBusy ? 'Пустить весь трафик через Mixomo — применяем…' : 'Пустить весь трафик через Mixomo', on
-				? 'Включено: в MagiTrickle есть группа «Весь трафик через Mixomo» с правилом 0.0.0.0/0 — весь IPv4-трафик устройств идёт в туннель. Выключите — снова пойдут только сайты из списков.'
-				: 'Добавит в MagiTrickle группу с правилом 0.0.0.0/0: в туннель пойдёт весь IPv4-трафик устройств, а не только сайты из списков. Локальная сеть и сам роутер работают как обычно.', function() {
+				? 'Весь IPv4-трафик устройств направляется через ' + (iface || 'Mixomo') + '. После выключения опять действуют списки.'
+				: 'Направит весь IPv4-трафик устройств в ' + (iface || 'выбранный туннель') + '.', function() {
 				if (allBusy || presetBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+				if (d.parallel && !on && !selected) { zm.toast('Выберите VPN или WARP.', 'warning'); return; }
 				allBusy = true;
 				renderAll(d);
 				zm.toast(on ? 'Убираем правило 0.0.0.0/0 из MagiTrickle' : 'Добавляем правило 0.0.0.0/0 в MagiTrickle', 'warning');
-				zm.mixomoMagitrickleListSet(on ? 'all_off' : 'all_on').then(function(res) {
+				var action = on ? 'all_off' : d.parallel ? 'all_on_' + selected : 'all_on';
+				zm.mixomoMagitrickleListSet(action).then(function(res) {
 					allBusy = false;
 					if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderAll(d); return; }
 					d.mt_all = !!res.mt_all;
+					d.mt_all_interface = res.mt_all_interface;
 					renderAll(d);
 					zm.toast(res.mt_all ? 'Весь трафик идёт через Mixomo' + (res.running ? '' : ' — заработает после запуска MagiTrickle') : 'Через Mixomo снова идут только сайты из списков', 'info');
 					refreshAll();
@@ -57743,12 +57731,12 @@ return view.extend({
 				return E('div', {
 					'class': 'zm-tile' + (d.magitrickle_list === p.id ? ' zm-active' : ''),
 					'click': function() {
-						if (presetBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (presetBusy || allBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
 						presetBusy = true;
 						zm.toast('Применяем список: ' + p.label, 'warning');
 						zm.mixomoMagitrickleListSet(p.id).then(function(res) {
 							presetBusy = false;
-							if (res.error) { zm.toast(res.error, 'error'); return; }
+							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
 							zm.toast('Список применён: ' + p.label, 'info');
 							waitForListAppliedThenRefresh(p.id);
 						}).catch(function() { presetBusy = false; });
