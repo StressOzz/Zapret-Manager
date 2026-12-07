@@ -25275,18 +25275,16 @@ _mt_apply_config() {
 }
 
 _mt_apply_list() (
-	local mode="${2:-}" dir device=Mihomo keep='' disabled=0
+	local mode="${2:-}" dir base device=Mihomo keep='' disabled=0
 	mkdir -p "${MAGITRICKLE_CONF%/*}" || return 1
 	dir="$(mktemp -d "${MAGITRICKLE_CONF%/*}/.zm-magi.XXXXXX")" || return 1
 	trap 'rm -rf "$dir"' EXIT
 	[ ! -e "$MAGITRICKLE_CONF" ] || cp -p "$MAGITRICKLE_CONF" "$dir/original" || return 1
 	if [ "$mode" != disabled ] && _mt_all_on; then keep="$(_mt_all_on interface)" || return 1; fi
-	_zm_fetch "$1" "$dir/download" 30 && grep -q '^groups:' "$dir/download" || return 1
-	if grep -q '^app:' "$dir/original" 2>/dev/null; then
-		awk '/^(groups|subscriptions):/ { exit } { print }' "$dir/original" > "$dir/next" || return 1
-	else
-		awk '/^groups:/ { exit } { print }' "$dir/download" > "$dir/next" || return 1
-	fi
+	_zm_fetch "$1" "$dir/download" 30 || return 1
+	base="$dir/download"
+	if grep -q '^app:' "$dir/original" 2>/dev/null; then base="$dir/original"; fi
+	awk '/^(groups|subscriptions):/ { exit } { print }' "$base" > "$dir/next" || return 1
 	if _mx_is_dual; then
 		device=''
 		if [ -e /sys/class/net/MihomoVPN ] && _mx_has_sub; then device=MihomoVPN
@@ -25295,12 +25293,15 @@ _mt_apply_list() (
 	fi
 	if [ "$mode" = disabled ] || [ -z "$device" ]; then disabled=1; fi
 	awk -v device="$device" -v disabled="$disabled" '
-		function finish() { if (group && disabled && flags!=1) bad=1 }
-		/^groups:/ { output=groups=1; print; next }
+		function finish() {
+			if (entry && disabled && flags!=1) bad=1
+			entry=flags=0
+		}
+		/^(groups|subscriptions):/ { finish(); output=lists=1; print; next }
 		!output { next }
-		/^[^[:space:]#-]/ { finish(); groups=group=0 }
-		groups && /^- id:/ { finish(); group=1; flags=0; count++ }
-		group && /^  interface:/ {
+		/^[^[:space:]#-]/ { finish(); lists=0 }
+		lists && /^-([ \t]|$)/ { finish(); entry=1; count++ }
+		entry && /^  interface:/ {
 			value=$0; sub(/^  interface:[ \t]*/, "", value); sub(/[ \t]+#.*$/, "", value)
 			gsub(/["\047 \t\r]/, "", value)
 			if (value=="Mihomo") {
@@ -25308,7 +25309,7 @@ _mt_apply_list() (
 				else sub(/Mihomo/, device)
 			}
 		}
-		group && disabled && /^  enable:[ \t]*(true|false)([ \t\r]|$)/ {
+		entry && disabled && /^  enable:[ \t]*(true|false)([ \t\r]|$)/ {
 			sub(/(true|false)/, "false"); flags++
 		}
 		{ print }
@@ -26667,7 +26668,7 @@ do_mixomo_warp_integrate() {
 		return
 	fi
 	local tmp; tmp=$(mktemp) || return 1
-	if ! _mx_parse_warp "$tmp" 2>/dev/null; then
+	if ! _mx_parse_warp > "$tmp" 2>/dev/null; then
 		echo "ОШИБКА: в WARP.conf отсутствуют обязательные поля"
 		rm -f "$tmp"
 		return 1
@@ -26682,10 +26683,8 @@ do_mixomo_warp_integrate() {
 }
 
 _mx_layout_warp() {
-	_mx_parse_warp "$dir/parsed-warp" 2>/dev/null ||
+	_mx_parse_warp WARP-Cloudflare > "$dir/warp" 2>/dev/null ||
 		{ echo "ОШИБКА: не удалось прочитать обязательные поля WARP.conf"; return 1; }
-	sed -n '/^proxies:$/,$p' "$dir/parsed-warp" |
-		sed -e '1d' -e 's/^  - name: WARP$/  - name: WARP-Cloudflare/' > "$dir/warp" || return 1
 	[ -s "$dir/warp" ] && _mx_replace_warp && _mx_layout_apply WARP || {
 		case $? in
 			2) echo "ОШИБКА: не удалось настроить интерфейс MihomoWARP. Проверьте имя интерфейса и несохранённые сетевые настройки в LuCI." ;;
@@ -26697,19 +26696,46 @@ _mx_layout_warp() {
 }
 
 _mx_parse_warp() {
-	local tmp="$1"
-	awk -v OUT="$tmp" -v CONTROL="$(_mx_controller_default)" '
+	local name="${1:-}"
+	if [ -z "$name" ]; then
+		name=WARP
+		cat <<-EOF_PROFILE || return 1
+			mixed-port: 7890
+			allow-lan: false
+			tcp-concurrent: true
+			mode: rule
+			log-level: error
+			ipv6: false
+			external-controller: $(_mx_controller_default)
+			external-ui: ./ui
+			unified-delay: true
+			profile:
+			  store-selected: true
+			  store-fake-ip: true
+
+			proxy-groups:
+			  - name: GLOBAL
+			    type: select
+			    proxies:
+			      - WARP
+			      - DIRECT
+
+			rules:
+			  - "MATCH,GLOBAL"
+
+			proxies:
+		EOF_PROFILE
+	fi
+	awk -v NAME="$name" '
 	function trim(s){ gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s); return s }
-	function lc(s){ return tolower(s) }
 	function yaml_quote(s,    o, i, c){ o=""; for(i=1;i<=length(s);i++){ c=substr(s,i,1); if(c=="\\") o=o "\\\\"; else if(c=="\"") o=o "\\\""; else if(c!="\r") o=o c } return "\"" o "\"" }
 	function split_endpoint(s,    a,n){ s=trim(s); n=split(s,a,":"); if(n<2){ host=s; port="" } else { port=a[n]; host=a[1]; for(i=2;i<n;i++) host=host ":" a[i] } sub(/^\[/, "", host); sub(/\]$/, "", host) }
-	BEGIN{ sec=""; addr4=""; addr6=""; priv=""; pub=""; psk=""; allowed=""; endpoint=""; keep=""; s1=""; s2=""; jc=""; jmin=""; jmax=""; h1=""; h2=""; h3=""; h4=""; i1=""; mtu="" }
 	{
 		line=$0; sub(/[;#].*$/, "", line); line=trim(line)
 		if(line=="") next
-		if(line ~ /^\[.*\]$/){ sec=lc(trim(substr(line,2,length(line)-2))); next }
+		if(line ~ /^\[.*\]$/){ sec=tolower(trim(substr(line,2,length(line)-2))); next }
 		if(index(line,"=")==0) next
-		key=trim(substr(line,1,index(line,"=")-1)); val=trim(substr(line,index(line,"=")+1)); k=lc(key)
+		key=trim(substr(line,1,index(line,"=")-1)); val=trim(substr(line,index(line,"=")+1)); k=tolower(key)
 		if(sec=="interface"){
 			if(k=="address"){ gsub(/,/, " ", val); n=split(val, a, /[ \t]+/); for(i=1;i<=n;i++){ if(a[i] ~ /:/) addr6=a[i]; else addr4=a[i] } }
 			else if(k=="privatekey") priv=val
@@ -26739,65 +26765,38 @@ _mx_parse_warp() {
 		ip=addr4; sub(/\/32$/, "", ip)
 		ipv6=addr6; sub(/\/128$/, "", ipv6)
 		if(allowed=="") allowed="0.0.0.0/0,::/0"
+		print "  - name: " NAME
+		print "    type: wireguard"
+		print "    server: " host
+		if(port!="") print "    port: " port
+		print "    private-key: " yaml_quote(priv)
+		print "    udp: true"
+		if(ip!="") print "    ip: " ip
+		if(ipv6!="") print "    ipv6: " ipv6
+		print "    public-key: " yaml_quote(pub)
+		if(psk!="") print "    pre-shared-key: " yaml_quote(psk)
+		print "    allowed-ips:"
 		n=split(allowed, aip, ",")
-		allowed_block=""
-		for(i=1;i<=n;i++){ if(aip[i]=="") continue; allowed_block = allowed_block "      - " yaml_quote(aip[i]) "\n" }
-
-		print "mixed-port: 7890" > OUT
-		print "allow-lan: false" >> OUT
-		print "tcp-concurrent: true" >> OUT
-		print "mode: rule" >> OUT
-		print "log-level: error" >> OUT
-		print "ipv6: false" >> OUT
-		print "external-controller: " CONTROL >> OUT
-		print "external-ui: ./ui" >> OUT
-		print "unified-delay: true" >> OUT
-		print "profile:" >> OUT
-		print "  store-selected: true" >> OUT
-		print "  store-fake-ip: true" >> OUT
-		print "" >> OUT
-		print "proxy-groups:" >> OUT
-		print "  - name: GLOBAL" >> OUT
-		print "    type: select" >> OUT
-		print "    proxies:" >> OUT
-		print "      - WARP" >> OUT
-		print "      - DIRECT" >> OUT
-		print "" >> OUT
-		print "rules:" >> OUT
-		print "  - \"MATCH,GLOBAL\"" >> OUT
-		print "" >> OUT
-		print "proxies:" >> OUT
-		print "  - name: WARP" >> OUT
-		print "    type: wireguard" >> OUT
-		print "    server: " host >> OUT
-		if(port!="") print "    port: " port >> OUT
-		print "    private-key: " yaml_quote(priv) >> OUT
-		print "    udp: true" >> OUT
-		if(ip!="") print "    ip: " ip >> OUT
-		if(ipv6!="") print "    ipv6: " ipv6 >> OUT
-		print "    public-key: " yaml_quote(pub) >> OUT
-		if(psk!="") print "    pre-shared-key: " yaml_quote(psk) >> OUT
-		print "    allowed-ips:" >> OUT
-		printf "%s", allowed_block >> OUT
-		if(mtu!="") print "    mtu: " mtu >> OUT
-		if(keep!="") print "    persistent-keepalive: " keep >> OUT
+		for(i=1;i<=n;i++) if(aip[i]!="") print "      - " yaml_quote(aip[i])
+		if(mtu!="") print "    mtu: " mtu
+		if(keep!="") print "    persistent-keepalive: " keep
 		if(s1!="" || s2!="" || jc!="" || jmin!="" || jmax!="" || h1!="" || h2!="" || h3!="" || h4!="" || i1!="" || hx){
-			print "    amnezia-wg-option:" >> OUT
-			if(s1!="") print "      s1: " s1 >> OUT
-			if(s2!="") print "      s2: " s2 >> OUT
-			if(jc!="") print "      jc: " jc >> OUT
-			if(jmin!="") print "      jmin: " jmin >> OUT
-			if(jmax!="") print "      jmax: " jmax >> OUT
-			if(h1!="") print "      h1: " h1 >> OUT
-			if(h2!="") print "      h2: " h2 >> OUT
-			if(h3!="") print "      h3: " h3 >> OUT
-			if(h4!="") print "      h4: " h4 >> OUT
-			if(i1!="") print "      i1: " yaml_quote(i1) >> OUT
-			if("i3" in ext) print "      i3: " yaml_quote(ext["i3"]) >> OUT
-			if("i4" in ext) print "      i4: " yaml_quote(ext["i4"]) >> OUT
-			if("i5" in ext) print "      i5: " yaml_quote(ext["i5"]) >> OUT
-			if("s3" in ext) print "      s3: " ext["s3"] >> OUT
-			if("s4" in ext) print "      s4: " ext["s4"] >> OUT
+			print "    amnezia-wg-option:"
+			if(s1!="") print "      s1: " s1
+			if(s2!="") print "      s2: " s2
+			if(jc!="") print "      jc: " jc
+			if(jmin!="") print "      jmin: " jmin
+			if(jmax!="") print "      jmax: " jmax
+			if(h1!="") print "      h1: " h1
+			if(h2!="") print "      h2: " h2
+			if(h3!="") print "      h3: " h3
+			if(h4!="") print "      h4: " h4
+			if(i1!="") print "      i1: " yaml_quote(i1)
+			if("i3" in ext) print "      i3: " yaml_quote(ext["i3"])
+			if("i4" in ext) print "      i4: " yaml_quote(ext["i4"])
+			if("i5" in ext) print "      i5: " yaml_quote(ext["i5"])
+			if("s3" in ext) print "      s3: " ext["s3"]
+			if("s4" in ext) print "      s4: " ext["s4"]
 		}
 	}' "$MIXOMO_WARP_CONF"
 }
