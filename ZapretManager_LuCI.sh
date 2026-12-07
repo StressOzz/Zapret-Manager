@@ -25710,7 +25710,8 @@ _mx_install() {
 	echo "==> Готово, Mixomo установлен"
 }
 
-_mx_stage_uci() { uci -c "$stage/uci" -P "$stage/delta" "$@"; }
+# Use -t to isolate changes while still allowing commit to write the staged files.
+_mx_stage_uci() { uci -c "$stage/uci" -t "$stage/delta" "$@"; }
 
 _mx_network_rollback() {
 	local file path failed=0
