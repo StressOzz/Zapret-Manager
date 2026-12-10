@@ -1,26 +1,30 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.105
+# Version: 5.106
 ZM_VERSION_EOF
 set -e
 
 ZM_INST_MODE="${1:-}"
 GREEN="\033[1;32m"; CYAN="\033[1;36m"; YELLOW="\033[1;33m"; MAGENTA="\033[1;35m"; NC="\033[0m"
+_zmi_free() { df -kP "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4; ok=1; exit } END { if (!ok) print 0 }'; }
 case "$ZM_INST_MODE" in
 	''|flash) ;;
 	ram|light|pc)
 		_zmi_e=""
-		[ "$(df -kP /tmp 2>/dev/null | awk 'NR == 2 { print $4 + 0 }')" -ge 12288 ] 2>/dev/null || _zmi_e="нужно хотя бы 12 МБ свободной оперативной памяти в /tmp"
+		[ "$(_zmi_free /tmp)" -ge 12288 ] 2>/dev/null || _zmi_e="нужно хотя бы 12 МБ свободной оперативной памяти в /tmp"
 		for _zmi_s in main zmweb; do [ "$(uci -q get "uhttpd.$_zmi_s.no_symlinks" 2>/dev/null)" = 1 ] && _zmi_e="веб-сервер uhttpd настроен не открывать файлы по ссылкам (no_symlinks) — из памяти панель не откроется"; done
 		[ "$ZM_INST_MODE" = light ] && { command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || _zmi_e="на роутере нет tar или gzip — без них архив страниц не собрать"; }
 		if [ -n "$_zmi_e" ]; then echo -e "${YELLOW}Панель в оперативную память не поставить: $_zmi_e.${NC}"; echo -e "${YELLOW}Запустите установщик без «$ZM_INST_MODE» — панель встанет на флеш.${NC}"; exit 1; fi ;;
-	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки${NC}"; exit 1 ;;
+	*) echo -e "${YELLOW}Не понял «$ZM_INST_MODE». Можно: flash — на флеш, light — в память с архивом на флеше, ram — в память до перезагрузки, pc — режим ПК${NC}"; exit 1 ;;
 esac
 
 _zmi_say() { echo -e "${CYAN}==>${NC} $*"; }
 _zmi_ok() { echo -e "   ${GREEN}✓${NC} $*"; }
 _zmi_step() { echo -e "   → $*"; }
 _zmi_warn() { echo -e "   ${YELLOW}!${NC} $*"; }
+if ! command -v uci >/dev/null 2>&1 || { ! command -v apk >/dev/null 2>&1 && ! command -v opkg >/dev/null 2>&1; }; then
+    printf '%s\n' 'Нужны OpenWrt, uci и пакетный менеджер apk или opkg.' >&2; exit 1
+fi
 if command -v apk >/dev/null 2>&1; then PM="apk"; INSTALL="apk add"
 else PM="opkg"; INSTALL="opkg install"; fi
 _zmi_has() {
@@ -66,8 +70,9 @@ done
 _zmi_ok "Можно ставить"
 _zmi_say "Убираем файлы прежней версии панели"
 if [ -s /tmp/zapret-manager-luci/resolv.conf.zm-bak ]; then
-	if [ -e /tmp/resolv.conf ]; then cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > /tmp/resolv.conf 2>/dev/null || true
-	else cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > /etc/resolv.conf 2>/dev/null || true; fi
+	_zm_res=/etc/resolv.conf
+	[ ! -e /tmp/resolv.conf ] || _zm_res=/tmp/resolv.conf
+	cat /tmp/zapret-manager-luci/resolv.conf.zm-bak > "$_zm_res" || { _zmi_warn "Не удалось восстановить DNS; резервная копия сохранена"; exit 1; }
 fi
 rm -rf \
 	/tmp/zapret-manager-luci* \
@@ -80,7 +85,6 @@ _zmi_say "Записываем файлы панели"
 mkdir -p /opt/zapret-manager-luci
 chmod 0755 /opt/zapret-manager-luci
 _zm_old_ver="$(sed -n 's/^ZM_VERSION="\([0-9][0-9.]*\)"$/\1/p' /opt/zapret-manager-luci/backend.sh 2>/dev/null | head -n 1)"
-_zmi_free() { df -kP "$1" 2>/dev/null | awk 'NR == 2 { print $4 + 0; f = 1 } END { if (!f) print 0 }'; }
 _zmi_be=/opt/zapret-manager-luci/backend.sh
 _zmi_md=/opt/zapret-manager-luci/mod
 _zmi_st=/opt/zapret-manager-luci/stage.zm
@@ -1121,6 +1125,15 @@ z2_blob_check_result() { _zmL zapret && z2_blob_check_result "$@"; }
 z2_strat_set() { _zmL zapret && z2_strat_set "$@"; }
 z2_strat_block_get() { _zmL zapret && z2_strat_block_get "$@"; }
 z2_strat_block_set() { _zmL zapret && z2_strat_block_set "$@"; }
+fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
+fs2_preview() { _zmE zapret fs2 && fs2_preview "$@"; }
+fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
+fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
+fs2_bins() { _zmE zapret fs2 && fs2_bins "$@"; }
+fs2_job() { _zmE zapret fs2 && fs2_job "$@"; }
+fs2_check() { _zmE zapret fs2 && fs2_check "$@"; }
+fs2_ulist() { _zmE zapret fs2 && fs2_ulist "$@"; }
+ws_toggle() { _zmE zapret fs2 && ws_toggle "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
@@ -1265,8 +1278,6 @@ mixomo_config_set() { _zmL mixomo && mixomo_config_set "$@"; }
 mixomo_secure() { _zmL mixomo && mixomo_secure "$@"; }
 mixomo_filter_set() { _zmL mixomo && mixomo_filter_set "$@"; }
 _mx_has_sub() { _zmL mixomo && _mx_has_sub "$@"; }
-_mx_is_dual() { _zmL mixomo && _mx_is_dual "$@"; }
-_mx_warp_configured() { _zmL mixomo && _mx_warp_configured "$@"; }
 mixomo_subscription_set() { _zmL mixomo && mixomo_subscription_set "$@"; }
 mixomo_magitrickle_list_set() { _zmL mixomo && mixomo_magitrickle_list_set "$@"; }
 mixomo_autorestart_set() { _zmL mixomo && mixomo_autorestart_set "$@"; }
@@ -3426,6 +3437,17 @@ _hosts_block() {
 		ytpics) printf '%s\n' \
 			"#Youtube pictures" \
 			"142.251.147.6 i.ytimg.com" ;;
+		ytpicsplus) printf '%s\n' \
+			"#Youtube pictures +" \
+			"142.250.150.91 i.ytimg.com" \
+			"142.250.150.91 i1.ytimg.com" \
+			"142.250.150.91 i2.ytimg.com" \
+			"142.250.150.91 i3.ytimg.com" \
+			"142.250.150.91 i4.ytimg.com" \
+			"142.250.150.91 i9.ytimg.com" \
+			"142.250.150.91 s.ytimg.com" \
+			"142.250.150.91 yt3.ggpht.com" \
+			"142.250.150.91 yt4.ggpht.com" ;;
 		*) return 1 ;;
 	esac
 }
@@ -3439,7 +3461,7 @@ _hosts_drop_lines() {
 	rm -f "$tmp" "$list"
 }
 
-HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics githubraw github tapeop finland"
+HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics ytpicsplus githubraw github tapeop finland"
 _hosts_src() {
 	if grep -q '^### dns.malw.link: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then echo malw
 	elif grep -q '^### geohide.ru: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then
@@ -5452,7 +5474,7 @@ _tgws_latest() { curl -fsSL --connect-timeout 4 --max-time 6 "$TGWS_VERSION_URL"
 mixomo_status() {
 	local mihomo="not_installed" mihomo_running="false" mihomo_ver="" mihomo_latest=""
 	local magitrickle="not_installed" magitrickle_running="false" mt_ver="" mt_latest=""
-	local hev="not_installed" hev_running="false" hev_ver="" hev_needed="true"
+	local hev="not_installed" hev_running="false" hev_ver=""
 	local lan_ip subscription="false" mt_list="" autorestart="" ui_panel=""
 
 	if [ -x "$MIHOMO_BIN" ]; then
@@ -5480,10 +5502,6 @@ mixomo_status() {
 
 	lan_ip=$(_mixomo_lan_ip)
 	_mx_has_sub && subscription="true"
-	if _mx_is_dual && [ "$(uci -q get network.Mihomo.device)" != MihomoVPN ] &&
-		[ "$(uci -q get network.MihomoWARP.device)" != MihomoWARP ]; then
-		hev_needed="false"
-	fi
 
 	if [ -f "$MAGITRICKLE_CONF" ]; then
 		if grep -Fq 'name: Google_ai' "$MAGITRICKLE_CONF"; then mt_list="itdog"
@@ -5502,14 +5520,13 @@ mixomo_status() {
 		esac
 	fi
 
-	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_needed":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","api_open":%s,"parallel":%s,"warp_configured":%s,"mt_all_interface":"%s"}\n' \
+	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","api_open":%s}\n' \
 		"$mihomo" "$mihomo_running" "$(esc "$mihomo_ver")" "$(esc "$mihomo_latest")" \
 		"$magitrickle" "$magitrickle_running" "$(esc "$mt_ver")" "$(esc "$mt_latest")" \
-		"$hev" "$hev_running" "$hev_needed" "$(esc "$hev_ver")" \
+		"$hev" "$hev_running" "$(esc "$hev_ver")" \
 		"$(esc "$lan_ip")" "$subscription" "$mt_list" "$(esc "$autorestart")" "$(esc "$ui_panel")" \
 		"$(_fk_installed && echo true || echo false)" "$(_fk_name)" "$(_bt_installed && echo true || echo false)" "$(esc "$(cat "$MIXOMO_EXCL" 2>/dev/null)")" \
-		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" "$([ -f "$MX_OPEN" ] && echo true || echo false)" \
-		"$(_mx_is_dual && echo true || echo false)" "$(_mx_warp_configured && echo true || echo false)" "$(_mt_all_on interface)"
+		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" "$([ -f "$MX_OPEN" ] && echo true || echo false)"
 }
 
 _bt_installed() { [ -x /usr/bin/bytetube ] || [ -x /etc/init.d/bytetube ]; }
@@ -5518,19 +5535,12 @@ _mx_installed() { [ -x "$MIHOMO_BIN" ] || [ -x /etc/init.d/mihomo ]; }
 MT_ALL_GID="2a11c0de"
 MT_ALL_RID="2a11c0d1"
 _mt_all_on() {
-	[ -f "$MAGITRICKLE_CONF" ] && awk -v g="$MT_ALL_GID" -v mode="${1:-}" '
+	[ -f "$MAGITRICKLE_CONF" ] && awk -v g="$MT_ALL_GID" '
 		/^- id:/ { v = $0; sub(/^- id:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v); ing = (v == g); if (ing) found = 1; next }
 		/^[^ -]/ { ing = 0 }
-		ing && /^  interface:/ {
-			device=$0; sub(/^  interface:[ \t]*/, "", device); sub(/[ \t]+#.*$/, "", device)
-			gsub(/["\047 \t\r]/, "", device)
-		}
 		ing && /^  enable:[ \t]*["\047]?false/ { goff = 1 }
 		ing && /^    enable:/ { rany = 1; if ($0 ~ /^    enable:[ \t]*["\047]?true/) ron = 1 }
-		END {
-			if (!(found && !goff && (ron || !rany))) exit 1
-			if (mode=="interface") { if (device !~ /^[A-Za-z0-9_.-]+$/) exit 1; print device }
-		}' "$MAGITRICKLE_CONF"
+		END { exit !(found && !goff && (ron || !rany)) }' "$MAGITRICKLE_CONF"
 }
 
 _mx_secret_get() {
@@ -6572,9 +6582,14 @@ stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
-	local d="$STL_PLUG/$1" b
+	local d="$STL_PLUG/$1" b s
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	[ -s "$d/plugin.json" ] && return 0
+	if [ -s "$d/plugin.json" ]; then
+		s="$(_stl_t 15 steer plugin status "$1" --json 2>/dev/null)"
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:[[:space:]]*"enabled"'; then return 0; fi
+		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:'; then return 1; fi
+		return 0
+	fi
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
@@ -6819,7 +6834,10 @@ BEGIN {
 				else if (cl == "остановлен") cl = "сервисы остановлены"
 				else if (cl == "идёт через обход") cl = "сервисы идут через обход блокировок"
 			}
-			if (rest ~ /^узел перестал отвечать/) {
+			if (v == "warn" && rest ~ / — группа .+ работает через /) {
+				# Steer 2.4.10: сохранить рабочий маршрут группы и причину от ядра.
+				sub(/^узел перестал отвечать/, "узел не отвечает", rest)
+			} else if (rest ~ /^узел перестал отвечать/) {
 				rest = "узел не отвечает"
 				r = y; sub(/; выход вернётся сам, когда узел ответит$/, "", r); sub(/ \(проверьте path и host\)$/, "", r)
 				if (r == "узел не отвечает") r = ""
@@ -9811,6 +9829,14 @@ case "$cmd" in
 	z2_strat_set)                                    z2_strat_set "$1" ;;
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
+	fs2_list)                                      fs2_list ;;
+	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
+	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" ;;
+	fs2_default)                                   fs2_default ;;
+	fs2_bins)                                      fs2_bins ;;
+	fs2_job)                                       fs2_job ;;
+	fs2_check)                                     fs2_check ;;
+	fs2_ulist)                                     fs2_ulist "$1" ;;
 	z2_blob_set)                                    z2_blob_set "$1" ;;
 	strategy_list_v)            strategy_list_v ;;
 	strategy_set_v)              strategy_set_v "$1" ;;
@@ -12299,7 +12325,7 @@ _pg_st_dir() {
 _pg_trace() {
 	case "$1" in
 		zapret) echo "pkg:luci-i18n-zapret-ru pkg:luci-app-zapret pkg:zapret /opt/zapret /etc/config/zapret /etc/config/zapret-opkg /etc/init.d/zapret /etc/rc.d/*[0-9]zapret /etc/firewall.zapret /etc/hotplug.d/*/*zapret /etc/config/zapret.apk-new /tmp/zapret $(_zm_luci_files zapret) nft:zapret cron:zm-autobest cron:zm-excl-auto $ZO_RKN_FLAG $ZO_USER_FLAG $ZO_IPID_FLAG $ZO_DOH_FLAG $ZA_MODE_FILE $ZA_LAST $ZA_YT_FILE $ZA_LAST_YT $ZA_TS $ZA_TIME_FILE $ZA_LOG $TEST_KEEP $TEST_BACKUP $ZC_FILE $ZC_BAK $ZC_AFTER $YV_OFF_FLAG $DV_OFF_FLAG $MAIN_OFF_FLAG $ZG_FAKE_FILE $TEST_DIR $TEST_CUSTOM_FILE $ZP_OWN $ZP_MANUAL $ZS2_DIR" ;;
-		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2" ;;
+		zapret2) echo "pkg:luci-i18n-zapret2-ru pkg:luci-app-zapret2 pkg:zapret2 /opt/zapret2 /etc/config/zapret2 /etc/config/zapret2-opkg /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /etc/config/zapret2.apk-new /tmp/zapret2* $(_zm_luci_files zapret2) nft:zapret2 cronrx:zapret2 $ZM_STATE_DIR/fs2" ;;
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
@@ -21186,10 +21212,22 @@ _z2c_valid() {
 
 _z2c_up() { _z2_run; }
 
+# Перезапуск Zapret2 с проверкой: мало поймать процесс сразу после старта — он может
+# умереть на разборе конфига. Ждём и требуем два подряд успешных опроса с интервалом.
 _z2c_apply() {
-	local i=0
+	local i=0 ok=0
 	/etc/init.d/zapret2 restart >/dev/null 2>&1
-	while [ "$i" -lt 8 ]; do _z2c_up && return 0; sleep 1; i=$((i + 1)); done
+	sleep 1
+	while [ "$i" -lt 9 ]; do
+		if _z2c_up; then
+			ok=$((ok + 1))
+			[ "$ok" -ge 2 ] && return 0
+		else
+			ok=0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
 	return 1
 }
 
@@ -21447,7 +21485,7 @@ _z2_blob_verify() {
 		if [ "$pth" = - ]; then
 			st=nopath; nop=$((nop + 1))
 			echo "   !! $name — в конфиге не указан файл"
-		elif [ -s "$Z2_FAKE_DIR/${pth##*/}" ]; then
+		elif [ -s "$pth" ] || [ -s "$Z2_FAKE_DIR/${pth##*/}" ]; then
 			present=$((present + 1)); echo "   ✓ ${pth##*/}"
 		elif _z2_blob_fetch "$pth"; then
 			st=get; got=$((got + 1)); present=$((present + 1))
@@ -22387,6 +22425,12 @@ hosts_toggle() {
 	content="$(_hosts_block "$block")" || { echo '{"error":"неизвестный блок"}'; return 1; }
 	_hosts_on_init
 	enabled="$(_hosts_block_status "$block")"
+	if [ "$enabled" != "true" ]; then
+		case "$block" in
+			ytpics) [ "$(_hosts_block_status ytpicsplus)" = "true" ] && hosts_toggle ytpicsplus >/dev/null ;;
+			ytpicsplus) [ "$(_hosts_block_status ytpics)" = "true" ] && hosts_toggle ytpics >/dev/null ;;
+		esac
+	fi
 	src="$(_hosts_src)"
 	mkdir -p "$JOBS_DIR"
 	printf '%s\n' "$content" | _hosts_hostnames > "$h"
@@ -23559,6 +23603,2258 @@ zsec2_sync() {
 	return 0
 }
 ZM_INSTALLER_EOF
+cat > "$_zmi_st/mod/fs2.sh" << 'ZM_INSTALLER_EOF'
+FS2_DIR="$ZM_STATE_DIR/fs2"
+FS2_BAT="$FS2_DIR/bat"
+FS2_LIST="$FS2_DIR/list"
+FS2_BLOB="$FS2_DIR/blob"
+FS2_LUA="$FS2_DIR/lua"
+FS2_SNAP="$FS2_DIR/z2.snapshot"
+FS2_TAB="$(printf '\t')"
+FS2_FAKE="${FS2_FAKE:-/opt/zapret2/files/fake}"
+FS2_IPSET="${FS2_IPSET:-/opt/zapret2/ipset}"
+FS2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2"
+FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists"
+FS2_REPO="Flowseal/zapret-discord-youtube"
+FS2_BRANCH="main"
+
+# Игровой фильтр — как -gf в конвертере F2N: disabled | tcp | udp | all.
+# Диапазон по умолчанию 1024-65535, ровно как в gamePortsOf().
+FS2_GF_DEF="disabled"
+FS2_GF_PORTS="1024-65535"
+
+# ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP — в zapret1 это были переменные, которые
+# правили в строке запуска. Здесь то же самое выбирается в карточке: какой файл
+# из bin/ подставить вместо псевдонима.
+# По умолчанию: game → quic_initial_4pda_to, discord → quic_initial_www_google_com.
+# Сами псевдонимы ACTIVE_* в списке выбора не показываем: подставлять ACTIVE_* вместо ACTIVE_*
+# бессмысленно, а рядом с ними на роутере должны лежать настоящие файлы QUIC-инициализаторов.
+FS2_FAKE_GAME_DEF="quic_initial_4pda_to.bin"
+FS2_FAKE_DISC_DEF="quic_initial_www_google_com.bin"
+FS2_OVRG="${FS2_OVRG:-}"
+FS2_OVRD="${FS2_OVRD:-}"
+
+# Какая lua-функция из какого файла. Так же выбирает конвертер F2N: по имени
+# desync-функции, а не только по --lua-init. Иначе блок с quic_upgrade без
+# объявленного lua-init уедет на роутер без своего lua и молча не сработает.
+FS2_LUAMAP="quic_upgrade|quic-upgrade.lua
+wssize_compensate|wssize-compensate.lua
+wssize_first_retry|wssize-retry.lua
+wssize_retry|wssize-retry.lua"
+
+# YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
+# Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
+# В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
+FS2_YTWS_DEF="ws-disorder"
+FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
+FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+
+# Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
+# (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
+# blobs.lua не переносим: его работу делают секции blob.
+
+# Роли списков: файл Flowseal -> роль -> секция uci и файл на роутере.
+# Списки доменов роутера — ровно те четыре, что заведены в Zapret2.
+# Других не создаём: имена секций и пути должны совпадать с панелью один в один.
+FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
+user_exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
+youtube|list_hosts_youtube|zapret_hosts_youtube.txt
+discord|list_hosts_discord|zapret_hosts_discord.txt"
+
+# Эти lua-файлы не переносим: blobs.lua заменяется секциями blob, а
+# zapret-lib/zapret-antidpi уже лежат в пакете nfqws2 на роутере.
+FS2_LUASKIP=" blobs.lua zapret-lib.lua zapret-antidpi.lua "
+
+FS2_ALIST="general.bat
+general (ALT).bat
+general (ALT2).bat
+general (ALT3).bat
+general (ALT4).bat
+general (ALT5).bat
+general (ALT6).bat
+general (ALT7).bat
+general (ALT8).bat
+general (ALT9).bat
+general (ALT10).bat
+general (ALT11).bat
+general (ALT12).bat
+general (ALT13).bat
+general (ALT14).bat
+general (EXP).bat
+general (FAKE TLS AUTO).bat
+general (FAKE TLS AUTO ALT).bat
+general (FAKE TLS AUTO ALT2).bat
+general (FAKE TLS AUTO ALT3).bat
+general (FAKE TLS AUTO ALT4).bat
+general (SIMPLE FAKE).bat
+general (SIMPLE FAKE ALT).bat
+general (SIMPLE FAKE ALT2).bat"
+
+# ---------------------------------------------------------------- разбор .bat
+# Выход — строки "блок<TAB>ключ<TAB>значение". Ключи:
+#   NAME PORT PROTO L7 HL HX IPX BLOB LUA LUACODE INLBLOB GAME SKIP NOTE SC
+#   WF (строка 0) — порты захвата из --wf-tcp-out/--wf-udp-out.
+FS2_AWK='
+function tokenize(s,   i, n, c, cur, q) {
+	n = 0; cur = ""; q = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (q != "") {
+			if (c == q) q = ""
+			else cur = cur c
+		} else if (c == "\"" || c == "\047") {
+			q = c
+		} else if (c == " " || c == "\t") {
+			if (cur != "") { tok[++n] = cur; cur = "" }
+		} else {
+			cur = cur c
+		}
+	}
+	if (cur != "") tok[++n] = cur
+	return n
+}
+
+# имя файла из пути Flowseal: %LISTS%list-general.txt -> list-general.txt
+function base(v,   x) {
+	x = v
+	sub(/^%[A-Za-z]+%/, "", x)
+	sub(/^.*[\\\/]/, "", x)
+	gsub(/"/, "", x)
+	return x
+}
+
+function role(v,   f) {
+	f = base(v)
+	if (f == "list-general.txt" || f == "list-general-user.txt") return "user"
+	if (f == "list-exclude.txt" || f == "list-exclude-user.txt") return "user_exclude"
+	if (f == "list-google.txt" || f == "list-youtube.txt") return "youtube"
+	if (f == "list-discord.txt") return "discord"
+	return ""
+}
+
+# Блобы, встроенные в nfqws2: объявлять секцию не нужно.
+function builtin(f,   x) {
+	x = f
+	sub(/\.bin$/, "", x)
+	if (x ~ /^(fake_default_tls|fake_default_http|fake_default_quic|cloned_tls)$/) return 1
+	if (x ~ /^0x[0-9A-Fa-f]+$/) return 1
+	return 0
+}
+
+# Имя секции blob: как в пакете — имя секции = имя, на которое ссылается
+# стратегия (uci2config отдаёт --blob=$section:@$path).
+function blobsec(alias,   bare, file, s) {
+	bare = alias
+	sub(/^blob_/, "", bare)
+	if (bare ~ /^ACTIVE_GAME/) file = (OVRG != "" ? OVRG : ((bare in BLFILE) ? BLFILE[bare] : ENVIRON["FS2_FAKE_GAME_DEF"]))
+	else if (bare ~ /^ACTIVE_DISCORD/) file = (OVRD != "" ? OVRD : ((bare in BLFILE) ? BLFILE[bare] : ENVIRON["FS2_FAKE_DISC_DEF"]))
+	else file = (bare in BLFILE) ? BLFILE[bare] : bare
+	if (builtin(file)) { sub(/\.bin$/, "", file); return file }
+	if (file !~ /\.bin$/) file = file ".bin"
+	BL[file] = 1
+	s = file
+	sub(/\.bin$/, "", s)
+	s = "blob_" s
+	gsub(/[^A-Za-z0-9_]/, "_", s)
+	return s
+}
+
+# blob=alias -> blob=<секция>; live_tls получает fallback, как в flowseal.js.
+function rewrite(t,   out, pre, alias, key, val, sec) {
+	out = ""
+	while (match(t, /blob=[A-Za-z0-9_.]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		alias = substr(t, RSTART + 5, RLENGTH - 5)
+		sub(/\.bin$/, "", alias)
+		t = substr(t, RSTART + RLENGTH)
+		sec = blobsec(alias)
+		if (sec == "cloned_tls") out = out pre "blob=cloned_tls:fallback=fake_default_tls"
+		else out = out pre "blob=" sec
+	}
+	t = out t
+	out = ""
+	while (match(t, /(seqovl_pattern|pattern)=[A-Za-z0-9_.]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		val = substr(t, RSTART, RLENGTH)
+		t = substr(t, RSTART + RLENGTH)
+		key = val
+		sub(/=.*/, "", key)
+		alias = val
+		sub(/^.*=/, "", alias)
+		sub(/\.bin$/, "", alias)
+		if ((alias in BLFILE) || (alias in INLINE) || alias ~ /^(quic_|tls_|stun|ACTIVE_|blob_)/)
+			out = out pre key "=" blobsec(alias)
+		else
+			out = out pre key "=" alias
+	}
+	return out t
+}
+
+# Символ -> два hex-разряда (печатаемый ASCII).
+function ch2hex(s,   i, out) {
+	out = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (c in HEX) out = out HEX[c]
+		else if (c == "\n") out = out "0a"
+		else return ""
+	}
+	return out
+}
+
+# Инлайновый lua вида zero256=string.rep(string.char(0),256) -> hex-содержимое.
+function expr2hex(ex,   inner, pos, arg, cnt, unit, out, i, n) {
+	if (ex ~ /^string\.rep\(/) {
+		inner = substr(ex, 12)
+		sub(/\)$/, "", inner)
+		pos = 0
+		for (i = length(inner); i > 0; i--) if (substr(inner, i, 1) == ",") { pos = i; break }
+		if (pos == 0) return ""
+		arg = substr(inner, 1, pos - 1)
+		cnt = substr(inner, pos + 1) + 0
+		gsub(/^[ \t]+|[ \t]+$/, "", arg)
+		if (arg ~ /^string\.char\([0-9]+\)$/) {
+			n = arg
+			gsub(/[^0-9]/, "", n)
+			unit = sprintf("%02x", n + 0)
+		} else if (arg ~ /^".*"$/) {
+			unit = ch2hex(substr(arg, 2, length(arg) - 2))
+		} else return ""
+	} else if (ex ~ /^".*"$/) {
+		unit = ch2hex(substr(ex, 2, length(ex) - 2))
+		cnt = 1
+	} else return ""
+	if (unit == "" || cnt <= 0 || cnt > 8192) return ""
+	out = ""
+	for (i = 0; i < cnt; i++) out = out unit
+	return out
+}
+
+function addord(map, list, n, v) {
+	if (v == "") return n
+	if (v in map) return n
+	map[v] = 1
+	list[++n] = v
+	return n
+}
+
+# --import=ИМЯ подставляет профиль-шаблон на место своего вызова.
+# st — с какого токена начинать: у шаблона всё, что стоит ДО --template=ИМЯ,
+# относится к общим аргументам запуска, а не к блоку.
+function expand(b, st,   k, t, nm) {
+	for (k = st; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t ~ /^--import=/) {
+			nm = substr(t, 10)
+			if ((nm in tpl) && !(nm in seen)) {
+				seen[nm] = 1
+				expand(tpl[nm], tploff[nm])
+				delete seen[nm]
+			}
+		}
+	}
+	for (k = st; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t !~ /^--/) continue
+		if (t ~ /^--(import|template|wf-tcp|wf-udp)=/) continue
+		emit[++ec] = t
+	}
+}
+
+function proc(t, si,   v, a, k, i, r, nm, val) {
+	if (t !~ /^--/) return
+	if (t ~ /^--name=/) { NAME = substr(t, 8); gsub(/"/, "", NAME); return }
+	if (t ~ /^--filter-tcp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilter/) {
+			GAME = 1
+			if (GF == "all" || GF == "tcp") { PORT = GFT; PROTO["tcp"] = 1 }
+			else GAMEOFF = 1
+			return
+		}
+		PORT = v; PROTO["tcp"] = 1; return
+	}
+	if (t ~ /^--filter-udp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilter/) {
+			GAME = 1
+			if (GF == "all" || GF == "udp") { if (PORT == "") PORT = GFU; PROTO["udp"] = 1 }
+			else GAMEOFF = 1
+			return
+		}
+		if (PORT == "") PORT = v
+		PROTO["udp"] = 1; return
+	}
+	if (t ~ /^--filter-l7=/) {
+		v = substr(t, 13); k = split(v, a, ",")
+		for (i = 1; i <= k; i++) nL7 = addord(L7M, L7L, nL7, a[i])
+		return
+	}
+	if (t ~ /^--payload=/) { PAY = substr(t, 11); SC[++nsc] = t; return }
+	if (t ~ /^--out-range=/ || t ~ /^--in-range=/) { SC[++nsc] = t; return }
+	if (t ~ /^--filter-l3=/) return
+	if (t ~ /^--hostlist-exclude-domains=/) {
+		v = substr(t, 28)
+		gsub(/"/, "", v)
+		if (v != "") print si "\tDOMX\t" v
+		return
+	}
+	if (t ~ /^--hostlist-domains=/) {
+		v = substr(t, 20)
+		gsub(/"/, "", v)
+		if (v != "") print si "\tDOM\t" v
+		return
+	}
+	if (t ~ /^--hostlist-exclude=/) {
+		r = role(substr(t, 20))
+		if (r != "") nHX = addord(HXM, HXL, nHX, r)
+		return
+	}
+	if (t ~ /^--hostlist=/) {
+		r = role(substr(t, 12))
+		if (r != "") nHL = addord(HLM, HLL, nHL, r)
+		else print si "\tSKIP\tнезнакомый список хостов: " base(substr(t, 12))
+		return
+	}
+	if (t ~ /^--ipset-exclude=/) {
+		r = role(substr(t, 17))
+		if (r != "") nIPX = addord(IPXM, IPXL, nIPX, r)
+		return
+	}
+	if (t ~ /^--ipset=/) {
+		v = base(substr(t, 9))
+		if (v != "") print si "\tIPSET\t" v
+		return
+	}
+	# --blob=ИМЯ:0xДАННЫЕ — блоб, объявленный прямо в батнике
+	if (t ~ /^--blob=/) {
+		v = substr(t, 8)
+		if (index(v, ":")) {
+			nm = v
+			sub(/:.*/, "", nm)
+			val = v
+			sub(/^[^:]*:/, "", val)
+			if (nm != "" && val != "") print si "\tINLBLOB\t" nm "\t" val
+		}
+		return
+	}
+	if (t ~ /^--lua-desync=/) {
+		v = substr(t, 14)
+		fn = v
+		sub(/:.*/, "", fn)
+		if (fn in LUAFN) print si "\tLUA\t" LUAFN[fn]
+	}
+	if (t ~ /^--lua-init=@/) {
+		v = base(substr(t, 13))
+		if (v == "") return
+		if (index(SKIPLUA, " " v " ")) return
+		print si "\tLUA\t" v
+		return
+	}
+	if (t ~ /^--lua-init=/) {
+		v = substr(t, 12)
+		if (v ~ /^[A-Za-z0-9_]+=/) {
+			nm = v
+			sub(/=.*/, "", nm)
+			ex = v
+			sub(/^[^=]*=/, "", ex)
+			hx = expr2hex(ex)
+			if (hx != "") {
+				# имя -> настоящий блоб, как --blob=ИМЯ:0x...
+				if (nm != "") print si "\tINLBLOB\t" nm "\t0x" hx
+				return
+			}
+		}
+		if (v != "") print si "\tLUACODE\t" v
+		return
+	}
+	if (t ~ /^(--wf-tcp|--wf-udp)/) return
+	if (t ~ /^%/) return
+	SC[++nsc] = rewrite(t)
+}
+
+BEGIN {
+	GFT = ENVIRON["FS2_GF_TCP"]
+	GFU = ENVIRON["FS2_GF_UDP"]
+	GF = ENVIRON["FS2_GF"]
+	SKIPLUA = ENVIRON["FS2_LUASKIP"]
+	for (hc = 32; hc <= 126; hc++) HEX[sprintf("%c", hc)] = sprintf("%02x", hc)
+	OVRG = ENVIRON["FS2_OVRG"]
+	OVRD = ENVIRON["FS2_OVRD"]
+	lm = ENVIRON["FS2_LUAMAP"]
+	n = split(lm, la, "\n")
+	for (i = 1; i <= n; i++) {
+		if (la[i] == "") continue
+		split(la[i], lb, "|")
+		if (lb[1] != "" && lb[2] != "") LUAFN[lb[1]] = lb[2]
+	}
+	m = ENVIRON["FS2_BLMAP"]
+	if (m != "") {
+		while ((getline l < m) > 0) {
+			split(l, a, "\t")
+			if (a[1] != "") BLFILE[a[1]] = a[2]
+		}
+		close(m)
+	}
+}
+
+{
+	line = $0
+	gsub(/\r/, "", line)
+	sub(/[ \t]+$/, "", line)
+	# перенос строки в .bat — символ ^ в конце
+	if (line ~ /\^[ \t]*$/) {
+		pend = pend substr(line, 1, length(line) - 1) " "
+		next
+	}
+	line = pend line
+	pend = ""
+	if (line ~ /^[ \t]*$/) next
+
+	if (line ~ /--wf-tcp-out=/) {
+		v = line
+		sub(/.*--wf-tcp-out=/, "", v)
+		sub(/[ \t].*/, "", v)
+		if (index(v, "%GameFilterTCP%")) {
+			if (GF == "all" || GF == "tcp") sub(/%GameFilterTCP%/, GFT, v)
+			else sub(/,?%GameFilterTCP%/, "", v)
+		}
+		WFT = v
+	}
+	if (line ~ /--wf-udp-out=/) {
+		v = line
+		sub(/.*--wf-udp-out=/, "", v)
+		sub(/[ \t].*/, "", v)
+		if (index(v, "%GameFilterUDP%")) {
+			if (GF == "all" || GF == "udp") sub(/%GameFilterUDP%/, GFU, v)
+			else sub(/,?%GameFilterUDP%/, "", v)
+		}
+		WFU = v
+	}
+
+	l = tolower(line)
+	if (l ~ /^@?echo([ \t:=(]|\.|$)/) next
+	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/ && l !~ /--/) next
+	if (l ~ /^::/) next
+	if (l ~ /^rem([ \t]|$)/) next
+	all = all " " line
+}
+
+END {
+	if (pend != "") all = all " " pend
+	if (WFT != "") print "0\tWF\tTCP\t" WFT
+	if (WFU != "") print "0\tWF\tUDP\t" WFU
+
+	nt = tokenize(all)
+	nb = 1
+	cnt[1] = 0
+	for (i = 1; i <= nt; i++) {
+		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
+		tk[nb, ++cnt[nb]] = tok[i]
+	}
+	# профили-шаблоны (--template=ИМЯ без --name)
+	for (i = 1; i <= nb; i++) {
+		hn = 0; tn = ""
+		toff = 1
+		for (j = 1; j <= cnt[i]; j++) {
+			t = tk[i, j]
+			if (t ~ /^--name=/) hn = 1
+			if (t ~ /^--template=/) { tn = substr(t, 12); toff = j + 1 }
+		}
+		if (tn != "" && !hn) { tpl[tn] = i; tploff[tn] = toff; istpl[i] = 1 }
+		else if (hn) hasname[i] = 1
+	}
+
+	# Общие аргументы запуска: всё, что стоит до первого --template=ИМЯ.
+	# Именно здесь лежат --blob=ИМЯ:0x... и --lua-init, они действуют на весь запуск.
+	for (b = 1; b <= nb; b++) {
+		if (b in hasname) continue
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--template=/) break
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) {
+					nm = v; sub(/:.*/, "", nm)
+					val = v; sub(/^[^:]*:/, "", val)
+					if (nm != "" && val != "") print 0 "\tINLBLOB\t" nm "\t" val
+				}
+				continue
+			}
+			if (t ~ /^--lua-init=@/) {
+				v = base(substr(t, 13))
+				if (v != "" && !index(SKIPLUA, " " v " ")) print 0 "\tLUA\t" v
+				continue
+			}
+			if (t ~ /^--lua-init=/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) {
+					nm = v; sub(/=.*/, "", nm)
+					ex = v; sub(/^[^=]*=/, "", ex)
+					hx = expr2hex(ex)
+					if (hx != "") { print 0 "\tINLBLOB\t" nm "\t0x" hx; continue }
+				}
+				if (v != "") print 0 "\tLUACODE\t" v
+				continue
+			}
+			if (t ~ /^--/ && t !~ /^--(wf-tcp|wf-udp|wf-icmp|wf-ip|template|import|ipcache)=/)
+				print 0 "\tNOTE\tобщий аргумент не переносится: " t
+		}
+	}
+
+	# что объявлено прямо в батнике: --blob=ИМЯ:0x... и --lua-init=ИМЯ=...
+	for (b = 1; b <= nb; b++) {
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) { nm = v; sub(/:.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			} else if (t ~ /^--lua-init=/ && t !~ /^--lua-init=@/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) { nm = v; sub(/=.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			}
+		}
+	}
+
+	si = 0
+	for (i = 1; i <= nb; i++) {
+		if (!(i in hasname)) continue
+		split("", PROTO); split("", L7M); split("", HLM); split("", HXM)
+		split("", IPXM); split("", SC); split("", BL); split("", seen)
+		split("", L7L); split("", HLL); split("", HXL); split("", IPXL)
+		NAME = ""; PORT = ""; PAY = ""; GAME = 0; GAMEOFF = 0
+		nsc = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
+		si++
+		expand(i, 1)
+		for (j = 1; j <= ec; j++) proc(emit[j], si)
+		print si "\tNAME\t" NAME
+		if (GAME) print si "\tGAME\t1"
+		if (GAMEOFF) { print si "\tSKIP\tигровой фильтр выключен"; continue }
+		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
+		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
+		if ("udp" in PROTO) print si "\tPROTO\t" "udp"
+		if (nL7 == 0 && ("tcp" in PROTO) && PAY !~ /all/) print si "\tL7\t" "tls"
+		for (k = 1; k <= nL7; k++) print si "\tL7\t" L7L[k]
+		for (k = 1; k <= nHL; k++) print si "\tHL\t" HLL[k]
+		for (k = 1; k <= nHX; k++) print si "\tHX\t" HXL[k]
+		for (k = 1; k <= nIPX; k++) print si "\tIPX\t" IPXL[k]
+		for (k in BL) print si "\tBLOB\t" k
+		for (k = 1; k <= nsc; k++) print si "\tSC\t" SC[k]
+		print si "\tEND\t" nsc
+	}
+}'
+
+_fs2_enc() {
+	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
+}
+
+# Действие режима YouTube WS — ровно как в youtubeWSModes конвертера.
+_fs2_ytws_act() {
+	case "$1" in
+		ws-fake)
+			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' ;;
+		ws-disorder2)
+			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' ;;
+		*)
+			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' ;;
+	esac
+}
+
+# Подставляет заглушки в батнике и печатает путь к копии.
+# Пустая подстановка %YoutubeWSProfile% безопасна: предыдущий профиль уже закрыт
+# строкой --new, поэтому следующий --name начинает новый блок.
+_fs2_ytws_prep() {
+	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof=""
+	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
+	if [ "${FS2_YTWS:-}" != "disabled" ]; then
+		opts="$FS2_YTWS_OPTS"
+		prof="$FS2_YTWS_BASE $(_fs2_ytws_act "${FS2_YTWS:-$FS2_YTWS_DEF}") --blob=gz:0x00000000 --new"
+	fi
+	YSOPTS="$opts" YSPROF="$prof" awk '
+		function rep(s, p, v,   i) {
+			while ((i = index(s, p)) > 0) s = substr(s, 1, i - 1) v substr(s, i + length(p))
+			return s
+		}
+		{ print rep(rep($0, "%YoutubeWSOptions%", ENVIRON["YSOPTS"]), "%YoutubeWSProfile%", ENVIRON["YSPROF"]) }
+	' "$src" > "$dst" 2>/dev/null || { rm -f "$dst"; return 1; }
+	printf '%s' "$dst"
+}
+
+# Пустое значение = режим по умолчанию, как у Flowseal 2.0.
+_fs2_ytws_set() {
+	case "$1" in
+		disabled|ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$1" ;;
+		*) FS2_YTWS="$FS2_YTWS_DEF" ;;
+	esac
+}
+
+# ---------------------------------------------------------------- YouTube WS: мастер-выключатель
+# Флаг лежит вне /etc/config/zapret2 и вне $FS2_DIR/last: переживает замену
+# стратегии, восстановление штатного конфига и обновление панели.
+# Профиль при выключении не выбрасывается из конфига, а гаснет через
+# enabled='0' -- включить обратно можно, не переписывая стратегию заново.
+WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
+WS_SEC="GooglevideoWS"
+
+_ws_off() { [ -e "$WS_OFF_FLAG" ]; }
+
+# Есть ли секция профиля. Кавычки в конфиге бывают и одинарные, и двойные.
+_ws_present() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	[ -f "$f" ] || return 1
+	awk -v S="$WS_SEC" '
+		/^config strategy / {
+			n = $0
+			sub(/^config strategy /, "", n)
+			gsub(/[\047"]/, "", n)
+			if (n == S) { found = 1; exit }
+		}
+		END { exit(found ? 0 : 1) }' "$f" 2>/dev/null
+}
+
+# Ставит option enabled в секции профиля. Строку всегда пишем сразу после
+# заголовка, старые option enabled из секции выбрасываем: результат одинаков
+# при любом исходном форматировании, а правка выходит ровно в одну строку.
+_ws_set_enabled() {
+	local f="$1" v="$2" tmp mode
+	[ -f "$f" ] || return 1
+	tmp="$f.wsen.$$"
+	mode="$(stat -c '%a' "$f" 2>/dev/null)"
+	awk -v S="$WS_SEC" -v V="$v" '
+		/^config strategy / {
+			n = $0
+			sub(/^config strategy /, "", n)
+			gsub(/[\047"]/, "", n)
+			inws = (n == S)
+			print
+			if (inws) print "\toption enabled \047" V "\047"
+			next
+		}
+		/^config / { inws = 0 }
+		inws && /^[ \t]*option enabled[ \t]/ { next }
+		{ print }
+	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -n "$mode" ] && chmod "$mode" "$f" 2>/dev/null
+	return 0
+}
+
+# Виден ли профиль в запущенном nfqws2. Это подсказка: если служба стоит,
+# false ничего не значит и не должно считаться ошибкой.
+_ws_live() {
+	local p
+	p="$(pidof nfqws2 2>/dev/null)" || return 1
+	[ -n "$p" ] || return 1
+	for p in $p; do
+		[ -r "/proc/$p/cmdline" ] || continue
+		tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- "$WS_SEC" && return 0
+	done
+	return 1
+}
+
+ws_toggle() {
+	local on="$1" conf bak have=0 was=0 live=false off=false i=0
+	conf="${Z2_CONF:-/etc/config/zapret2}"
+	bak="$ZM_STATE_DIR/ws.prev"
+	case "$on" in 1|on|true|yes|enabled) on=1 ;; *) on=0 ;; esac
+
+	if [ ! -f "$conf" ]; then
+		printf '{"error":"%s"}\n' "$(esc "Zapret2 не установлен — нет $conf")"
+		return 1
+	fi
+	mkdir -p "$ZM_STATE_DIR" "${WS_OFF_FLAG%/*}" 2>/dev/null
+	_ws_present "$conf" && have=1
+
+	# включать нечего: профиля нет, вернуть его можно только заменой
+	if [ "$on" = 1 ] && [ "$have" = 0 ]; then
+		printf '{"error":"%s","present":0}\n' "$(esc "в конфиге нет профиля $WS_SEC — замените стратегию Flowseal, чтобы он появился")"
+		return 1
+	fi
+
+	if [ "$on" = 1 ]; then
+		rm -f "$WS_OFF_FLAG"
+	else
+		: > "$WS_OFF_FLAG"
+	fi
+
+	# конфиг правим только если секция есть
+	if [ "$have" = 1 ]; then
+		if ! cp "$conf" "$bak" 2>/dev/null; then
+			printf '{"error":"%s"}\n' "$(esc "не удалось сохранить копию $conf перед правкой")"
+			return 1
+		fi
+		if ! _ws_set_enabled "$conf" "$on"; then
+			cp "$bak" "$conf" 2>/dev/null
+			printf '{"error":"%s"}\n' "$(esc "не удалось изменить $conf — вернул как было")"
+			return 1
+		fi
+		# та же проверка, что делает панель перед записью конфига
+		if command -v _z2c_valid >/dev/null 2>&1 && ! _z2c_valid "$conf"; then
+			cp "$bak" "$conf" 2>/dev/null
+			printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — вернул предыдущую версию")"
+			return 1
+		fi
+	fi
+
+	# перезапуск и ожидание: только если служба реально работала
+	pidof nfqws2 >/dev/null 2>&1 && was=1
+	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 restart >/dev/null 2>&1
+	if [ "$was" = 1 ]; then
+		while [ "$i" -lt 8 ]; do
+			pidof nfqws2 >/dev/null 2>&1 && break
+			sleep 1
+			i=$((i + 1))
+		done
+		sleep 1
+		_ws_live && live=true
+	fi
+	[ "$have" = 1 ] || live=null
+	_ws_off && off=true
+	printf '{"ok":true,"on":%s,"present":%s,"live":%s,"off":%s}\n' "$on" "$have" "$live" "$off"
+	return 0
+}
+
+# ------------------------------------------- пользовательский список в Domain_TLS
+FS2_ULIST_SEC="Domain_TLS"
+FS2_ULIST_LIST="list_hosts_user"
+# исключающий список пользователя: в конфиге он живёт только в Domain_TLS.
+# Из остальных стратегий строка вырезается — в батнике Flowseal она стоит сразу в нескольких.
+FS2_ULEX_ROLE="user_exclude"
+FS2_ULEX_SEC="list_hosts_user_exclude"
+
+# 1 — в блоке Domain_TLS уже есть list hostlist 'list_hosts_user'
+_fs2_ulist_cur() {
+	local v
+	v="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v S="$FS2_ULIST_SEC" '
+		/^config strategy / { split($0, a, "\047"); cur = a[2]; next }
+		cur == S && /^[ \t]*list hostlist / { if ($2 == "list_hosts_user") on = 1 }
+		END { print on + 0 }')"
+	printf '%s' "${v:-0}"
+}
+
+# Текст конфига с добавленной или убранной строкой списка. $2 = on|off.
+_fs2_ulist_filter() {
+	awk -v M="$2" -v S="$FS2_ULIST_SEC" -v Q="'" '
+		# секция собирается целиком и правится один раз — так строка встаёт на место,
+		# а не после многострочного option script
+		function flush(   k, found, last) {
+			if (!ins) return
+			found = 0
+			for (k = 1; k <= n; k++)
+				if (buf[k] ~ ("^[ \t]*list hostlist[ \t]+" Q "list_hosts_user" Q)) found = 1
+			last = n
+			while (last > 0 && buf[last] ~ /^[ \t]*$/) last--
+			if (M == "off") {
+				for (k = 1; k <= n; k++)
+					if (buf[k] !~ ("^[ \t]*list hostlist[ \t]+" Q "list_hosts_user" Q)) print buf[k]
+			} else if (!found) {
+				for (k = 1; k <= last; k++) print buf[k]
+				print "\tlist hostlist " Q "list_hosts_user" Q
+				for (k = last + 1; k <= n; k++) print buf[k]
+			} else {
+				for (k = 1; k <= n; k++) print buf[k]
+			}
+			n = 0; ins = 0
+		}
+		/^config / {
+			flush()
+			print
+			ins = 0
+			if ($0 ~ /^config strategy /) { split($0, a, Q); if (a[2] == S) ins = 1 }
+			next
+		}
+		{ if (ins) buf[++n] = $0; else print }
+		END { flush() }' "$1"
+}
+
+# Переключатель в карточке: сразу пишет конфиг и перезапускает Zapret2.
+fs2_ulist() {
+	local on=0 mode=off tmp out rc
+	case "$1" in 1|on|true|yes) on=1; mode=on ;; esac
+	[ -f "$Z2_CONF" ] || { printf '{"error":"%s"}\n' "$(esc "Zapret2 не установлен — нет /etc/config/zapret2")"; return 1; }
+	if ! grep -q "^config strategy '$FS2_ULIST_SEC'" "$Z2_CONF" 2>/dev/null; then
+		printf '{"error":"%s"}\n' "$(esc "в конфиге нет стратегии $FS2_ULIST_SEC — сначала поставьте стратегию Flowseal")"
+		return 1
+	fi
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	tmp="$ZM_STATE_DIR/fs2.ulist.$$"
+	_fs2_ulist_filter "$Z2_CONF" "$mode" > "$tmp" 2>/dev/null
+	[ -s "$tmp" ] || { rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
+	_z2c_valid "$tmp" || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — файл не тронут")"
+		return 1
+	}
+	out="$(_z2c_put "$tmp")"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	printf '%s' "$on" > "$FS2_DIR/ulist"
+	printf '{"ok":true,"on":%s}\n' "$on"
+}
+
+_fs2_parse() {
+	FS2_GF="$1" FS2_GF_TCP="$2" FS2_GF_UDP="$3" \
+	FS2_LUASKIP="$FS2_LUASKIP" FS2_BLMAP="$FS2_BLMAPF" \
+	FS2_OVRG="$FS2_OVRG" FS2_OVRD="$FS2_OVRD" \
+	FS2_FAKE_GAME_DEF="$FS2_FAKE_GAME_DEF" FS2_FAKE_DISC_DEF="$FS2_FAKE_DISC_DEF" \
+	awk "$FS2_AWK" "$4" 2>/dev/null
+}
+
+# Разбор с подстановкой заглушек YouTube WS. Копию убираем сразу после awk.
+_fs2_parse_ytws() {
+	local src="$4" prep=""
+	if grep -q '%YoutubeWS' "$src" 2>/dev/null; then
+		prep="$(_fs2_ytws_prep "$src")"
+		[ -n "$prep" ] && [ -s "$prep" ] && src="$prep"
+	fi
+	_fs2_parse "$1" "$2" "$3" "$src"
+	local rc=$?
+	[ -n "$prep" ] && rm -f "$prep"
+	return $rc
+}
+
+_fs2_short() {
+	local n="$1"
+	n="${n%.bat}"
+	printf '%s' "${n:-general}"
+}
+
+_fs2_ports_ok() {
+	case "$1" in ''|*[!0-9,-]*) return 1 ;; esac
+	printf '%s' "$1" | grep -qE '^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$'
+}
+
+_fs2_last_json() {
+	local p n g y gm d t u
+	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
+	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+	g="$(sed -n 3p "$FS2_DIR/last" 2>/dev/null)"
+	y="$(sed -n 4p "$FS2_DIR/last" 2>/dev/null)"
+	gm="$(sed -n 5p "$FS2_DIR/last" 2>/dev/null)"
+	d="$(sed -n 6p "$FS2_DIR/last" 2>/dev/null)"
+	t="$(sed -n 7p "$FS2_DIR/last" 2>/dev/null)"
+	u="$(sed -n 8p "$FS2_DIR/last" 2>/dev/null)"
+	printf '"path":"%s","name":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s"' \
+		"$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" "$(esc "$t")" "$(esc "$u")"
+}
+
+# Стоит ли сейчас ровно то, что записала последняя замена: имена секций сверяем с конфигом.
+# 1 — все блоки на месте и включены, 0 — конфиг поменяли в другом месте (или блоки удалили).
+_fs2_cur_live() {
+	local secs
+	secs="$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)"
+	[ -n "$secs" ] || return 1
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v S="$secs" '
+		BEGIN { n = split(S, w, " ") }
+		function flush() { if (cur != "" && en) have[cur] = 1; cur = ""; en = 0 }
+		/^config strategy / { flush(); cur = $0; sub(/^config strategy /, "", cur); gsub(/\047/, "", cur); gsub(/"/, "", cur); en = 1; next }
+		/^config / { flush(); next }
+		/^[ \t]*option enabled[ \t]/ { if (cur != "") { q = $0; sub(/^[ \t]*option enabled[ \t]+/, "", q); gsub(/[\047" \t]/, "", q); en = (q == "1") } }
+		END {
+			flush()
+			if (n == 0) { print 0; exit }
+			for (i = 1; i <= n; i++) if (w[i] != "" && !(w[i] in have)) { print 0; exit }
+			print 1
+		}'
+}
+
+# Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
+# лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
+_fs2_region_fp() {
+	local sec h
+	[ -f "$Z2_CONF" ] || return 1
+	sec="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+		/^config strategy / { ins = 1 }
+		!ins { next }
+		/^config / && !/^config strategy / { ins = 0; next }
+		{ print }')"
+	# Пустой блок не хэшируем: у пустой строки тоже есть хэш, и он «совпал» бы сам с собой.
+	[ -n "$sec" ] || return 1
+	h="$(printf '%s' "$sec" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else md5sum; fi } | awk '{ print $1 }')"
+	[ -n "$h" ] || return 1
+	printf '%s' "$h"
+}
+
+# Чем залит конфиг: пишем один раз после успешной записи, читаем при каждом открытии.
+_fs2_stamp_put() {
+	local origin="$1" name="$2" fp
+	fp="$(_fs2_region_fp)" || return 1
+	[ -n "$fp" ] || return 1
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n%s\n%s\n%s\n' "$origin" "$name" "$fp" "$(date +%s)" > "$FS2_DIR/applied" 2>/dev/null
+}
+
+# Что стоит на самом деле:
+#   flowseal — стоит именно установленный файл Flowseal (отпечаток совпал);
+#   default  — штатный конфиг Zapret2;
+#   changed  — после установки конфиг заменили или переписали мимо панели;
+#   none     — не знаем, ничего не утверждаем.
+# Имена секций у Flowseal и штатного конфига совпадают, поэтому решает содержимое, а не имена.
+_fs2_stamp_state() {
+	local origin fp now
+	[ -s "$FS2_DIR/applied" ] || { printf 'none'; return 0; }
+	origin="$(sed -n 1p "$FS2_DIR/applied" 2>/dev/null)"
+	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
+	[ -n "$origin" ] && [ -n "$fp" ] || { printf 'none'; return 0; }
+	now="$(_fs2_region_fp)"
+	[ -n "$now" ] || { printf 'none'; return 0; }
+	if [ "$fp" = "$now" ]; then printf '%s' "$origin"; else printf 'changed'; fi
+}
+
+# Порты захвата из живого конфига — для файла состояния, записанного прошлой версией.
+_fs2_conf_ports() {
+	local k="nfqws_ports_$1"
+	[ -f "$Z2_CONF" ] || return 0
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="$k" '
+		$1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
+}
+
+# Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замены через карточку не было.
+# Фрагмент JSON для fs2_list: что стоит сейчас. Пусто — данных нет.
+# Решает отпечаток, а не last: last переживает переустановку конфига и врёт после неё.
+_fs2_cur_json() {
+	local p n g m y gm d t u c pt pu st fp at
+	st="$(_fs2_stamp_state)"
+	if [ "$st" = none ]; then
+		# Штампа нет — панель обновили поверх старой установки. Доказать нечего,
+		# но последний установленный файл знаем: показываем его как «ставилось ранее».
+		[ -s "$FS2_DIR/last" ] || return 0
+		m="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+		[ -n "$m" ] || return 0
+		printf '"cur":{"origin":"unknown","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"","at":0},' \
+			"$(esc "$m")" "$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")"
+		return 0
+	fi
+	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
+	at="$(sed -n 4p "$FS2_DIR/applied" 2>/dev/null)"
+	if [ "$st" != flowseal ]; then
+		# Штатный конфиг или правка мимо панели: параметров Flowseal тут нет,
+		# но порты захвата видно из живого конфига — показываем их.
+		printf '"cur":{"origin":"%s","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"%s","at":%s},' \
+			"$st" "$(esc "$(sed -n 2p "$FS2_DIR/applied" 2>/dev/null)")" \
+			"$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")" "$fp" "${at:-0}"
+		return 0
+	fi
+	[ -s "$FS2_DIR/last" ] || return 0
+	p="$(sed -n 1p "$FS2_DIR/last" 2>/dev/null)"
+	n="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
+	[ -n "$n" ] || return 0
+	g="$(sed -n 3p "$FS2_DIR/last" 2>/dev/null)"
+	y="$(sed -n 4p "$FS2_DIR/last" 2>/dev/null)"
+	gm="$(sed -n 5p "$FS2_DIR/last" 2>/dev/null)"
+	d="$(sed -n 6p "$FS2_DIR/last" 2>/dev/null)"
+	t="$(sed -n 7p "$FS2_DIR/last" 2>/dev/null)"
+	u="$(sed -n 8p "$FS2_DIR/last" 2>/dev/null)"
+	c="$(sed -n 9p "$FS2_DIR/last" 2>/dev/null)"
+	# файл от версии без списка секций — состояние неизвестно, ничего не утверждаем
+	[ -n "$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)" ] || return 0
+	pt="$(sed -n 12p "$FS2_DIR/last" 2>/dev/null)"
+	pu="$(sed -n 13p "$FS2_DIR/last" 2>/dev/null)"
+	[ -n "$pt" ] && [ -n "$pu" ] || { pt="$(_fs2_conf_ports tcp)"; pu="$(_fs2_conf_ports udp)"; }
+	# Отпечаток совпал — значит в конфиге лежит именно этот файл. Сверка имён секций
+	# тут ничего не доказывает: у штатного конфига Zapret2 они те же самые.
+	printf '"cur":{"origin":"flowseal","path":"%s","name":"%s","was":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":true,"fp":"%s","at":%s},' \
+		"$(esc "$p")" "$(esc "$n")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
+		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$fp" "${at:-0}"
+}
+
+_fs2_cur() {
+	[ -f "$Z2_CONF" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" '
+		/^config strategy / { if (n != "") print n, e; n = $2; e = 1; next }
+		/^config / { if (n != "") print n, e; n = ""; next }
+		/^[ \t]*option enabled / { if (n != "") e = ($2 == "1") }
+		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
+}
+
+# ---------------------------------------------------------------- списки
+_fs2_list_map() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+		/^config list / { n = $0; sub(/^config list /, "", n); gsub(/\047/, "", n); gsub(/"/, "", n); nm = n; next }
+		/^[ \t]*option path / { p = $0; sub(/^[ \t]*option path /, "", p); gsub(/\047/, "", p); gsub(/"/, "", p); if (nm != "") { print nm "\t" p; nm = "" } }'
+}
+
+_fs2_role_file() {
+	printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$1" '$1 == R { print $3 }'
+}
+
+_fs2_role_sec() {
+	printf '%s\n' "$FS2_ROLES" | awk -F'|' -v R="$1" '$1 == R { print $2 }'
+}
+
+_fs2_add_list() {
+	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.lst.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" '
+		BEGIN { q = sprintf("%c", 39); done = 0 }
+		!done && /^config strategy / {
+			printf "config list %s%s%s\n\toption path %s%s%s\n\n", q, S, q, q, P, q
+			done = 1
+		}
+		{ print }
+		END { if (!done) printf "\nconfig list %s%s%s\n\toption path %s%s%s\n", q, S, q, q, P, q }' > "$tmp" ||
+		{ rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+# Секция есть?
+_fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
+
+# Заводит секцию списка с указанным путём, если её ещё нет.
+_fs2_ensure_list_sec() {
+	local sec="$1" f="$2"
+	_fs2_sec_exists "$sec" || _fs2_add_list "$sec" "$f" || return 1
+	printf '%s' "$sec"
+}
+
+_fs2_ensure_list() {
+	local role="$1" want_sec want_file cur
+	want_sec="$(_fs2_role_sec "$role")"
+	want_file="$(_fs2_role_file "$role")"
+	[ -n "$want_sec" ] || return 1
+	cur="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v F="$want_file" '$2 ~ F"$" { print $1; exit }')"
+	[ -n "$cur" ] || cur="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v N="$want_sec" '$1 == N { print $1; exit }')"
+	if [ -z "$cur" ]; then
+		_fs2_add_list "$want_sec" "$FS2_IPSET/$want_file" || return 1
+		FS2_LMAP="$FS2_LMAP
+$want_sec	$FS2_IPSET/$want_file"
+		cur="$want_sec"
+	fi
+	printf '%s' "$cur"
+}
+
+_fs2_list_file() {
+	local role="$1" src ex f t
+	case "$role" in
+		user) src="list-general.txt"; ex="list-general-user.txt"; f="$FS2_IPSET/zapret_hosts_user.txt" ;;
+		user_exclude) src="list-exclude.txt"; ex="list-exclude-user.txt"; f="$FS2_IPSET/zapret_hosts_user_exclude.txt" ;;
+		youtube) src="list-google.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_youtube.txt" ;;
+		discord) src="list-discord.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_discord.txt" ;;
+		*) return 0 ;;
+	esac
+	[ -f "$f" ] || {
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
+		rm -f "$f.zmdl" 2>/dev/null
+		[ -f "$f" ] || : > "$f" 2>/dev/null
+	}
+	# У Flowseal часть доменов лежит во втором файле (*-user.txt).
+	# На роутере список один, поэтому дописываем недостающее.
+	if [ -n "$ex" ] && [ -s "$f" ]; then
+		t="$f.zmex"
+		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
+			grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
+				grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
+			[ -s "$t.new" ] && cat "$t.new" >> "$f"
+			rm -f "$t.new"
+		fi
+		rm -f "$t"
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- порты
+# Ровно как в F2N: порты берутся из --wf-tcp-out/--wf-udp-out, метка
+# %GameFilter*% либо разворачивается в диапазон, либо вырезается.
+# Слияния с прежним конфигом нет — иначе в фильтре остаются чужие порты.
+_fs2_ports_calc() {
+	printf '%s\n' "$1" | awk -F'\t' -v P="$2" '
+		function add(s,   i, n, a, b, p) {
+			n = split(s, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				gsub(/:/, "-", a[i])
+				if (a[i] ~ /^[0-9]+-[0-9]+$/) {
+					split(a[i], b, "-")
+					p = b[1] + 0
+					while (p <= b[2] + 0) { on[p] = 1; p++ }
+				} else if (a[i] ~ /^[0-9]+$/) on[a[i] + 0] = 1
+			}
+		}
+		$2 == "WF" && toupper($3) == toupper(P) { add($4); next }
+		END {
+			s = ""; start = -1; last = -1
+			for (p = 0; p <= 65535; p++) {
+				if (p in on) { if (start < 0) start = p; last = p }
+				else if (start >= 0) {
+					s = s (s == "" ? "" : ",") (start == last ? start : start "-" last)
+					start = -1
+				}
+			}
+			if (start >= 0) s = s (s == "" ? "" : ",") (start == last ? start : start "-" last)
+			print s
+		}'
+}
+
+_fs2_ports_get() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="nfqws_ports_$1" '
+		/^config zapret2 / { f = 1; next }
+		f && /^config / { f = 0 }
+		f && $1 == "option" && $2 == K { print $3; exit }' | tr -d "'\""
+}
+
+_fs2_ports_write() {
+	local tcp="$1" udp="$2" tmp="$ZM_STATE_DIR/fs2.ports.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v T="$tcp" -v U="$udp" -v Q="'" '
+		/^config zapret2 / { inm = 1 }
+		inm && /^config / && $0 !~ /^config zapret2 / { inm = 0 }
+		inm && /^[ \t]*option nfqws_ports_tcp / { printf "\toption nfqws_ports_tcp %s%s%s\n", Q, T, Q; next }
+		inm && /^[ \t]*option nfqws_ports_udp / { printf "\toption nfqws_ports_udp %s%s%s\n", Q, U, Q; next }
+		{ print }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+	return 0
+}
+
+# ---------------------------------------------------------------- блобы
+_fs2_hex() { od -An -v -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
+
+# Таблица имён из lua/blobs.lua самого Flowseal (кэш на неделю).
+_fs2_blobmap() {
+	local f="$FS2_DIR/blobs.lua" now age
+	FS2_BLMAPF=""
+	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
+	now="$(date +%s)"
+	age=999999
+	[ -s "$f" ] && age=$((now - $(date -r "$f" +%s 2>/dev/null || echo 0)))
+	if [ "$age" -gt 604800 ]; then
+		_zm_fetch "$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/lua/blobs.lua" "$f.zmdl" 25 &&
+			grep -q 'ACTIVE_DISCORD' "$f.zmdl" 2>/dev/null && mv -f "$f.zmdl" "$f"
+		rm -f "$f.zmdl" 2>/dev/null
+	fi
+	[ -s "$f" ] || return 0
+	awk '
+		{
+			line = $0
+			sub(/\r/, "", line)
+			if (line !~ /=/ || line ~ /^[ \t]*--/) next
+			name = line
+			sub(/^[ \t]*/, "", name)
+			sub(/[ \t]*=.*/, "", name)
+			if (name !~ /^[A-Za-z0-9_]+$/) next
+			file = line
+			sub(/^[^=]*=[ \t]*/, "", file)
+			sub(/[ \t]*$/, "", file)
+			gsub(/"/, "", file)
+			sub(/,$/, "", file)
+			if (file !~ /\.bin$/) next
+			print name "\t" file
+		}' "$f" > "$f.map" 2>/dev/null
+	[ -s "$f.map" ] && FS2_BLMAPF="$f.map"
+	return 0
+}
+
+# Данные блоба, объявленные в батнике (--blob=ИМЯ:0x...), раскладываем в файл:
+# uci-инициализатор умеет только --blob=секция:@путь.
+_fs2_inline_blob() {
+	local name="${1%.bin}" val="$2" f h esc
+	case "$name" in ''|*/*) return 1 ;; esac
+	mkdir -p "$FS2_BLOB" || return 1
+	f="$FS2_BLOB/$name.bin"
+	[ -s "$f" ] && return 0
+	case "$val" in
+		0x*|0X*)
+			h="$(printf '%s' "$val" | sed 's/^0[xX]//')"
+			case "$h" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
+			[ $(( ${#h} % 2 )) -eq 0 ] || h="${h}0"
+			# hex -> восьмеричные escape-последовательности -> байты
+			esc="$(printf '%s' "$h" | awk -v H="0123456789abcdef" '
+				{
+					for (i = 1; i < length($0); i += 2) {
+						a = index(H, tolower(substr($0, i, 1))) - 1
+						b = index(H, tolower(substr($0, i + 1, 1))) - 1
+						if (a < 0 || b < 0) exit 1
+						printf "\\%03o", a * 16 + b
+					}
+				}')" || return 1
+			[ -n "$esc" ] || return 1
+			printf '%b' "$esc" > "$f" 2>/dev/null || return 1
+			;;
+		*) printf '%s' "$val" > "$f" 2>/dev/null || return 1 ;;
+	esac
+	[ -s "$f" ] || return 1
+	return 0
+}
+
+# Путь к файлу блоба: пакет -> наш кэш -> скачивание из Flowseal bin/.
+_fs2_blob_path() {
+	local b="$1" f u
+	f="$FS2_FAKE/$b"
+	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		printf '%s' "$f"
+		return 0
+	fi
+	mkdir -p "$FS2_BLOB" 2>/dev/null || return 1
+	f="$FS2_BLOB/$b"
+	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		printf '%s' "$f"
+		return 0
+	fi
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/bin/$b" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/bin/$b" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/bin/$b"; do
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
+				mv -f "$f.zmdl" "$f"
+				chmod 0644 "$f" 2>/dev/null
+				printf '%s' "$f"
+				return 0
+			fi
+			sleep 1
+		done
+	done
+	rm -f "$f.zmdl" 2>/dev/null
+	return 1
+}
+
+_fs2_has_blob() { grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null; }
+
+# "<включён> <путь>" для секции blob
+_fs2_blob_meta() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
+		$0 == H { f = 1; en = 0; p = ""; next }
+		f && /^config / { exit }
+		f && /^[ \t]*option enabled / { v = $2; en = (v == "1") }
+		f && /^[ \t]*option path / { v = $2; gsub(/"/, "", v); p = v }
+		END { print en + 0, (p == "" ? "-" : p) }'
+}
+
+# Приводит секцию к рабочему виду: есть путь, файл на месте, enabled=1.
+# Печатает: added | enabled | repointed | skip
+_fs2_blob_ensure() {
+	local sec="$1" p="$2" meta en cur
+	if ! _fs2_has_blob "$sec"; then
+		_fs2_add_blob "$sec" "$p" || return 1
+		printf 'added'
+		return 0
+	fi
+	meta="$(_fs2_blob_meta "$sec")"
+	en="${meta%% *}"
+	cur="${meta#* }"
+	[ "$cur" = "-" ] && cur=""
+	if [ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ]; then
+		printf 'skip'
+		return 0
+	fi
+	_fs2_del_sec blob "$sec" || return 1
+	_fs2_add_blob "$sec" "$p" || return 1
+	if [ "$en" = 1 ]; then printf 'repointed'; else printf 'enabled'; fi
+}
+
+_fs2_add_blob() {
+	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.blob.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" -v Q="'" '
+		!done && /^config strategy / {
+			printf "config blob %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n\n", Q, S, Q, Q, P, Q, Q, Q
+			done = 1
+		}
+		{ print }
+		END {
+			if (!done)
+				printf "\nconfig blob %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n", Q, S, Q, Q, P, Q, Q, Q
+		}' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+_fs2_del_sec() {
+	local kind="$1" sec="$2" tmp="$ZM_STATE_DIR/fs2.del.$$"
+	tr -d '\r' < "$Z2_CONF" | awk -v H="config $kind '$sec'" '
+		$0 == H { skip = 1; next }
+		skip && /^config / { skip = 0 }
+		skip { next }
+		{ print }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+# Убираем только свои секции: те, чей path ведёт в наш каталог.
+_fs2_prune() {
+	# mode = "prefix" — считать $2 началом пути файла, а не каталогом
+	local kind="$1" dir="$2" keep="$3" mode="$4" sec tmp="$ZM_STATE_DIR/fs2.pr.$$"
+	[ "$mode" = "prefix" ] || dir="$dir/"
+	tr -d '\r' < "$Z2_CONF" | awk -v K="$kind" -v D="$dir" -v L="$keep" '
+		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		BEGIN {
+			while (L != "" && (getline l < L) > 0) keep[l] = 1
+			if (L != "") close(L)
+		}
+		$0 ~ ("^config " K " ") { if (sec != "" && own && !(sec in keep)) print sec; sec = q($0); sub("^config " K " ", "", sec); own = 0; next }
+		/^config / { if (sec != "" && own && !(sec in keep)) print sec; sec = ""; own = 0 }
+		/^[ \t]*option path / { p = q($0); sub(/^[ \t]*option path /, "", p); if (index(p, D) == 1) own = 1 }
+		END { if (sec != "" && own && !(sec in keep)) print sec }' > "$tmp"
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 0; }
+	while IFS= read -r sec; do
+		[ -n "$sec" ] || continue
+		_fs2_del_sec "$kind" "$sec"
+	done < "$tmp"
+	rm -f "$tmp"
+	return 0
+}
+
+# ---------------------------------------------------------------- lua
+# --lua-init=@файл. Скачиваем в свой кэш; файлы из пакета не трогаем.
+_fs2_lua_fetch() {
+	local name="$1" f u
+	case "$name" in ''|*/*) return 1 ;; esac
+	f="$FS2_LUA/$name"
+	if [ -s "$f" ]; then FS2_LUA_HIT="$f"; return 0; fi
+	if [ -s "/opt/zapret2/lua/$name" ]; then FS2_LUA_HIT="/opt/zapret2/lua/$name"; return 0; fi
+	mkdir -p "$FS2_LUA" 2>/dev/null
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/lua/$name" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/lua/$name" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/lua/$name"; do
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 30 && grep -q 'function' "$f.zmdl" 2>/dev/null; then
+				mv -f "$f.zmdl" "$f"
+				chmod 0644 "$f" 2>/dev/null
+				FS2_LUA_HIT="$f"
+				return 0
+			fi
+			sleep 1
+		done
+	done
+	rm -f "$f.zmdl" 2>/dev/null
+	return 1
+}
+
+_fs2_lua_sec() {
+	printf 'lua_%s' "$(printf '%s' "${1%.lua}" | sed 's/[^A-Za-z0-9_]/_/g')"
+}
+
+_fs2_has_luascript() { grep -qxF "config luascript '$1'" "$Z2_CONF" 2>/dev/null; }
+
+_fs2_add_luascript() {
+	local sec="$1" p="$2" tmp="$ZM_STATE_DIR/fs2.lua.$$"
+	[ -n "$sec" ] && [ -n "$p" ] && [ -f "$p" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -v S="$sec" -v P="$p" -v Q="'" '
+		!done && /^config strategy / {
+			printf "config luascript %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n\n", Q, S, Q, Q, P, Q, Q, Q
+			done = 1
+		}
+		{ print }
+		END {
+			if (!done)
+				printf "\nconfig luascript %s%s%s\n\toption path %s%s%s\n\toption enabled %s1%s\n", Q, S, Q, Q, P, Q, Q, Q
+		}' > "$tmp" || { rm -f "$tmp"; return 1; }
+	_z2c_valid "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$Z2_CONF"
+}
+
+# Имена функций, которые объявляет lua-файл: по ним выкидываем вызовы,
+# если файл не удалось достать.
+_fs2_lua_fns() {
+	grep -oE '^[[:space:]]*function[[:space:]]+[A-Za-z0-9_]+' "$1" 2>/dev/null |
+		awk '{ print $2 }' | sort -u
+}
+
+# ------------------------------------------------------------- журнал
+# Живой журнал операции: строки пишутся по ходу, панель их дочитывает.
+_fs2_job_reset() {
+	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
+	: > "$FS2_DIR/job.log"
+	printf '0\n' > "$FS2_DIR/job.pct"
+	rm -f "$FS2_DIR/job.result"
+}
+
+_fs2_log() {
+	local pct="$1"; shift
+	printf '%s\n' "$*" >> "$FS2_DIR/job.log" 2>/dev/null
+	printf '%s\n' "$pct" > "$FS2_DIR/job.pct" 2>/dev/null
+}
+
+_fs2_job_done() {
+	printf '%s\n' "$1" > "$FS2_DIR/job.result" 2>/dev/null
+	printf '100\n' > "$FS2_DIR/job.pct" 2>/dev/null
+}
+
+fs2_job() {
+	local pct done lines result
+	pct="$(cat "$FS2_DIR/job.pct" 2>/dev/null)"
+	done=0
+	[ -s "$FS2_DIR/job.result" ] && done=1
+	lines="$(awk 'BEGIN { sep = "" }
+		{
+			gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, " ")
+			printf "%s\"%s\"", sep, $0; sep = ","
+		}' "$FS2_DIR/job.log" 2>/dev/null)"
+	result="$(cat "$FS2_DIR/job.result" 2>/dev/null)"
+	[ -n "$result" ] || result="null"
+	printf '{"ok":true,"pct":%s,"done":%s,"lines":[%s],"result":%s}\n' \
+		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
+}
+
+# ------------------------------------------------------------- список bin
+# Что вообще можно подставить вместо ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP.
+FS2_BINS="quic_initial_4pda_to.bin
+quic_initial_5ka_ru.bin
+quic_initial_lemana_pro.bin
+quic_initial_rutube_ru.bin
+quic_initial_steam_chat_com.bin
+quic_initial_steamcommunity_com.bin
+quic_initial_steamstatic_com.bin
+quic_initial_tencent_com.bin
+quic_initial_www_google_com.bin
+quic_initial_www_google_com_2.bin
+quic_initial_www_google_com_3.bin
+stun.bin
+stun2.bin
+tls_clienthello_4pda_to.bin
+tls_clienthello_5ka_ru.bin
+tls_clienthello_awswell.bin
+tls_clienthello_max_ru.bin
+tls_clienthello_sochi_park.bin
+tls_clienthello_steam_chat_com.bin
+tls_clienthello_steamstatic_com.bin
+tls_clienthello_teamspeak_com.bin
+tls_clienthello_www_google_com.bin
+tls_clienthello_www_google_com_2.bin
+tls_clienthello_www_google_com_3.bin
+tls_clienthello_www_sferum_ru.bin"
+
+fs2_bins() {
+	local f="$FS2_DIR/bins" now age n sep=""
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	now="$(date +%s)"
+	age=999999
+	[ -s "$f" ] && age=$((now - $(date -r "$f" +%s 2>/dev/null || echo 0)))
+	if [ "$age" -gt 86400 ]; then
+		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$f.zmdl" 25; then
+			tr '{},' '\n\n\n' < "$f.zmdl" |
+				sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
+				awk 'NF && !seen[$0]++' | sort > "$f.new"
+			[ -s "$f.new" ] && mv -f "$f.new" "$f"
+			rm -f "$f.new" "$f.zmdl"
+		fi
+	fi
+	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
+	# псевдонимы ACTIVE_* — заглушки из батника, а не фейки: в списке выбора их быть не должно
+	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
+		"$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		case "$n" in ACTIVE_GAME_UDP.bin|ACTIVE_DISCORD_UDP.bin) continue ;; esac
+		printf '%s"%s"' "$sep" "$(esc "$n")"
+		sep=","
+	done < "$f"
+	printf ']}\n'
+}
+
+# ------------------------------------------------------------- проверка
+# Разбор конфига: blob / luascript / какие функции desync реально используются.
+# Секции списков, которые заводили прошлые версии модуля. На роутере
+# списков ровно четыре, поэтому лишние убираем вместе с их файлами.
+_fs2_drop_legacy() {
+	local secs
+	secs="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
+		grep -E '^(list_hosts_user_own|list_hosts_user_exclude_own|list_zapret_ip_exclude_own|list_ipset_all|list_hosts_dom_[0-9]+|list_hosts_domx_[0-9]+)$')"
+	[ -n "$secs" ] || return 0
+	while IFS= read -r sec; do
+		[ -n "$sec" ] || continue
+		_fs2_del_sec list "$sec"
+	done <<E
+$secs
+E
+	rm -f "$FS2_IPSET"/zapret_hosts_dom_*.txt "$FS2_IPSET"/zapret_hosts_domx_*.txt 2>/dev/null
+	rm -f "$FS2_IPSET"/zapret_hosts_user_own.txt "$FS2_IPSET"/zapret_hosts_user_exclude_own.txt 2>/dev/null
+	return 0
+}
+
+_fs2_scan() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" '
+		function flush() {
+			if (kind == "blob") { b++; bn[b] = nm; bp[b] = pth; be[b] = en }
+			else if (kind == "lua") { l++; ln[l] = nm; lp[l] = pth; le[l] = en }
+		}
+		/^config / {
+			flush(); kind = ""; nm = ""; pth = ""; en = 0
+			if ($0 ~ /^config blob /) { kind = "blob"; nm = $2 }
+			else if ($0 ~ /^config luascript /) { kind = "lua"; nm = $2 }
+			else if ($0 ~ /^config strategy /) { kind = "s"; ns++ }
+			next
+		}
+		kind != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		kind != "" && /^[ \t]*option path / { pth = $2 }
+		kind == "s" {
+			line = $0
+			while (match(line, /blob_[A-Za-z0-9_]+/)) {
+				ref[substr(line, RSTART, RLENGTH)] = 1
+				line = substr(line, RSTART + RLENGTH)
+			}
+			line = $0
+			while (match(line, /--lua-desync=[A-Za-z0-9_]+/)) {
+				f = substr(line, RSTART, RLENGTH)
+				sub(/^--lua-desync=/, "", f)
+				usedfn[f] = 1
+				line = substr(line, RSTART + RLENGTH)
+			}
+		}
+		END {
+			flush()
+			for (j = 1; j <= b; j++) {
+				u = (bn[j] in ref)
+				printf "blob\t%s\t%s\t%d\t%d\n", bn[j], (bp[j] == "" ? "-" : bp[j]), be[j], u
+			}
+			for (j = 1; j <= l; j++) printf "lua\t%s\t%s\t%d\t0\n", ln[j], (lp[j] == "" ? "-" : lp[j]), le[j]
+			for (f in usedfn) printf "fn\t%s\t-\t1\t0\n", f
+			printf "count\t%d\t-\t0\t0\n", ns
+		}'
+}
+
+# Проверка «как Журнал проверки»: каждая строка — в job.log, панель их показывает.
+fs2_check() {
+	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0 srv=0
+	local kind a b c d f bin lst nm
+	_fs2_job_reset
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
+	_fs2_log 12 "==> Проверка блобов и lua Zapret2"
+	_fs2_scan > "$scan"
+	# поля скана: kind name path enabled used
+	while IFS="$FS2_TAB" read -r kind a b c d; do
+		[ "$kind" = "blob" ] || continue
+		[ "$d" = 1 ] || continue
+		need=$((need + 1))
+		bin="${a#blob_}"
+		case "$bin" in *.bin) ;; *) bin="$bin.bin" ;; esac
+		[ "$b" != "-" ] && [ -s "$b" ] && have=$((have + 1))
+		if [ "$c" = 1 ] && [ "$b" != "-" ] && [ -s "$b" ]; then
+			on=$((on + 1))
+			_fs2_log 40 "   ✓ $bin"
+		elif [ "$c" != 1 ]; then
+			probs=$((probs + 1))
+			_fs2_log 40 "   ! $a выключен, но нужен стратегиям — включите в карточке «Блобы»"
+		else
+			probs=$((probs + 1))
+			_fs2_log 40 "   !! $bin — не найден по пути $b"
+		fi
+	done < "$scan"
+	# lua: что нужно по функциям desync
+	while IFS="$FS2_TAB" read -r kind a b c d; do
+		[ "$kind" = "fn" ] || continue
+		nm="$(printf '%s\n' "$FS2_LUAMAP" | awk -F'|' -v F="$a" '$1 == F { print $2; exit }')"
+		[ -n "$nm" ] || continue
+		lneed=$((lneed + 1))
+		f="$(_fs2_blob_meta_lua "$(_fs2_lua_sec "$nm")")"
+		if ! _fs2_has_luascript "$(_fs2_lua_sec "$nm")"; then
+			probs=$((probs + 1))
+			_fs2_log 70 "   ! lua $nm отсутствует — нужен функции $a"
+		elif [ "$f" = "-" ] || [ ! -s "$f" ]; then
+			probs=$((probs + 1))
+			_fs2_log 70 "   !! lua $nm — включён, но файла нет: $f"
+		else
+			lon=$((lon + 1))
+			_fs2_log 70 "   ✓ $nm"
+		fi
+	done < "$scan"
+	nm="$(awk -F'\t' '$1 == "count" { print $2 }' "$scan")"
+	rm -f "$scan"
+	_fs2_log 88 "   стратегий в конфиге: ${nm:-0}"
+	if _z2_run; then
+		srv=1
+		_fs2_log 92 "   ✓ Zapret2 запущен, служба работает"
+	else
+		_fs2_log 92 "   ! Zapret2 не запущен — файлы на месте, но служба выключена"
+	fi
+	if [ "$probs" = 0 ]; then
+		_fs2_log 96 "==> Всё совпадает: блобов нужно $need, все на месте и включены; lua $lon из $lneed"
+		[ "$srv" = 1 ] || _fs2_log 97 "   ! при этом Zapret2 не запущен — включите службу"
+		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
+	else
+		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Заменить», чтобы починить"
+		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
+	fi
+	fs2_job
+}
+
+# enabled + путь у секции luascript
+_fs2_blob_meta_lua() {
+	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
+		$0 == H { f = 1; en = 0; p = ""; next }
+		f && /^config / { exit }
+		f && /^[ \t]*option enabled / { en = ($2 == "1") }
+		f && /^[ \t]*option path / { p = $2 }
+		END { print (p == "" ? "-" : p) }'
+}
+
+# ------------------------------------------------------------- служебное
+fs2_list() {
+	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
+	mkdir -p "$FS2_BAT" || return 1
+	now="$(date +%s)"
+	age=999999
+	[ -s "$FS2_LIST" ] && age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
+	if [ "$age" -gt 86400 ]; then
+		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
+		elif _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
+		fi
+		[ -s "$FS2_LIST.new" ] && { printf '%s\n' "$FS2_ALIST"; cat "$FS2_LIST.new"; } |
+			awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" && mv -f "$FS2_LIST.zm" "$FS2_LIST"
+		rm -f "$FS2_LIST.new" "$tmp"
+	fi
+	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
+	ws_on=true
+	_ws_off && ws_on=false
+	printf '{"ok":true,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
+		"$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
+		sep=","
+	done < "$FS2_LIST"
+	printf ']}\n'
+}
+
+_fs2_get() {
+	local p="$1" f enc u
+	case "$p" in general*.bat) ;; *) return 1 ;; esac
+	case "$p" in *".."*) return 1 ;; esac
+	mkdir -p "$FS2_BAT" || return 1
+	f="$FS2_BAT/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9._-]/_/g')"
+	if [ -s "$f" ] && grep -qE -- '--name=|winws\.exe' "$f" 2>/dev/null; then
+		printf '%s' "$f"
+		return 0
+	fi
+	enc="$(_fs2_enc "$p")"
+	for u in \
+		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/$enc" \
+		"$GH_RAW/$FS2_REPO/refs/heads/$FS2_BRANCH/$enc" \
+		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/$enc"; do
+		for try in 1 2; do
+			rm -f "$f.zmdl"
+			if _zm_fetch "$u" "$f.zmdl" 30 && grep -qE -- '--name=|winws\.exe' "$f.zmdl" 2>/dev/null; then
+				mv -f "$f.zmdl" "$f"
+				printf '%s' "$f"
+				return 0
+			fi
+			sleep 1
+		done
+	done
+	rm -f "$f.zmdl"
+	FS2_ERR="${ZM_FETCH_ERR:-не скачался}"
+	return 1
+}
+
+# Таблицы ролей списков для вывода
+_fs2_roles_json() {
+	local rmf="$1" out="" r sec
+	for r in user user_exclude youtube discord; do
+		sec="$(printf '%s\n' "$FS2_LMAP" | awk -F'\t' -v F="$(_fs2_role_file "$r")" '$2 ~ F"$" { print $1; exit }')"
+		[ -n "$sec" ] || sec="$(_fs2_role_sec "$r")"
+		out="$out$r	$sec
+"
+	done
+	printf '%s' "$out" > "$rmf"
+}
+
+fs2_preview() {
+	local f out tcp udp rmf bl lua inline missing_bl missing_lua
+	case "$2" in disabled|tcp|udp|all) FS2_GF="$2" ;; *) FS2_GF="$FS2_GF_DEF" ;; esac
+	_fs2_ports_ok "$3" && FS2_GF_TCP="$3" || FS2_GF_TCP="$FS2_GF_PORTS"
+	_fs2_ports_ok "$4" && FS2_GF_UDP="$4" || FS2_GF_UDP="$FS2_GF_PORTS"
+	case "$5" in ''|*[!A-Za-z0-9._-]*) FS2_OVRG="$FS2_FAKE_GAME_DEF" ;; *) FS2_OVRG="$5" ;; esac
+	case "$6" in ''|*[!A-Za-z0-9._-]*) FS2_OVRD="$FS2_FAKE_DISC_DEF" ;; *) FS2_OVRD="$6" ;; esac
+	_fs2_ytws_set "$7"
+	[ -f "$Z2_CONF" ] || { printf '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}\n'; return 1; }
+	f="$(_fs2_get "$1")" || { printf '{"error":"%s"}\n' "$(esc "файл не скачался: $FS2_ERR")"; return 1; }
+	_fs2_blobmap
+	out="$(_fs2_parse_ytws "$FS2_GF" "$FS2_GF_TCP" "$FS2_GF_UDP" "$f")"
+	[ -n "$out" ] || { printf '{"error":"%s"}\n' "$(esc "файл не разобрался — в нём нет winws2.exe, это стратегия Zapret 1.x")"; return 1; }
+	FS2_LMAP="$(_fs2_list_map)"
+	tcp="$(_fs2_ports_calc "$out" tcp)"
+	udp="$(_fs2_ports_calc "$out" udp)"
+
+	missing_bl=""
+	inline=" $(printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 }' | sed 's/\.bin$//' | sort -u | tr '\n' ' ') "
+	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
+		case "$inline" in *" ${bl%.bin} "*) continue ;; esac
+		[ -f "$FS2_FAKE/$bl" ] || [ -f "$FS2_BLOB/$bl" ] || missing_bl="$missing_bl $bl"
+	done
+	missing_lua=""
+	for lua in $(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "LUA" { print $3 }' | sort -u); do
+		[ -f "$FS2_LUA/$lua" ] || [ -f "/opt/zapret2/lua/$lua" ] || missing_lua="$missing_lua $lua"
+	done
+
+	rmf="$ZM_STATE_DIR/fs2.prm.$$"
+	_fs2_roles_json "$rmf"
+
+	printf '{"ok":true,"file":"%s","gf":"%s","ytws":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","items":[' \
+		"$(esc "$1")" "$(esc "$FS2_GF")" "$(esc "$FS2_YTWS")" "$(esc "$FS2_GF_TCP")" "$(esc "$FS2_GF_UDP")" \
+		"$(esc "$tcp")" "$(esc "$udp")" \
+		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
+		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")"
+
+	printf '%s\n' "$out" | awk -F'\t' -v RMF="$rmf" -v GF="$FS2_GF" '
+		function j(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+		function sec(v,   n, a, i, out) {
+			if (v == "") return ""
+			n = split(v, a, ",")
+			out = ""
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				out = out (out == "" ? "" : ",") ((a[i] in RM) ? RM[a[i]] : a[i])
+			}
+			return out
+		}
+		BEGIN { while ((getline l < RMF) > 0) { split(l, a, "\t"); if (a[1] != "") RM[a[1]] = a[2] }; close(RMF) }
+		$1 == 0 { next }
+		$2 == "NAME" { i = $1; nm[i] = $3; ord[++k] = i }
+		$2 == "PORT" { port[i] = $3 }
+		$2 == "PROTO" { proto[i] = (proto[i] == "" ? $3 : proto[i] "+" $3) }
+		$2 == "L7" { l7[i] = (l7[i] == "" ? $3 : l7[i] "," $3) }
+		$2 == "HL" { hl[i] = (hl[i] == "" ? $3 : hl[i] "," $3) }
+		$2 == "HX" { hx[i] = (hx[i] == "" ? $3 : hx[i] "," $3) }
+		$2 == "BLOB" { bl[i] = bl[i] " " $3 }
+		$2 == "LUA" { lu[i] = lu[i] " " $3 }
+		$2 == "GAME" { game[i] = 1 }
+		$2 == "IPSET" { ip[$1] = 1; next }
+		$2 == "SC" { sc[i] = sc[i] + 1; if (index($3, "--lua-desync")) ds[i] = 1 }
+		$2 == "SKIP" { sk[$1] = (sk[$1] == "" ? $3 : sk[$1] "; " $3) }
+		$2 == "NOTE" { nt[$1] = (nt[$1] == "" ? $3 : nt[$1] "; " $3) }
+		END {
+			for (o = 1; o <= k; o++) {
+				i = ord[o]
+				if (sk[i] != "") why = sk[i]
+				else if (ip[i] && !(i in game)) why = "только ipset IP — на роутере не ставится"
+				else if (ip[i] && (i in game)) why = ""
+				else if (sc[i] == 0) why = "нечего переносить — все аргументы отброшены"
+				else if (!ds[i]) why = "нет ни одной desync-строки"
+				else why = ""
+				gsub(/^ +| +$/, "", bl[i]); gsub(/^ +| +$/, "", lu[i])
+				printf "%s{\"name\":\"%s\",\"port\":\"%s\",\"proto\":\"%s\",\"l7\":\"%s\",\"lists\":\"%s\",\"excl\":\"%s\",\"blobs\":\"%s\",\"lua\":\"%s\",\"game\":%d,\"lines\":%d,\"why\":\"%s\",\"note\":\"%s\"}", \
+					(o > 1 ? "," : ""), j(nm[i]), j(port[i]), j(proto[i]), j(l7[i]), sec(hl[i]), sec(hx[i]), j(bl[i]), j(lu[i]), (i in game ? 1 : 0), sc[i], j(why), j(nt[i])
+			}
+		}'
+	rm -f "$rmf"
+	printf ']}\n'
+}
+
+_fs2_snapshot() {
+	[ -s "$FS2_SNAP" ] && return 0
+	mkdir -p "$FS2_DIR" || return 0
+	cp "$Z2_CONF" "$FS2_SNAP" 2>/dev/null
+	[ -s "$FS2_SNAP" ] || rm -f "$FS2_SNAP"
+	return 0
+}
+
+_fs2_put() {
+	local body="$1" tmp="$ZM_STATE_DIR/fs2.new.$$" out rc
+	[ -s "$body" ] || { printf '{"error":"%s"}\n' "$(esc "ставить нечего — в файле нет подходящих блоков")"; return 1; }
+	_fs2_snapshot
+	tr -d '\r' < "$Z2_CONF" | awk -v INS="$body" '
+		BEGIN { while ((getline l < INS) > 0) ins = ins l "\n"; close(INS) }
+		/^config strategy / { if (!started) started = 1; skip = 1; next }
+		skip && /^config / { skip = 0 }
+		skip { next }
+		{ if (started && !done) { printf "%s", ins; done = 1 } print }
+		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
+		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
+	# YouTube WS выключен мастер-флагом: профиль остаётся, но гаснет
+	_ws_off && _ws_set_enabled "$tmp" 0
+	_z2c_valid "$tmp" || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — файл не тронут")"
+		return 1
+	}
+	out="$(_z2c_put "$tmp")"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	FS2_RUN="$(printf '%s' "$out" | grep -o '"running":[a-z]*' | head -n1 | sed 's/.*://')"
+	[ -n "$FS2_RUN" ] || FS2_RUN=false
+	return 0
+}
+
+# Ошибка в операции: пишем в журнал и закрываем его, иначе панель ждёт вечно.
+_fs2_err() {
+	local m="$1" j
+	j="$(printf '{"error":"%s"}' "$(esc "$m")")"
+	_fs2_log 100 "==> ОШИБКА: $m"
+	printf '%s\n' "$j"
+	_fs2_job_done "$j"
+	return 1
+}
+
+fs2_replace() {
+	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6" yt="$7" ul="$8"
+	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
+	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
+	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow
+	_fs2_job_reset
+	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
+	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
+	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
+	_fs2_ytws_set "$yt"
+	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
+	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
+	FS2_GF="$gf"; FS2_GF_TCP="$gft"; FS2_GF_UDP="$gfu"
+	# пусто — значит выбран фейк по умолчанию, а не псевдоним ACTIVE_*
+	case "$ovg" in ''|*[!A-Za-z0-9._-]*) ovg="$FS2_FAKE_GAME_DEF" ;; esac
+	case "$ovd" in ''|*[!A-Za-z0-9._-]*) ovd="$FS2_FAKE_DISC_DEF" ;; esac
+	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
+	# переключатель «Пользовательский список» приходит вместе с заменой: до нажатия
+	# «Заменить» конфиг не трогаем вообще — ни чтением стратегий, ни записью настроек.
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	case "$ul" in 0|1) printf '%s\n' "$ul" > "$FS2_DIR/ulist" ;; esac
+
+	_fs2_drop_legacy
+	_fs2_log 8 "   ✓ файл стратегии на месте"
+	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
+	_fs2_log 15 "   ✓ блоки разобраны"
+	_fs2_blobmap
+	out="$(_fs2_parse_ytws "$gf" "$gft" "$gfu" "$f")"
+	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
+	mkdir -p "$ZM_STATE_DIR" "$FS2_IPSET" "$FS2_BLOB"
+	FS2_LMAP="$(_fs2_list_map)"
+
+	map="$ZM_STATE_DIR/fs2.map.$$"
+	need="$ZM_STATE_DIR/fs2.need.$$"
+	role_map="$ZM_STATE_DIR/fs2.role.$$"
+	drop="$ZM_STATE_DIR/fs2.drop.$$"
+	dmap="$ZM_STATE_DIR/fs2.dom.$$"
+	dxmap="$ZM_STATE_DIR/fs2.domx.$$"
+	imap="$ZM_STATE_DIR/fs2.ips.$$"
+	: > "$need"; : > "$role_map"; : > "$drop"; : > "$dmap"; : > "$dxmap"; : > "$imap"
+	missing_bl=""; missing_lua=""
+
+	# 1) блобы, объявленные в батнике hex'ом (--blob=ИМЯ:0x...)
+	printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 "\t" $4 }' |
+		while IFS="$FS2_TAB" read -r bl sec; do
+			[ -n "$bl" ] || continue
+			_fs2_inline_blob "$bl" "$sec" || true
+		done
+	_fs2_log 22 "   ✓ блобы из батника разложены в файлы"
+
+	# 2) отбираем блоки, для которых есть аргументы
+	printf '%s\n' "$out" | awk -F'\t' '
+		function slug(s,  r) {
+			r = s
+			gsub(/[^A-Za-z0-9_]/, "_", r)
+			gsub(/_+/, "_", r)
+			sub(/^_+/, "", r); sub(/_+$/, "", r)
+			if (r == "") r = "blk"
+			if (r ~ /^[0-9]/) r = "s" r
+			return r
+		}
+		$1 == 0 { next }
+		$2 == "NAME" { nm[$1] = $3; ord[++k] = $1; next }
+		$2 == "SC" { sc[$1] = sc[$1] + 1; next }
+		$2 == "SKIP" { sk[$1] = 1 }
+		END {
+			for (o = 1; o <= k; o++) {
+				i = ord[o]
+				if (sk[i] || sc[i] == 0) continue
+				base = slug(nm[i]); r = base; c = 0
+				while (r in used) { c++; r = base "_" c }
+				used[r] = 1
+				print i "\t" r
+			}
+		}' > "$map"
+	[ -s "$map" ] || {
+		rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf"
+		_fs2_err "в этом файле нет ни одной переносимой стратегии"
+		return 1
+	}
+
+	# 3) списки доменов по ролям
+	while IFS= read -r role; do
+		[ -n "$role" ] || continue
+		sec="$(_fs2_ensure_list "$role")" || {
+			rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$imap"
+			_fs2_err "не удалось завести секцию списка для $role"
+			return 1
+		}
+		printf '%s\t%s\n' "$role" "$sec" >> "$role_map"
+		_fs2_list_file "$role"
+	done <<E
+$(printf '%s\n' "$out" | awk -F'\t' '$2 == "HL" || $2 == "HX" || $2 == "IPX" { print $3 }' | sort -u)
+E
+	_fs2_log 30 "   ✓ списки доменов и IP подготовлены"
+
+	# 3b) Домены, записанные прямо в стратегии (--hostlist-domains),
+	# дописываем в подходящий из четырёх списков и ссылаемся на него.
+	_dom_role() {
+		case "$1" in
+			*discord*) printf 'discord' ;;
+			*googlevideo*|*youtube*|*google*) printf 'youtube' ;;
+			*) printf 'user' ;;
+		esac
+	}
+	_dom_add() {
+		local r="$1" dline="$2" f t
+		f="$FS2_IPSET/$(_fs2_role_file "$r")"
+		[ -n "$f" ] && [ "$f" != "$FS2_IPSET/" ] || return 1
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		[ -f "$f" ] || : > "$f"
+		t="$f.zmdl"
+		printf '%s\n' "$dline" | tr ',' '\n' |
+			sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' |
+			grep -vxF -f "$f" > "$t" 2>/dev/null || true
+		[ -s "$t" ] && cat "$t" >> "$f"
+		rm -f "$t"
+		return 0
+	}
+	while IFS="$FS2_TAB" read -r dkind dline; do
+		[ -n "$dline" ] || continue
+		if [ "$dkind" = "DOMX" ]; then r="user_exclude"; else r="$(_dom_role "$dline")"; fi
+		sec="$(awk -F'\t' -v R="$r" '$1 == R { print $2; exit }' "$role_map" 2>/dev/null)"
+		if [ -z "$sec" ]; then
+			sec="$(_fs2_ensure_list "$r")" || continue
+			_fs2_list_file "$r"
+			printf '%s\t%s\n' "$r" "$sec" >> "$role_map"
+		fi
+		_dom_add "$r" "$dline"
+		if [ "$dkind" = "DOMX" ]; then
+			printf '%s\t%s\n' "$dline" "$sec" >> "$dxmap"
+		else
+			printf '%s\t%s\n' "$dline" "$sec" >> "$dmap"
+		fi
+	done <<E
+$(printf '%s\n' "$out" | awk -F'\t' '$2 == "DOM" || $2 == "DOMX" { print $2 "\t" $3 }' | sort -u)
+E
+	domn="$(wc -l < "$dmap" 2>/dev/null)"
+	_fs2_log 34 "   ✓ домены по спискам: ${domn:-0}"
+
+	# 3c) ipset-all.txt в набор списков не входит. Блоки, которые держались
+	# только на нём, пропускаются на шаге 6 — иначе они накрыли бы весь порт.
+	ipf="$FS2_IPSET/ipset-all.txt"
+
+	# 4) блобы: файл ищем, секцию доводим до рабочего вида
+
+	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
+		case "$bl" in ''|*/*) continue ;; esac
+		sec="blob_$(printf '%s' "${bl%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
+		printf '%s\n' "$sec" >> "$need"
+		if ! p="$(_fs2_blob_path "$bl")"; then
+			missing_bl="$missing_bl $bl"
+			printf '%s\n' "blob=$sec" >> "$drop"
+			continue
+		fi
+		case "$p" in "$FS2_BLOB"/*) bdl=$((bdl + 1)) ;; esac
+		blst="$(_fs2_blob_ensure "$sec" "$p")" || {
+			printf '%s\n' "blob=$sec" >> "$drop"
+			continue
+		}
+		case "$blst" in
+			added) badded=$((badded + 1)) ;;
+			enabled|repointed) benabled=$((benabled + 1)) ;;
+			*) bskip=$((bskip + 1)) ;;
+		esac
+	done
+	_fs2_log 52 "   ✓ блобы: новых $badded, включено $benabled, скачано $bdl, уже было $bskip"
+
+	# 5) lua: по --lua-init и по именам desync-функций
+	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
+	: > "$lp"
+	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
+		[ -n "$lname" ] || continue
+		sec="$(_fs2_lua_sec "$lname")"
+		printf '%s\n' "$sec" >> "$lp"
+		_fs2_has_luascript "$sec" && { lsec="$(_fs2_blob_meta_lua "$sec")"; [ -s "$lsec" ] && continue; }
+		FS2_LUA_HIT=""
+		if ! _fs2_lua_fetch "$lname"; then
+			missing_lua="$missing_lua $lname"
+			for h in $(_fs2_lua_fns "$FS2_LUA/$lname" 2>/dev/null); do
+				printf '%s\n' "=$h" >> "$drop"
+			done
+			continue
+		fi
+		p="${FS2_LUA_HIT:-$FS2_LUA/$lname}"
+		[ -f "$p" ] || p="$FS2_LUA/$lname"
+		_fs2_add_luascript "$sec" "$p" && ladded=$((ladded + 1))
+	done
+	_fs2_log 58 "   ✓ lua: подключено файлов $ladded"
+
+	# 6) тело конфига
+	body="$ZM_STATE_DIR/fs2.body.$$"
+	ipsf="$ZM_STATE_DIR/fs2.ips.$$"
+	gmf="$ZM_STATE_DIR/fs2.game.$$"
+	: > "$ipsf"
+	: > "$gmf"
+	printf '%s\n' "$out" | awk -F'\t' -v MAP="$map" -v RM="$role_map" -v Q="'" -v DROPF="$drop" \
+		-v DOMF="$dmap" -v DOMXF="$dxmap" -v IPF="$ipsf" -v GAMEF="$gmf" \
+		-v XS="$FS2_ULIST_SEC" -v XR="$FS2_ULEX_SEC" -v UL="$FS2_ULIST_LIST" '
+		BEGIN {
+			while ((getline l < MAP) > 0) { split(l, a, "\t"); sec[a[1]] = a[2]; ord[++m] = a[1] }
+			close(MAP)
+			while ((getline l < RM) > 0) { split(l, a, "\t"); role[a[1]] = a[2] }
+			close(RM)
+			while ((getline l < DROPF) > 0) if (l != "") bad[++nb] = l
+			close(DROPF)
+			while ((getline l < DOMF) > 0) { split(l, a, "\t"); dom[a[1]] = a[2] }
+			close(DOMF)
+			while ((getline l < DOMXF) > 0) { split(l, a, "\t"); domx[a[1]] = a[2] }
+			close(DOMXF)
+			while ((getline l < IPSF) > 0) { split(l, a, "\t"); ips[a[1]] = a[2] }
+			close(IPSF)
+		}
+		function dropped(line,   x) {
+			for (x = 1; x <= nb; x++) if (index(line, bad[x]) > 0) return 1
+			return 0
+		}
+		$1 == 0 { next }
+		{
+			i = $1; k = $2; v = $3
+			if (k == "PORT") port[i] = v
+			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
+			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
+			# list_hostlist 'list_hosts_user' — только в блоке Domain_TLS: в батнике Flowseal он стоит
+			# сразу в нескольких блоках (Domain_Quic и т.д.), и оттуда его надо вырезать.
+			else if (k == "HL") { if (v in role && !(role[v] == UL && tolower(sec[i]) != tolower(XS))) hl[i] = hl[i] role[v] "\n" }
+			else if (k == "HX") { if (v in role) { hx[i] = hx[i] role[v] "\n"; if (role[v] == XR) seenx = 1 } }
+			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
+			else if (k == "DOM") { if (v in dom) hl[i] = hl[i] dom[v] "\n" }
+			else if (k == "DOMX") { if (v in domx) hx[i] = hx[i] domx[v] "\n" }
+			else if (k == "IPSET") { needip[i] = 1 }
+			else if (k == "GAME") { game[i] = 1 }
+			else if (k == "SC") {
+				line = v
+				gsub(/\047/, "", line)
+				sub(/\\+$/, "", line)
+				if (dropped(line)) { nx[i]++; next }
+				sc[i] = sc[i] line "\n"
+				if (index(line, "--lua-desync")) ds[i]++
+			}
+		}
+		END {
+			for (o = 1; o <= m; o++) {
+				i = ord[o]
+				if (sc[i] == "" || ds[i] == 0) continue
+				# игровой фильтр ставим по портам, а не по ipset-all: списка IP на роутере нет,
+				# без этого блока в конфиге не появлялось ни одной игровой стратегии
+				if (needip[i]) {
+					if (i in game) print sec[i] >> GAMEF
+					else { print sec[i] >> IPF; continue }
+				}
+				printf "config strategy %s%s%s\n", Q, sec[i], Q
+				printf "\toption enabled %s1%s\n", Q, Q
+				if (port[i] != "") printf "\toption port %s%s%s\n", Q, port[i], Q
+				if (proto[i] != "") {
+					t = split(proto[i], a, ",")
+					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist protocol %s%s%s\n", Q, a[x], Q
+				}
+				printf "\tlist filter_l3 %sipv4%s\n", Q, Q
+				if (l7[i] != "") {
+					t = split(l7[i], a, ",")
+					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist filter_l7 %s%s%s\n", Q, a[x], Q
+				}
+				# один и тот же список не должен попасть в блок дважды
+				split("", uu)
+				t = split(hl[i], a, "\n")
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist hostlist %s%s%s\n", Q, a[x], Q }
+				split("", uu)
+				t = split(hx[i], a, "\n")
+				# исключающий список пользователя — только в Domain_TLS, в остальных блоках его нет
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) {
+					if (a[x] == XR && sec[i] != XS) continue
+					uu[a[x]] = 1; printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q
+				}
+				if (sec[i] == XS && seenx && !(XR in uu)) { uu[XR] = 1; printf "\tlist hostlist_exclude %s%s%s\n", Q, XR, Q }
+				split("", uu)
+				t = split(ipx[i], a, "\n")
+				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist ipset_exclude %s%s%s\n", Q, a[x], Q }
+				body = sc[i]
+				sub(/\n$/, "", body)
+				if (body != "") printf "\toption script %s%s%s\n", Q, body, Q
+				printf "\n"
+			}
+		}' > "$body"
+
+	# видно, куда встал исключающий список: в других стратегиях его нет
+	if grep -q "list hostlist_exclude '$FS2_ULEX_SEC'" "$body" 2>/dev/null; then
+		_fs2_log 62 "   ✓ hostlist_exclude $FS2_ULEX_SEC — только в $FS2_ULIST_SEC"
+	fi
+
+	# 7) порты, запись, проверка, уборка
+	tcp="$(_fs2_ports_calc "$out" tcp)"
+	udp="$(_fs2_ports_calc "$out" udp)"
+	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
+	# Порты — результат разбора, а не шаг: показываем их только в блоке итога.
+
+	if [ ! -s "$body" ]; then
+		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
+		_fs2_err "ни один блок не собрался — конфиг не тронут"
+		return 1
+	fi
+
+	# переключатель «Пользовательский список» помним между установками:
+	# 1 — добавить list_hosts_user в Domain_TLS, 0 или файла нет — убрать.
+	# по умолчанию список ВЫКЛЮЧЕН, даже если он есть в файле стратегии Flowseal
+	ulw="$(cat "$FS2_DIR/ulist" 2>/dev/null)"
+	ulm=off
+	if [ "$ulw" = 1 ]; then ulm=on; fi
+	if grep -q "^config strategy '$FS2_ULIST_SEC'" "$body" 2>/dev/null; then
+		if _fs2_ulist_filter "$body" "$ulm" > "$body.u" 2>/dev/null && [ -s "$body.u" ]; then
+			mv -f "$body.u" "$body"
+			if [ "$ulm" = on ]; then
+				_fs2_log 66 "   ✓ $FS2_ULIST_SEC: добавлен $FS2_ULIST_LIST"
+			elif [ "$ulw" = 0 ]; then
+				_fs2_log 66 "   ✓ $FS2_ULIST_SEC: убран $FS2_ULIST_LIST"
+			else
+				_fs2_log 66 "   · $FS2_ULIST_SEC: $FS2_ULIST_LIST не добавлен — по умолчанию выключен"
+			fi
+		fi
+		rm -f "$body.u"
+	fi
+	_fs2_log 70 "   ✓ стратегии записаны в /etc/config/zapret2"
+	FS2_RUN=false
+	rc=0
+	_fs2_put "$body" || rc=1
+	if [ "$rc" != 0 ]; then
+		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
+		_fs2_log 100 "   ✗ конфиг не записан — файл не тронут"
+		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
+		return 1
+	fi
+	# Доказательство установки: отпечаток блока стратегий, записанного этим вызовом.
+	# Без него карточка не отличит Flowseal от штатного конфига — имена секций общие.
+	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
+	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
+
+	if [ -s "$gmf" ]; then
+		_fs2_log 76 "   ✓ игровой фильтр по портам: $(tr '\n' ' ' < "$gmf" | sed 's/ $//')"
+	fi
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		meta="$(_fs2_blob_meta "$vsec")"
+		en="${meta%% *}"
+		cur="${meta#* }"
+		[ "$cur" = "-" ] && cur=""
+		[ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ] && continue
+		p="$(_fs2_blob_path "${vsec#blob_}.bin")" || continue
+		_fs2_blob_ensure "$vsec" "$p" >/dev/null 2>&1 && fixed=$((fixed + 1))
+	done < "$need"
+	[ "$fixed" -gt 0 ] && _fs2_log 84 "   ✓ довели до рабочего вида блобов: $fixed"
+
+	_fs2_prune blob "$FS2_BLOB" "$need"
+	_fs2_prune luascript "$FS2_LUA" "$lp"
+	# Списки доменов из --hostlist-domains тоже не должны копиться:
+	# секция ищется по тому же хешу, но при смене набора старые остаются висеть.
+	dkeep="$ZM_STATE_DIR/fs2.dkeep.$$"
+	{ cut -f2 "$dmap" 2>/dev/null; cut -f2 "$dxmap" 2>/dev/null; } | grep -v '^$' > "$dkeep"
+	[ "$(wc -l < "$dkeep")" -gt 0 ] && {
+		_fs2_prune list "$FS2_IPSET/zapret_hosts_dom_" "$dkeep" prefix
+		_fs2_prune list "$FS2_IPSET/zapret_hosts_domx_" "$dkeep" prefix
+	}
+	rm -f "$dkeep"
+	_fs2_log 88 "   ✓ неиспользуемые секции убраны"
+
+	# контроль: каждый нужный блоб включён, файл читается
+	bad=0
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		meta="$(_fs2_blob_meta "$vsec")"
+		en="${meta%% *}"
+		cur="${meta#* }"
+		[ "$cur" = "-" ] && cur=""
+		[ "$en" = 1 ] && [ -n "$cur" ] && [ -s "$cur" ] || bad=$((bad + 1))
+	done < "$need"
+	while IFS= read -r vsec; do
+		[ -n "$vsec" ] || continue
+		p="$(_fs2_blob_meta_lua "$vsec")"
+		[ -s "$p" ] || bad=$((bad + 1))
+	done < "$lp"
+	if [ "$bad" = 0 ]; then
+		_fs2_log 92 "   ✓ проверка пройдена: блобы и lua включены, файлы на месте"
+	else
+		_fs2_log 92 "   ! проблемных блобов или lua: $bad"
+	fi
+
+	# Перезапуск — последнее действие. Сообщаем о нём, когда всё остальное уже доделано:
+	# иначе шаги после него читаются как «работа, которая ещё идёт».
+	if [ "$FS2_RUN" = true ]; then
+		_fs2_log 92 "   ✓ Zapret2 перезапущен и проверен: служба работает"
+	else
+		_fs2_log 92 "   · Zapret2 был выключен — конфиг применится при включении службы"
+	fi
+
+	n="$(grep -c '^config strategy ' "$body" 2>/dev/null)"
+	total="$(printf '%s\n' "$out" | awk -F'\t' '
+		$1 == 0 { next }
+		$2 == "NAME" { t++ }
+		$2 == "SKIP" { s[$1] = 1 }
+		END { print (t + 0) - length(s) }')"
+	skipn=$(( ${total:-0} - ${n:-0} ))
+	[ "$skipn" -ge 0 ] 2>/dev/null || skipn=0
+	local secs
+	secs="$(cut -f2 "$map" 2>/dev/null | awk 'NF' | tr '\n' ' ')"
+	[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
+	mkdir -p "$FS2_DIR"
+	# состояние для карточки: «сейчас используется» берётся отсюда, повторно стратегию не разбираем.
+	# 9-я строка — сколько блоков встало, 11-я — их секции: по ним и сверяемся с конфигом.
+	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
+		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
+	res_json="$(printf '{"ok":true,"installed":%s,"skipped":%s,"file":"%s","gf":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","missing_blobs":"%s","missing_lua":"%s","blobs_added":%s,"blobs_enabled":%s,"blobs_downloaded":%s,"blobs_fixed":%s,"lua_added":%s,"problems":%s,"running":%s,"fp":"%s"}' \
+		"${n:-0}" "$skipn" "$(esc "$path")" "$(esc "$gf")" "$(esc "$gft")" "$(esc "$gfu")" \
+		"$(esc "$tcp")" "$(esc "$udp")" \
+		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
+		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
+		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN" "$fpnow")"
+	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
+	printf '%s\n' "$res_json"
+	_fs2_job_done "$res_json"
+}
+
+# Штатный конфиг целиком — файл из репозитория Zapret-Manager.
+fs2_default() {
+	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc res_json
+	_fs2_job_reset
+	_fs2_log 5 "Возвращаем штатный конфиг Zapret2"
+	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
+	mkdir -p "$ZM_STATE_DIR"
+	rm -f "$tmp"
+	_zm_fetch "$url" "$tmp" 60 || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "не удалось скачать штатный конфиг с GitHub")"
+		return 1
+	}
+	_z2c_valid "$tmp" || {
+		rm -f "$tmp"
+		printf '{"error":"%s"}\n' "$(esc "скачанный файл не похож на конфиг Zapret2")"
+		return 1
+	}
+	_fs2_prune blob "$FS2_BLOB" ""
+	_fs2_prune luascript "$FS2_LUA" ""
+	FS2_RUN=false
+	_fs2_log 60 "Скачали, записываем"
+	out="$(_z2c_put "$tmp")"
+	rc=$?
+	if [ "$rc" != 0 ]; then
+		rm -f "$tmp"
+		printf '%s\n' "$out"
+		_fs2_job_done "$out"
+		return 1
+	fi
+	FS2_RUN="$(printf '%s' "$out" | grep -o '"running":[a-z]*' | head -n1 | sed 's/.*://')"
+	[ -n "$FS2_RUN" ] || FS2_RUN=false
+	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
+	rm -f "$tmp"
+	rm -f "$FS2_DIR/last"
+	# Штатный конфиг тоже помечаем: иначе карточка не отличит его от Flowseal.
+	_fs2_stamp_put default ""
+	_fs2_log 95 "Готово: стратегий $n"
+	res_json="$(printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}' \
+		"${n:-0}" "$(esc "$(_fs2_ports_get tcp)")" "$(esc "$(_fs2_ports_get udp)")" "$FS2_RUN")"
+	printf '%s\n' "$res_json"
+	_fs2_job_done "$res_json"
+}
+ZM_INSTALLER_EOF
+
 cat > "$_zmi_st/mod/test.sh" << 'ZM_INSTALLER_EOF'
 _test_results_file() { echo "$TEST_DIR/results_$1.txt"; }
 
@@ -25191,134 +27487,76 @@ _mt_all_strip() {
 }
 
 _mt_all_add() {
-	awk -v ID="$MT_ALL_GID" -v RID="$MT_ALL_RID" -v IF="$2" '
+	local ifc
+	ifc="$(awk '/^groups:/ { g = 1; next } /^[^ -]/ { g = 0 } g && /^  interface:/ { sub(/^  interface:[ \t]*/, ""); gsub(/["\047\r]/, ""); print; exit }' "$1")"
+	printf '%s' "$ifc" | grep -qE '^[A-Za-z0-9_.-]+$' || ifc=Mihomo
+	awk -v ID="$MT_ALL_GID" -v RID="$MT_ALL_RID" -v IF="$ifc" '
 		function blk() {
 			print "- id: " ID; print "  name: Весь трафик через Mixomo"; print "  color: \047#f97316\047"; print "  interface: " IF; print "  enable: true"
 			print "  rules:"; print "  - id: " RID; print "    name: \"\""; print "    type: subnet"; print "    rule: 0.0.0.0/0"; print "    enable: true"
 		}
-		!done && /^groups:[ \t]*(\[\])?[ \t]*$/ { print "groups:"; blk(); done=1; next }
+		!done && /^groups:[ \t]*\[\][ \t]*$/ { print "groups:"; blk(); done = 1; next }
+		!done && /^groups:[ \t]*$/ { print; blk(); done = 1; next }
 		{ print }
 		END { if (!done) { print "groups:"; blk() } }' "$1"
 }
 
-_mt_all_exit() {
-	local vpn=0 warp=0
-	_mx_has_sub && vpn=1
-	_mx_warp_configured && warp=1
-	case "$1:$vpn$warp" in
-		vpn:10|vpn:11|:10) echo VPN ;;
-		warp:01|warp:11|:01) echo WARP ;;
-		:11) return 2 ;;
-		*) return 1 ;;
-	esac
-}
-
-_mt_all_set() (
-	local want="$1" exit_name device=Mihomo dir
+_mt_all_set() {
+	local want="$1" tmp="$MAGITRICKLE_CONF.zmall" bak="$MAGITRICKLE_CONF.zmall-bak" run=0
 	[ -x /etc/init.d/magitrickle ] || { echo '{"error":"MagiTrickle не установлен"}'; return 1; }
-	[ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF" || { echo '{"error":"конфигурация MagiTrickle не найдена"}'; return 1; }
-	if [ "$want" = on ] && _mt_all_on; then _mt_all_result; return; fi
-	if [ "$want" = off ] && ! _mt_all_on; then _mt_all_result; return; fi
-	if [ "$want" = on ] && _mx_is_dual; then
-		exit_name="$(_mt_all_exit "${2:-}")" || {
-			case $? in
-				2) echo '{"error":"Выберите VPN или WARP для всего трафика."}' ;;
-				*) echo '{"error":"Сначала настройте выбранный выход VPN или WARP."}' ;;
-			esac
-			return 1
-		}
-		device="Mihomo$exit_name"
-		[ -e "/sys/class/net/$device" ] && _mx_layout_probe "$exit_name" ||
-			{ echo '{"error":"Выбранный выход недоступен. Настройки MagiTrickle сохранены."}'; return 1; }
+	[ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF" || { echo '{"error":"конфигурация MagiTrickle не найдена — сначала выберите готовый список"}'; return 1; }
+	if [ "$want" = on ] && _mt_all_on; then printf '{"ok":true,"mt_all":true}\n'; return 0; fi
+	if [ "$want" = off ] && ! _mt_all_on; then printf '{"ok":true,"mt_all":false}\n'; return 0; fi
+	pidof magitrickled >/dev/null 2>&1 && run=1
+	cp -f "$MAGITRICKLE_CONF" "$bak"
+	_mt_all_strip "$bak" > "$tmp.s"
+	if [ "$want" = on ]; then _mt_all_add "$tmp.s" > "$tmp"; else cat "$tmp.s" > "$tmp"; fi
+	rm -f "$tmp.s"
+	if [ ! -s "$tmp" ] || ! grep -q '^app:' "$tmp" || { [ "$want" = on ] && ! grep -q "^- id: $MT_ALL_GID\$" "$tmp"; }; then
+		rm -f "$tmp" "$bak"; echo '{"error":"не удалось изменить конфигурацию MagiTrickle — она не тронута"}'; return 1
 	fi
-	dir="$(mktemp -d "${MAGITRICKLE_CONF%/*}/.zm-magi.XXXXXX")" || return 1
-	trap 'rm -rf "$dir"' EXIT
-	cp -p "$MAGITRICKLE_CONF" "$dir/original" && _mt_all_strip "$dir/original" > "$dir/next" || return 1
-	if [ "$want" = on ]; then
-		_mt_all_add "$dir/next" "$device" > "$dir/all" && mv -f "$dir/all" "$dir/next" || return 1
-	fi
-	_mt_apply_config || { echo '{"error":"Не удалось применить правило всего трафика в MagiTrickle."}'; return 1; }
-	_mt_all_result
-)
-
-_mt_all_result() {
-	local device running=false
-	if ! _mt_all_on; then
-		printf '{"ok":true,"mt_all":false}\n'
-		return
-	fi
-	device="$(_mt_all_on interface || :)"
-	pidof magitrickled >/dev/null 2>&1 && running=true
-	printf '{"ok":true,"mt_all":true,"mt_all_interface":"%s","running":%s}\n' "$device" "$running"
-}
-
-_mt_apply_config() {
-	local was=0
-	pidof magitrickled >/dev/null 2>&1 && was=1
-	if cmp -s "$dir/original" "$dir/next"; then
-		[ "${1:-}" != start ] || [ "$was" = 1 ] || { /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; }
-		return
-	fi
-	[ "$was" = 0 ] || /etc/init.d/magitrickle stop >/dev/null 2>&1 || return 1
-	if { cmp -s "$dir/original" "$MAGITRICKLE_CONF" || { [ ! -e "$dir/original" ] && [ ! -e "$MAGITRICKLE_CONF" ]; }; } &&
-		cp -p "$dir/next" "$dir/applied" && mv -f "$dir/next" "$MAGITRICKLE_CONF"; then
-		[ "$was" = 1 ] || [ "${1:-}" = start ] || return 0
-		if /etc/init.d/magitrickle start >/dev/null 2>&1 && _mt_wait_running; then return 0; fi
-		/etc/init.d/magitrickle stop >/dev/null 2>&1 || :
-		if cmp -s "$dir/applied" "$MAGITRICKLE_CONF"; then
-			if [ -e "$dir/original" ]; then mv -f "$dir/original" "$MAGITRICKLE_CONF" || return 1
-			else rm -f "$MAGITRICKLE_CONF" || return 1; fi
+	[ "$run" = 1 ] && /etc/init.d/magitrickle stop >/dev/null 2>&1
+	mv -f "$tmp" "$MAGITRICKLE_CONF"
+	if [ "$run" = 1 ]; then
+		/etc/init.d/magitrickle start >/dev/null 2>&1
+		if ! _mt_wait_running; then
+			cp -f "$bak" "$MAGITRICKLE_CONF"; rm -f "$bak"
+			/etc/init.d/magitrickle start >/dev/null 2>&1
+			echo '{"error":"MagiTrickle не запустился с новым правилом — вернули прежнюю конфигурацию"}'; return 1
 		fi
 	fi
-	[ "$was" = 0 ] || /etc/init.d/magitrickle start >/dev/null 2>&1 || :
-	return 1
+	rm -f "$bak"
+	logger -t zapret-manager "Mixomo: весь трафик через туннель — $([ "$want" = on ] && echo включено || echo выключено)"
+	printf '{"ok":true,"mt_all":%s,"running":%s}\n' "$(_mt_all_on && echo true || echo false)" "$([ "$run" = 1 ] && echo true || echo false)"
 }
 
-_mt_apply_list() (
-	local mode="${2:-}" dir base device=Mihomo keep='' disabled=0
-	mkdir -p "${MAGITRICKLE_CONF%/*}" || return 1
-	dir="$(mktemp -d "${MAGITRICKLE_CONF%/*}/.zm-magi.XXXXXX")" || return 1
-	trap 'rm -rf "$dir"' EXIT
-	[ ! -e "$MAGITRICKLE_CONF" ] || cp -p "$MAGITRICKLE_CONF" "$dir/original" || return 1
-	if [ "$mode" != disabled ] && _mt_all_on; then keep="$(_mt_all_on interface)" || return 1; fi
-	_zm_fetch "$1" "$dir/download" 30 || return 1
-	base="$dir/download"
-	if grep -q '^app:' "$dir/original" 2>/dev/null; then base="$dir/original"; fi
-	awk '/^(groups|subscriptions):/ { exit } { print }' "$base" > "$dir/next" || return 1
-	if _mx_is_dual; then
-		device=''
-		if [ -e /sys/class/net/MihomoVPN ] && _mx_has_sub; then device=MihomoVPN
-		elif [ -e /sys/class/net/MihomoWARP ] && _mx_warp_configured; then device=MihomoWARP
-		fi
+_mt_apply_list() {
+	local new="$MAGITRICKLE_CONF.new" out="$MAGITRICKLE_CONF.zmtmp" keep=""
+	_mt_all_on && keep=1
+	mkdir -p "$(dirname "$MAGITRICKLE_CONF")"
+	rm -f "$new" "$out"
+	_zm_fetch "$1" "$new" 30
+	if [ ! -s "$new" ] || ! grep -q '^groups:' "$new"; then
+		rm -f "$new"
+		return 1
 	fi
-	if [ "$mode" = disabled ] || [ -z "$device" ]; then disabled=1; fi
-	awk -v device="$device" -v disabled="$disabled" '
-		function finish() {
-			if (entry && disabled && flags!=1) bad=1
-			entry=flags=0
-		}
-		/^(groups|subscriptions):/ { finish(); output=lists=1; print; next }
-		!output { next }
-		/^[^[:space:]#-]/ { finish(); lists=0 }
-		lists && /^-([ \t]|$)/ { finish(); entry=1; count++ }
-		entry && /^  interface:/ {
-			value=$0; sub(/^  interface:[ \t]*/, "", value); sub(/[ \t]+#.*$/, "", value)
-			gsub(/["\047 \t\r]/, "", value)
-			if (value=="Mihomo") {
-				if (device=="") $0="  interface: \042\042"
-				else sub(/Mihomo/, device)
-			}
-		}
-		entry && disabled && /^  enable:[ \t]*(true|false)([ \t\r]|$)/ {
-			sub(/(true|false)/, "false"); flags++
-		}
-		{ print }
-		END { finish(); exit (bad || !count) }' "$dir/download" >> "$dir/next" || return 1
-	if [ -n "$keep" ]; then
-		_mt_all_strip "$dir/next" > "$dir/stripped" && _mt_all_add "$dir/stripped" "$keep" > "$dir/next" || return 1
+	if [ -s "$MAGITRICKLE_CONF" ] && grep -q '^app:' "$MAGITRICKLE_CONF"; then
+		{
+			awk '/^(groups|subscriptions):/ { exit } { print }' "$MAGITRICKLE_CONF"
+			awk '/^groups:/ { on = 1 } on' "$new"
+		} > "$out"
+	else
+		cp -f "$new" "$out"
 	fi
-	_mt_apply_config "$mode"
-)
+	rm -f "$new"
+	[ -s "$out" ] && grep -q '^groups:' "$out" || { rm -f "$out"; return 1; }
+	mv -f "$out" "$MAGITRICKLE_CONF"
+	if [ -n "$keep" ] && ! _mt_all_on; then
+		_mt_all_add "$MAGITRICKLE_CONF" > "$out" && grep -q '^groups:' "$out" && mv -f "$out" "$MAGITRICKLE_CONF"
+		rm -f "$out"
+	fi
+	return 0
+}
 
 _mt_wait_running() {
 	local i=0
@@ -25329,211 +27567,14 @@ _mt_wait_running() {
 	return 1
 }
 
-_mt_has_lists() {
-	[ -s "$MAGITRICKLE_CONF" ] || return 1
-	awk '
-		/^[^[:space:]#-]/ {
-			lists = /^(groups|subscriptions):/
-			if (lists && $0 !~ /:[ \t]*(\[\])?[ \t\r]*(#.*)?$/) found = 1
-		}
-		lists && /^[ \t]*-[ \t]+/ { found = 1 }
-		END { exit !found }
-	' "$MAGITRICKLE_CONF"
+_mt_list_known() {
+	[ -f "$MAGITRICKLE_CONF" ] || return 1
+	grep -Fq 'name: Google_ai' "$MAGITRICKLE_CONF" ||
+		grep -Fq 'name: Meta (WA+FB+Instagram)' "$MAGITRICKLE_CONF" ||
+		grep -Fq 'url: https://sw.ext.io/ipset/ipset_cf.list' "$MAGITRICKLE_CONF"
 }
 
-_mx_controller_default() {
-	local ip
-	ip="$(_zm_lan_ip | awk -F. '
-		NF == 4 && $0 != "0.0.0.0" {
-			for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit
-			print; exit
-		}')"
-	printf '%s:9090\n' "${ip:-127.0.0.1}"
-}
-
-_mx_is_dual() {
-	grep -qE '^# ZM Mixomo(: dual| first: (none|VPN|WARP))$' "${1:-$MIHOMO_CONF}" 2>/dev/null
-}
-
-_mx_vpn_groups() {
-	printf '%s\n' 'proxy-groups:' '  - name: VPN' '    type: fallback' '    use:' '      - Подписка' \
-		'    empty-fallback: REJECT' '    url: https://google.com/generate_204' \
-		'    interval: 300' '    expected-status: 204'
-	if [ "${1:-}" = dual ]; then
-		printf '%s\n' '    exclude-type: Direct|Pass|Compatible' '' \
-			'  - name: WARP' '    type: select' '    proxies:' '      - WARP-Cloudflare' '' \
-			'  - name: GLOBAL' '    type: select' '    proxies:' '      - VPN' '      - WARP' ''
-	fi
-	printf '%s\n' 'rules:' '  - MATCH,VPN' ''
-}
-
-_mx_provider() {
-	case "$1" in
-		clear) printf '%s\n' '  Подписка:' '    type: inline' '    payload:' \
-			'      - name: VPN отключён' '        type: reject' ;;
-		*) printf '%s\n' '  Подписка:' '    type: http' '    proxy: DIRECT' \
-			'    header:' '      x-hwid:' '        - b6e2d53b1b2c8618719f42fb95ab1e43' \
-			"    url: \"$1\"" '    interval: 43200' '    health-check:' \
-			'      enable: true' '      interval: 300' \
-			'      url: "https://google.com/generate_204"' '      expected-status: 204' ;;
-	esac
-}
-
-_mx_layout_tail() {
-	printf '%s\n' 'listeners:' '  - name: zm-mihomo-vpn' '    type: mixed' \
-		'    listen: 127.0.0.1' '    port: 7890' '    udp: true' '    proxy: VPN' '' \
-		'  - name: zm-mihomo-warp' '    type: socks' \
-		'    listen: 127.0.0.1' '    port: 7891' '    udp: true' '    proxy: WARP' '' \
-		'proxies:' '  - name: WARP-Cloudflare' '    type: reject' ''
-	_mx_vpn_groups dual
-	printf '%s\n' 'proxy-providers:'
-	_mx_provider clear
-}
-
-_mx_tunnel_wired() {
-	local device="$1" network="$2" file="$3" zone instance
-	[ "$(uci -q get "network.$network.device")" = "$device" ] || return 1
-	# Existing dual installs may still use main.yml for the first instance.
-	if [ "$device" = MihomoVPN ] && [ ! -f "$file" ]; then file="${file%/*}/main.yml"; fi
-	grep -qx "  name: $device" "$file" 2>/dev/null || return 1
-	instance="$(uci -q -X show hev-socks5-tunnel | awk -F= -v path="'$file'" '
-		$1 ~ /\.conffile$/ && $2==path {sub(/\.conffile$/, "", $1);print $1}')"
-	[ "$(uci -q get "$instance.enabled")" = 1 ] || return 1
-	zone="$(_mx_firewall_zone)"
-	case "$zone" in firewall.*) ;; *) return 1 ;; esac
-	case " $(uci -q get "$zone.network") " in *" $network "*) return 0 ;; esac
-	return 1
-}
-
-_mx_firewall_zone() {
-	uci "$@" -q -X show firewall | sed -n "s/^\(firewall\.[^.]*\)\.name='Mihomo'$/\1/p"
-}
-
-_mx_has_tunnels() {
-	case "$(uci -q get network.Mihomo.device)" in Mihomo|MihomoVPN) return 0 ;; esac
-	[ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ]
-}
-
-_mx_layout_available() {
-	! netstat -ln 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ && $4 ~ /:789[01]$/ { used=1 } END { exit !used }'
-}
-
-_mx_hev_config() {
-	printf '%s\n' 'tunnel:' "  name: $1" '  mtu: 8500' '  multi-queue: false' "  ipv4: $2" \
-		'socks5:' "  port: $3" '  address: 127.0.0.1' "  udp: 'udp'"
-}
-
-_mx_layout_ports() {
-	netstat -lntp 2>/dev/null | awk '
-		$1 == "tcp" && $NF ~ /^[0-9]+\/mihomo$/ {
-			if ($4=="127.0.0.1:7890") vpn=$NF
-			if ($4=="127.0.0.1:7891") warp=$NF
-		}
-		END { exit !(vpn!="" && vpn==warp) }'
-}
-
-_mx_wait_layout() {
-	local i=0
-	while [ "$i" -lt 10 ]; do
-		_mx_layout_ports && return 0
-		sleep 1
-		i=$((i + 1))
-	done
-	return 1
-}
-
-_mx_with_lock() (
-	umask 077
-	local lock="$JOBS_DIR/mixomo.config.lock" lock_dir=""
-	mkdir -p "$JOBS_DIR" || return 1
-	if command -v flock >/dev/null 2>&1; then
-		exec 9>"$lock" || return 1
-		flock -n 9 || { echo '{"error":"идёт изменение конфигурации Mixomo"}'; return 1; }
-	else
-		lock_dir="$lock.d"
-		find "$lock_dir" -maxdepth 0 -type d -mmin +10 -exec rmdir {} \; 2>/dev/null || :
-		mkdir "$lock_dir" || { echo '{"error":"идёт изменение конфигурации Mixomo"}'; return 1; }
-	fi
-	trap '[ -z "$lock_dir" ] || rmdir "$lock_dir"' EXIT
-	"$@"
-)
-
-_mx_layout_edit() { _mx_with_lock _mx_layout_session "$@"; }
-
-_mx_layout_session() (
-	local dir
-	dir="$(mktemp -d "$MIHOMO_DIR/.zm-exit.XXXXXX")" || return 1
-	trap 'rm -rf "$dir"' EXIT
-	cp -p "$MIHOMO_CONF" "$dir/original" || return 1
-	"$@"
-)
-
-_mx_replace_warp() {
-	awk -v part="$dir/warp" '
-		/^[^[:space:]#]/ { block=($0=="proxies:"); skip=0 }
-		block && $0=="  - name: WARP-Cloudflare" {
-			count++
-			while ((getline value < part) > 0) print value
-			close(part)
-			skip=1; next
-		}
-		skip && /^    / { next }
-		{ skip=0; print }
-		END { exit count!=1 }
-	' "$dir/original" > "$dir/config"
-}
-
-_mx_layout_restore() {
-	cmp -s "$dir/config.applied" "$MIHOMO_CONF" || return 1
-	cp -p "$dir/original" "$dir/restore" && mv -f "$dir/restore" "$MIHOMO_CONF" || return 1
-	/etc/init.d/mihomo restart >/dev/null 2>&1 && _mx_wait_layout
-}
-
-_mx_layout_apply() {
-	[ -s "$dir/config" ] &&
-		GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$dir/config" >/dev/null 2>&1 &&
-		cmp -s "$dir/original" "$MIHOMO_CONF" || return 1
-	local exit_name="${1:-}" changed=0
-	if cmp -s "$dir/config" "$MIHOMO_CONF" && _mx_layout_ports; then
-		_mx_layout_probe "$exit_name" || return 1
-	else
-		cp "$dir/original" "$dir/backup" && mv -f "$dir/backup" "$MIHOMO_CONF.bak" &&
-			cp "$dir/config" "$dir/config.applied" && mv -f "$dir/config" "$MIHOMO_CONF" || return 1
-		changed=1
-		if ! { /etc/init.d/mihomo restart >/dev/null 2>&1 && _mx_wait_layout && _mx_layout_probe "$exit_name"; }; then
-			_mx_layout_restore || echo '   · не удалось полностью восстановить Mihomo' >&2
-			return 1
-		fi
-	fi
-	[ -n "$exit_name" ] || return 0
-	_mx_install_tunnel "$exit_name" >&2 && return 0
-	if [ "$changed" = 1 ]; then _mx_layout_restore || echo '   · не удалось полностью восстановить Mihomo' >&2; fi
-	return 2
-}
-
-_mx_layout_probe() {
-	local port url result alternate
-	case "$1" in
-		WARP) port=7891; alternate=https://1.1.1.1/cdn-cgi/trace ;;
-		VPN) port=7890; alternate=https://google.com/generate_204 ;;
-		*) return 0 ;;
-	esac
-	for url in https://www.cloudflare.com/cdn-cgi/trace "$alternate"; do
-		result="$(curl -q --noproxy '' --socks5-hostname "127.0.0.1:$port" \
-			--connect-timeout 4 --max-time 8 -fsS "$url" 2>/dev/null)" || continue
-		[ "$1" = VPN ] && return 0
-		printf '%s\n' "$result" | tr -d '\r' | grep -Eq '^warp=(on|plus)$' && return 0
-	done
-	return 1
-}
-
-do_mixomo_install() { _mx_with_lock _mx_install; }
-
-_mx_install() {
-	if [ ! -s "$MIHOMO_CONF" ] && ! _mx_layout_available; then
-		echo "ОШИБКА: порт 7890 или 7891 занят — проверьте настройки перед установкой Mixomo"
-		return 1
-	fi
+do_mixomo_install() {
 	if [ ! -x "$MIHOMO_BIN" ] && _fk_installed; then
 		echo "ОШИБКА: стоит $(_fk_name) — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите $(_fk_name)"
 		return 1
@@ -25621,7 +27662,7 @@ _mx_install() {
 	rm -f "$tmp"
 	"$MIHOMO_BIN" -v >/dev/null 2>&1 || { echo "ОШИБКА: ядро Mihomo не запускается — возможно, неверная архитектура"; return 1; }
 
-	if _mx_is_dual || grep -q '^mixed-port:[[:space:]]*7890\([[:space:]]\|$\)' "$MIHOMO_CONF" 2>/dev/null; then
+	if [ -f "$MIHOMO_CONF" ] && grep -q "mixed-port: 7890" "$MIHOMO_CONF"; then
 		echo "==> Используем существующую конфигурацию"
 	else
 		if [ -f "$MIHOMO_CONF" ]; then
@@ -25629,34 +27670,26 @@ _mx_install() {
 			echo "==> Найден старый конфиг без mixed-port — сохранён как config.yaml.bak"
 		fi
 		echo "==> Создаём базовую конфигурацию"
-		{
-			printf '%s\n' \
-				'# ZM Mixomo: dual' 'mode: rule' 'ipv6: false' 'log-level: error' 'allow-lan: false' \
-				'unified-delay: true' 'tcp-concurrent: false' 'find-process-mode: off' \
-				"external-controller: $(_mx_controller_default)" 'external-ui: ./ui' 'routing-mark: 2' \
-				'profile:' '  store-selected: true' '  store-fake-ip: true' '  tracing: true' \
-				'sniffer:' '  enable: true' '  force-dns-mapping: true' '  parse-pure-ip: true' \
-				'  sniff:' '    HTTP:' '      ports: [80]' '      override-destination: true' \
-				'    TLS:' '      ports: [443, 8443]' '    QUIC:' '      ports: [443, 8443]' \
-				'  skip-domain:' '    - Mijia Cloud' '    - +.lan' '    - +.local' \
-				'    - +.msftconnecttest.com' '    - +.msftncsi.com' '    - +.3gppnetwork.org' \
-				'    - +.openwrt.org' '    - +.vsean.net' '    - cudy.net' '' \
-				'dns:' '  enable: true' '  listen: 127.0.0.1:7880' '  ipv6: false' '  nameserver:' \
-				'    - https://8.8.8.8/dns-query' '    - https://8.8.4.4/dns-query' \
-				'    - https://1.1.1.1/dns-query' '    - https://1.0.0.1/dns-query' \
-				'    - https://9.9.9.9/dns-query' '    - https://149.112.112.112/dns-query' \
-				'    - https://94.140.14.140/dns-query' '    - https://94.140.14.141/dns-query' \
-				'    - https://77.88.8.8/dns-query' '    - https://77.88.8.1/dns-query' '' \
-				''
-			_mx_layout_tail
-		} > "$MIHOMO_CONF.new" &&
-			chmod 600 "$MIHOMO_CONF.new" && _mx_prepare_access "$MIHOMO_CONF.new" &&
-			GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$MIHOMO_CONF.new" >/dev/null 2>&1 &&
-			mv -f "$MIHOMO_CONF.new" "$MIHOMO_CONF" || {
-			rm -f "$MIHOMO_CONF.new"
-			echo "ОШИБКА: не удалось подготовить конфигурацию двух выходов Mixomo"
-			return 1
-		}
+		printf '%s\n' \
+			'mode: rule' 'ipv6: false' 'mixed-port: 7890' 'log-level: error' 'allow-lan: true' \
+			'unified-delay: true' 'tcp-concurrent: false' 'find-process-mode: off' \
+			'external-controller: 0.0.0.0:9090' 'external-ui: ./ui' 'routing-mark: 2' \
+			'profile:' '  store-selected: true' '  store-fake-ip: true' '  tracing: true' \
+			'sniffer:' '  enable: true' '  force-dns-mapping: true' '  parse-pure-ip: true' \
+			'  sniff:' '    HTTP:' '      ports: [80]' '      override-destination: true' \
+			'    TLS:' '      ports: [443, 8443]' '    QUIC:' '      ports: [443, 8443]' \
+			'  skip-domain:' '    - Mijia Cloud' '    - +.lan' '    - +.local' \
+			'    - +.msftconnecttest.com' '    - +.msftncsi.com' '    - +.3gppnetwork.org' \
+			'    - +.openwrt.org' '    - +.vsean.net' '    - cudy.net' '' \
+			'dns:' '  enable: true' '  listen: 0.0.0.0:7880' '  ipv6: false' '  nameserver:' \
+			'    - https://8.8.8.8/dns-query' '    - https://8.8.4.4/dns-query' \
+			'    - https://1.1.1.1/dns-query' '    - https://1.0.0.1/dns-query' \
+			'    - https://9.9.9.9/dns-query' '    - https://149.112.112.112/dns-query' \
+			'    - https://94.140.14.140/dns-query' '    - https://94.140.14.141/dns-query' \
+			'    - https://77.88.8.8/dns-query' '    - https://77.88.8.1/dns-query' '' \
+			'proxies:' '  - name: Домашний интернет' '    type: direct' '' \
+			'proxy-groups:' '' 'rule-providers:' '' 'rules:' '  - MATCH,Домашний интернет' \
+			> "$MIHOMO_CONF"
 	fi
 	_mx_secret_ensure && echo "==> Панель и API Mihomo закрыты паролем — панель открывается кнопкой на вкладке Mixomo"
 	mkdir -p "$ZM_STATE_DIR" 2>/dev/null; : > "$ZM_STATE_DIR/mx.secret"
@@ -25682,32 +27715,66 @@ _mx_install() {
 	else
 		opkg list-installed 2>/dev/null | grep -q '^hev-socks5-tunnel ' || { echo "ОШИБКА: не удалось установить hev-socks5-tunnel — проверьте интернет и репозитории пакетов"; return 1; }
 	fi
-	if ! _mx_is_dual; then
-		_mx_install_tunnel legacy || { echo "ОШИБКА: не удалось настроить интерфейс Mixomo"; return 1; }
-	elif _mx_has_tunnels; then
-		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || return 1
+	mkdir -p /etc/hev-socks5-tunnel
+	printf '%s\n' 'tunnel:' '  name: Mihomo' '  mtu: 8500' '  multi-queue: false' '  ipv4: 198.18.0.1' \
+		'socks5:' '  port: 7890' '  address: 127.0.0.1' "  udp: 'udp'" > /etc/hev-socks5-tunnel/main.yml
+	chmod 600 /etc/hev-socks5-tunnel/main.yml
+
+	echo "==> Настраиваем сетевой интерфейс и firewall"
+	uci -q delete network.Mihomo
+	local fw_section
+	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.name='Mihomo'" | sed "s/\.name.*//" | sort -u); do
+		uci -q delete "$fw_section"
+	done
+	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.(src|dest)='Mihomo'" | sed -E "s/\.(src|dest).*//" | sort -u); do
+		uci -q delete "$fw_section"
+	done
+	uci -q delete firewall.Mihomo
+	uci -q delete firewall.lan_to_Mihomo
+	uci commit firewall
+	/etc/init.d/firewall restart >/dev/null 2>&1
+	sleep 1
+
+	if ! uci -q get hev-socks5-tunnel.@instance[0] >/dev/null 2>&1; then
+		uci add hev-socks5-tunnel instance >/dev/null
 	fi
-	/etc/init.d/hev-socks5-tunnel enable >/dev/null 2>&1 ||
-		{ echo "ОШИБКА: не удалось включить автозапуск интерфейсов Mixomo"; return 1; }
+	uci set hev-socks5-tunnel.@instance[0].enabled='1'
+	uci set hev-socks5-tunnel.@instance[0].conffile='/etc/hev-socks5-tunnel/main.yml'
+	uci commit hev-socks5-tunnel
+	/etc/init.d/hev-socks5-tunnel restart >/dev/null 2>&1
+	sleep 2
+
+	uci set network.Mihomo=interface
+	uci set network.Mihomo.proto='none'
+	uci set network.Mihomo.device='Mihomo'
+	uci commit network
+	/etc/init.d/network reload >/dev/null 2>&1
+
+	local fw_zone fw_fwd
+	fw_zone=$(uci add firewall zone)
+	uci set "firewall.${fw_zone}.name=Mihomo"
+	uci set "firewall.${fw_zone}.input=REJECT"
+	uci set "firewall.${fw_zone}.output=REJECT"
+	uci set "firewall.${fw_zone}.forward=REJECT"
+	uci set "firewall.${fw_zone}.masq=1"
+	uci set "firewall.${fw_zone}.mtu_fix=1"
+	uci add_list "firewall.${fw_zone}.network=Mihomo"
+	fw_fwd=$(uci add firewall forwarding)
+	uci set "firewall.${fw_fwd}.src=$(_zm_lan_zone)"
+	uci set "firewall.${fw_fwd}.dest=Mihomo"
+	uci commit firewall
+	/etc/init.d/firewall restart >/dev/null 2>&1
 
 	echo "==> Устанавливаем MagiTrickle"
-	local seed_mt=0
-	_mt_has_lists || seed_mt=1
 	_mt_install || echo "!! MagiTrickle не установился — Mixomo работает и без него, поставить можно позже кнопкой «Переустановить/обновить»"
 
-	if [ -x /etc/init.d/magitrickle ] && [ "$seed_mt" = 1 ]; then
-		echo "==> Загружаем список ITDog в MagiTrickle. По умолчанию группы выключены"
-		_mt_apply_list "$MT_URL_ITDOG" disabled || echo "!! Не удалось подготовить список ITDog — его можно выбрать позже на вкладке Mixomo"
+	if [ -x /etc/init.d/magitrickle ] && ! _mt_list_known; then
+		echo "==> Включаем список Internet Helper в MagiTrickle"
+		_mt_apply_list "$MT_URL_IH1" || echo "!! Не удалось скачать список Internet Helper — его можно выбрать позже на вкладке Mixomo"
 	fi
 
 	echo "==> Запускаем сервисы"
 	/etc/init.d/mihomo restart >/dev/null 2>&1
-	if _mx_is_dual; then
-		_mx_wait_layout || {
-			echo "ОШИБКА: Mihomo не запустился — проверьте системный журнал"
-			return 1
-		}
-	fi
 	if [ -x /etc/init.d/magitrickle ]; then
 		/etc/init.d/magitrickle enable >/dev/null 2>&1
 		/etc/init.d/magitrickle restart >/dev/null 2>&1
@@ -25722,162 +27789,8 @@ _mx_install() {
 	echo "==> Готово, Mixomo установлен"
 }
 
-# Use -t to isolate changes while still allowing commit to write the staged files.
-_mx_stage_uci() { uci -c "$stage/uci" -t "$stage/delta" "$@"; }
-
-_mx_network_rollback() {
-	local file path failed=0
-	for file in $written; do
-		case "$file" in *.yml) path="$confdir/$file" ;; *) path="/etc/config/$file" ;; esac
-		if ! cmp -s "$stage/uci/$file" "$path"; then
-			failed=1
-		elif [ -f "$stage/$file" ]; then
-			mv -f "$stage/$file" "$path" || failed=1
-		else
-			rm -f "$path" || failed=1
-		fi
-	done
-	if [ "$reloaded" = 1 ]; then
-		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 || failed=1
-		/etc/init.d/network reload >/dev/null 2>&1 || failed=1
-		/etc/init.d/firewall reload >/dev/null 2>&1 || failed=1
-	fi
-	return "$failed"
-}
-
-_mx_install_tunnel() (
-	umask 077
-	local device network instance address port file confdir=/etc/hev-socks5-tunnel
-	local package stage written='' reloaded=0 success=0 lan zone routes
-	case "$1" in
-		VPN) device=MihomoVPN; network=Mihomo; instance=zm_vpn; address=198.18.0.1; port=7890; file=zm-vpn.yml ;;
-		WARP) device=MihomoWARP; network=MihomoWARP; instance=zm_warp; address=198.18.1.1; port=7891; file=zm-warp.yml ;;
-		legacy) device=Mihomo; network=Mihomo; instance=zm_vpn; address=198.18.0.1; port=7890; file=main.yml ;;
-		*) return 1 ;;
-	esac
-	if _mx_tunnel_wired "$device" "$network" "$confdir/$file"; then
-		[ -e "/sys/class/net/$device" ] && return 0
-		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 && _mx_wait_device "$device"
-		return
-	fi
-
-	# A route, device or section already owned by another configuration is left alone.
-	routes="$(ip -4 route show table all match "$address/32")" || return 1
-	[ -z "$(printf '%s\n' "$routes" | awk 'NF && $1!="default" && $2!="default"')" ] &&
-		[ ! -e "/sys/class/net/$device" ] && [ ! -e "$confdir/$file" ] || return 1
-	lan="$(_zm_lan_zone)"
-	case "$lan" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
-	mkdir -p "$confdir" || return 1
-	stage="$(mktemp -d /etc/config/.zm-mixomo.XXXXXX)" || return 1
-	trap '[ "$success" = 1 ] || _mx_network_rollback || echo "ОШИБКА: не удалось полностью восстановить настройки сети" >&2; rm -rf "$stage"' EXIT
-	trap 'exit 1' HUP INT TERM
-	mkdir "$stage/uci" "$stage/delta" || return 1
-	for package in network firewall hev-socks5-tunnel; do
-		[ -z "$(uci changes "$package")" ] &&
-			cp -p "/etc/config/$package" "$stage/$package" &&
-			cp -p "$stage/$package" "$stage/uci/$package" || return 1
-	done
-	! _mx_stage_uci -q get "network.$network" >/dev/null &&
-		! _mx_stage_uci -q get "hev-socks5-tunnel.$instance" >/dev/null || return 1
-	if [ "$device" = MihomoVPN ]; then ! _mx_stage_uci -q get network.MihomoVPN >/dev/null || return 1; fi
-	zone="$(_mx_firewall_zone -c "$stage/uci" -t "$stage/delta")"
-	case "$zone" in
-		'') ! _mx_stage_uci -q get firewall.zm_mixomo >/dev/null &&
-			! _mx_stage_uci -q get firewall.zm_mixomo_lan >/dev/null || return 1 ;;
-		firewall.zm_mixomo) [ "$(_mx_stage_uci -q get firewall.zm_mixomo)" = zone ] &&
-			[ "$(_mx_stage_uci -q get firewall.zm_mixomo_lan)" = forwarding ] &&
-			[ "$(_mx_stage_uci -q get firewall.zm_mixomo_lan.src)" = "$lan" ] &&
-			[ "$(_mx_stage_uci -q get firewall.zm_mixomo_lan.dest)" = Mihomo ] || return 1 ;;
-		*) return 1 ;;
-	esac
-	_mx_hev_config "$device" "$address" "$port" > "$stage/uci/$file" || return 1
-	_mx_stage_uci -q -X show firewall | grep -Fq ".name='$lan'" || return 1
-	if [ -z "$zone" ]; then
-		_mx_stage_uci batch <<-EOF_UCI || return 1
-			set firewall.zm_mixomo=zone
-			set firewall.zm_mixomo.name=Mihomo
-			set firewall.zm_mixomo.input=REJECT
-			set firewall.zm_mixomo.output=REJECT
-			set firewall.zm_mixomo.forward=REJECT
-			set firewall.zm_mixomo.masq=1
-			set firewall.zm_mixomo.mtu_fix=1
-			set firewall.zm_mixomo_lan=forwarding
-			set firewall.zm_mixomo_lan.src=$lan
-			set firewall.zm_mixomo_lan.dest=Mihomo
-		EOF_UCI
-	fi
-	_mx_stage_uci batch <<-EOF_UCI || return 1
-		set network.$network=interface
-		set network.$network.proto=none
-		set network.$network.device=$device
-		set hev-socks5-tunnel.$instance=instance
-		set hev-socks5-tunnel.$instance.enabled=1
-		set hev-socks5-tunnel.$instance.conffile=$confdir/$file
-		add_list firewall.zm_mixomo.network=$network
-		add_list firewall.zm_mixomo.device=$device
-	EOF_UCI
-	for package in firewall network hev-socks5-tunnel; do
-		_mx_stage_uci commit "$package" && [ -z "$(uci changes "$package")" ] &&
-			cmp -s "$stage/$package" "/etc/config/$package" || return 1
-	done
-	# fw4 reads the system UCI files. Validate before applying any service changes.
-	for package in firewall network hev-socks5-tunnel; do
-		cp -p "$stage/uci/$package" "$stage/next" &&
-			[ -z "$(uci changes "$package")" ] &&
-			cmp -s "$stage/$package" "/etc/config/$package" &&
-			mv -f "$stage/next" "/etc/config/$package" || return 1
-		written="$written $package"
-	done
-	if command -v fw4 >/dev/null 2>&1; then fw4 check >/dev/null 2>&1 || return 1; fi
-	[ ! -e "$confdir/$file" ] && cp -p "$stage/uci/$file" "$stage/next" &&
-		mv -f "$stage/next" "$confdir/$file" || return 1
-	written="$written $file"
-	_mx_tunnel_wired "$device" "$network" "$confdir/$file" || return 1
-	reloaded=1
-	/etc/init.d/network reload >/dev/null 2>&1 &&
-		/etc/init.d/firewall reload >/dev/null 2>&1 &&
-		/etc/init.d/hev-socks5-tunnel reload >/dev/null 2>&1 &&
-		_mx_wait_device "$device" || return 1
-	success=1
-)
-
-_mx_wait_device() {
-	local i=0
-	while [ "$i" -lt 10 ]; do
-		[ ! -e "/sys/class/net/$1" ] || return 0
-		sleep 1; i=$((i + 1))
-	done
-	return 1
-}
-
-# Leave the shared package and other users' instances intact.
-_mx_remove_hev() {
-	local file section changed=0
-	for file in zm-vpn.yml zm-warp.yml main.yml; do
-		grep -qxE '  name: (Mihomo|MihomoVPN|MihomoWARP)' "/etc/hev-socks5-tunnel/$file" 2>/dev/null || continue
-		for section in $(uci -q -X show hev-socks5-tunnel | awk -F= -v path="'/etc/hev-socks5-tunnel/$file'" '
-			$1 ~ /\.conffile$/ && $2==path {sub(/\.conffile$/, "", $1);print $1}'); do
-			uci -q delete "$section" || return 1
-			changed=1
-		done
-	done
-	[ "$changed" = 0 ] || { uci commit hev-socks5-tunnel && /etc/init.d/hev-socks5-tunnel reload; } >/dev/null 2>&1 || return 1
-	for file in zm-vpn.yml zm-warp.yml main.yml; do
-		if grep -qxE '  name: (Mihomo|MihomoVPN|MihomoWARP)' "/etc/hev-socks5-tunnel/$file" 2>/dev/null; then
-			rm -f "/etc/hev-socks5-tunnel/$file" || return 1
-		fi
-	done
-}
-
-do_mixomo_remove() { _mx_with_lock _mx_remove; }
-
-_mx_remove() {
-	local fw_section rc=0 dual package
-	for package in network firewall hev-socks5-tunnel; do
-		[ -z "$(uci changes "$package")" ] || { echo "ОШИБКА: сначала примените или отмените несохранённые сетевые настройки в LuCI"; return 1; }
-	done
-	dual=0
-	_mx_is_dual && dual=1
+do_mixomo_remove() {
+	local fw_section rc=0
 	echo "==> Останавливаем Mihomo"
 	_zm_svc_off mihomo
 	killall mihomo >/dev/null 2>&1
@@ -25893,29 +27806,31 @@ _mx_remove() {
 	_zm_wipe "$MIHOMO_DIR" /tmp/mihomo* && echo "   ✓ Файлы Mihomo удалены, остатков нет" || rc=1
 
 	echo "==> Убираем hev-socks5-tunnel"
-	_mx_remove_hev || rc=1
+	_zm_svc_off hev-socks5-tunnel
+	if [ -x /etc/init.d/bytetube ]; then
+		echo "   · hev-socks5-tunnel нужен ByeTube — пакет оставляем, убираем только настройки Mixomo"
+		uci -q delete hev-socks5-tunnel.@instance[0]
+		uci commit hev-socks5-tunnel 2>/dev/null
+	else
+		_zm_pkg_purge hev-socks5-tunnel || rc=1
+		_zm_wipe /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /usr/bin/hev-socks5-tunnel || rc=1
+	fi
+	_zm_wipe /etc/hev-socks5-tunnel || rc=1
 
 	echo "==> Удаляем интерфейс Mihomo и зону файрвола"
-	if [ "$dual" = 1 ] && [ "$(uci -q get network.MihomoWARP.device)" = MihomoWARP ]; then
-		uci -q delete network.MihomoWARP
-	fi
-	case "$(uci -q get network.Mihomo.device)" in Mihomo|MihomoVPN) uci -q delete network.Mihomo ;; esac
-	if [ "$(uci -q get firewall.zm_mixomo.name)" = Mihomo ]; then
-		uci -q delete firewall.zm_mixomo
-		[ "$(uci -q get firewall.zm_mixomo_lan.dest)" != Mihomo ] || uci -q delete firewall.zm_mixomo_lan
-	else
-		for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "^(firewall\.[^.]+)\.name='Mihomo'$" | sed "s/\.name.*//"); do
-			uci -q delete "$fw_section"
-		done
-		for fw_section in $(uci -X show firewall 2>/dev/null | sed -n 's/^\(firewall\.[^.=]*\)=forwarding$/\1/p'); do
-			if [ "$(uci -q get "$fw_section.src")" = "$(_zm_lan_zone)" ] &&
-				[ "$(uci -q get "$fw_section.dest")" = Mihomo ]; then uci -q delete "$fw_section"; fi
-		done
-	fi
-	if [ -n "$(uci changes network)" ] || [ -n "$(uci changes firewall)" ]; then
-		uci commit network && uci commit firewall &&
-			/etc/init.d/network reload >/dev/null 2>&1 && /etc/init.d/firewall reload >/dev/null 2>&1 || rc=1
-	fi
+	uci -q delete network.Mihomo
+	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.name='Mihomo'" | sed "s/\.name.*//" | sort -u); do
+		uci -q delete "$fw_section"
+	done
+	for fw_section in $(uci -X show firewall 2>/dev/null | grep -E "\.(src|dest)='Mihomo'" | sed -E "s/\.(src|dest).*//" | sort -u); do
+		uci -q delete "$fw_section"
+	done
+	uci -q delete firewall.Mihomo
+	uci -q delete firewall.lan_to_Mihomo
+	uci commit network
+	uci commit firewall
+	/etc/init.d/network reload >/dev/null 2>&1
+	/etc/init.d/firewall restart >/dev/null 2>&1
 	echo "   ✓ Интерфейс и правила файрвола убраны"
 
 	echo "==> Удаляем MagiTrickle и его списки"
@@ -25925,7 +27840,7 @@ _mx_remove() {
 	_zm_wipe /etc/magitrickle /etc/init.d/magitrickle /etc/rc.d/*magitrickle /etc/config/magitrickle /var/run/magitrickle* || rc=1
 
 	_zm_cron_drop 'mihomo|magitrickle' "Mixomo"
-	_zm_wipe /tmp/metacubexd /tmp/metacubexd.tgz /tmp/zashboard /tmp/zashboard.zip /etc/config/magitrickle-opkg || rc=1
+	_zm_rm_listed mixomo || rc=1
 	rm -f "$MX_OPEN" "$ZM_STATE_DIR/mx.secret"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	_zm_after_remove "Mixomo"
@@ -25951,19 +27866,19 @@ mixomo_action() {
 		start)
 			[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 			/etc/init.d/mihomo start >/dev/null 2>&1
-			_mx_has_tunnels && [ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel start >/dev/null 2>&1
+			[ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel start >/dev/null 2>&1
 			[ -x /etc/init.d/magitrickle ] && /etc/init.d/magitrickle start >/dev/null 2>&1
 			mixomo_status ;;
 		stop)
 			[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 			[ -x /etc/init.d/magitrickle ] && /etc/init.d/magitrickle stop >/dev/null 2>&1
-			_mx_has_tunnels && [ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel stop >/dev/null 2>&1
+			[ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel stop >/dev/null 2>&1
 			/etc/init.d/mihomo stop >/dev/null 2>&1
 			mixomo_status ;;
 		restart)
 			[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 			/etc/init.d/mihomo restart >/dev/null 2>&1
-			_mx_has_tunnels && [ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel restart >/dev/null 2>&1
+			[ -x /etc/init.d/hev-socks5-tunnel ] && /etc/init.d/hev-socks5-tunnel restart >/dev/null 2>&1
 			[ -x /etc/init.d/magitrickle ] && /etc/init.d/magitrickle restart >/dev/null 2>&1
 			mixomo_status ;;
 		*) echo '{"error":"неизвестное действие"}' ;;
@@ -25978,10 +27893,6 @@ mixomo_config_get() {
 mixomo_config_set() {
 	local content="$1"
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_config_set "$content"
-		return
-	fi
 	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
 	printf '%s' "$content" > "$MIHOMO_CONF"
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
@@ -25996,18 +27907,6 @@ mixomo_config_set() {
 		echo '{"error":"mihomo не запустился с новой конфигурацией — изменения отменены, проверьте синтаксис"}'
 		return 1
 	fi
-}
-
-_mx_layout_config_set() {
-	printf '%s' "$1" > "$dir/config" || return 1
-	_mx_is_dual "$dir/config" || {
-		echo '{"error":"сохраните служебную строку ZM Mixomo, чтобы профиль остался двухвыходным"}'
-		return 1
-	}
-	_mx_apply_filters "$dir" && _mx_layout_apply ||
-		{ echo '{"error":"конфигурация Mihomo не применена — проверьте YAML и оба локальных слушателя"}'; return 1; }
-	_mx_save_filter_state "$dir"
-	printf '{"ok":true}\n'
 }
 
 _mx_filter_rx() {
@@ -26063,10 +27962,6 @@ _mx_access() {
 	local r
 	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_access "$1"
-		return
-	fi
 	if [ "$1" = open ]; then
 		: > "$MX_OPEN"
 		_mx_secret_clear && r=1
@@ -26083,38 +27978,10 @@ _mx_access() {
 	mixomo_status
 }
 
-_mx_layout_access() {
-	local endpoint
-	if [ "$1" = open ]; then
-		if grep -qE '^external-controller-(tls|unix|pipe):' "$dir/original"; then
-			echo '{"error":"Для доступа без пароля оставьте в профиле один локальный контроллер Mihomo."}'
-			return 1
-		fi
-		endpoint="$(_mx_controller_default)"
-		endpoint="${endpoint%:*}:$(_mx_api_port)"
-		awk -v endpoint="$endpoint" '
-			/^external-controller:/ {count++; print "external-controller: " endpoint; next}
-			{print} END {exit count != 1}' "$dir/original" > "$dir/config" || return 1
-		_mx_secret_clear "$dir/config" || :
-		[ -z "$(_mx_secret_get "$dir/config")" ] || return 1
-	else
-		cp -p "$dir/original" "$dir/config" || return 1
-		_mx_secret_ensure "$dir/config" required || :
-		[ -n "$(_mx_secret_get "$dir/config")" ] || return 1
-	fi
-	_mx_layout_apply || { echo '{"error":"Не удалось применить режим доступа к Mihomo."}'; return 1; }
-	if [ "$1" = open ]; then
-		: > "$MX_OPEN" || { _mx_layout_restore; return 1; }
-	else
-		rm -f "$MX_OPEN" || { _mx_layout_restore; return 1; }
-	fi
-	mixomo_status
-}
-
 _mx_secret_ensure() {
 	local f="${1:-$MIHOMO_CONF}" sec t
 	[ -s "$f" ] || return 1
-	if [ -f "$MX_OPEN" ] && [ "${2:-}" != required ]; then _mx_secret_clear "$f"; return 1; fi
+	[ -f "$MX_OPEN" ] && { _mx_secret_clear "$f"; return 1; }
 	grep -q '^external-controller:' "$f" || return 1
 	[ -n "$(_mx_secret_get "$f")" ] && return 1
 	sec="$(head -c 512 /dev/urandom 2>/dev/null | tr -dc 'A-HJ-NP-Za-km-z2-9' | head -c 24)"
@@ -26128,15 +27995,6 @@ _mx_secret_ensure() {
 	if [ -s "$t" ] && grep -q "^secret: $sec\$" "$t"; then cat "$t" > "$f"; chmod 600 "$f" 2>/dev/null; rm -f "$t"; return 0; fi
 	rm -f "$t"
 	return 1
-}
-
-_mx_prepare_access() {
-	_mx_secret_ensure "$1" || :
-	if [ -f "$MX_OPEN" ]; then
-		[ -z "$(_mx_secret_get "$1")" ]
-	else
-		[ -n "$(_mx_secret_get "$1")" ]
-	fi
 }
 
 mixomo_secure() {
@@ -26187,9 +28045,7 @@ _mx_filter_apply() {
 	if [ -n "$line" ]; then printf '%s\n' "$line" > "$MIHOMO_DIR/.zm_filter_line"; else rm -f "$MIHOMO_DIR/.zm_filter_line"; fi
 }
 
-mixomo_filter_set() { _mx_with_lock _mx_set_filter "$@"; }
-
-_mx_set_filter() {
+mixomo_filter_set() {
 	local m="$1" was=0 nf="$JOBS_DIR/mixomo.hide.in" mk="" hasmk=0
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	case "$m" in
@@ -26243,10 +28099,6 @@ _mx_set_filter() {
 
 _mx_has_sub() {
 	[ -f "$MIHOMO_CONF" ] || return 1
-	if _mx_is_dual; then
-		[ "$(_mx_managed_provider "$MIHOMO_CONF" state)" = active ]
-		return
-	fi
 	awk '{ t = $0; sub(/\r$/, "", t) } t ~ /^[^ \t#]/ { s = (t ~ /^proxy-providers:[ \t]*(#.*)?$/) } s && t ~ /^[ \t]+url:[ \t]*["\047]?https?:/ { f = 1; exit } END { exit !f }' "$MIHOMO_CONF"
 }
 
@@ -26299,10 +28151,6 @@ mixomo_subscription_clear() {
 	local tmp="$MIHOMO_CONF.zm-clear" was="" how
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 	[ -f "$MIHOMO_CONF" ] || { echo '{"error":"конфигурация Mihomo не найдена"}'; return 1; }
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_subscription clear
-		return
-	fi
 	if [ -s "$MIXOMO_SUB_PREV" ]; then
 		cp -f "$MIXOMO_SUB_PREV" "$tmp"
 		how=restored
@@ -26333,138 +28181,6 @@ mixomo_subscription_clear() {
 	printf '{"ok":true,"mode":"%s","warp":%s}\n' "$how" "$(grep -q 'type:[[:space:]]*wireguard' "$MIHOMO_CONF" 2>/dev/null && echo true || echo false)"
 }
 
-# Read or edit the provider created by Mixomo, leaving other providers alone.
-_mx_managed_provider() {
-	ZM_VALUE="${3:-}" awk -v action="$2" '
-		function scalar(value, quote, end) {
-			sub(/^[ \t]+/, "", value)
-			quote=substr(value, 1, 1)
-			if (quote=="\042" || quote=="\047") {
-				end=index(substr(value, 2), quote)
-				if (!end || substr(value, end+2) !~ /^[ \t]*(#.*)?$/) return ""
-				return substr(value, 2, end-1)
-			}
-			sub(/[ \t]+#.*$/, "", value); sub(/[ \t]+$/, "", value)
-			return value
-		}
-		function finish( i, line) {
-			if (!owned) return
-			owned=0
-			if (types==1 && kind=="http" && urls==1 && old ~ /^https?:\/\/[^ \t"\\]+$/) state="active"
-			else if (types==1 && kind=="inline" && !urls && nodes==1 && disabled==1 && reject==1) state="empty"
-			else { invalid=1; return }
-			if (action=="replace") {
-				while ((getline line < value) > 0) print line
-				close(value)
-				for (i=2; i<=n; i++) if (rows[i] ~ /^ ? ?#/) print rows[i]
-			} else if (action=="url") {
-				if (state!="active" || (old!=value && (paths>1 || badpath))) { invalid=1; return }
-				for (i=1; i<=n; i++) {
-					if (old!=value && i==url_line) print "    url: \"" value "\"" (rows[i] ~ /\r$/ ? "\r" : "")
-					else if (old==value || i!=path_line) print rows[i]
-				}
-			}
-		}
-		BEGIN { value=ENVIRON["ZM_VALUE"] }
-		{
-			line=$0; sub(/\r$/, "", line)
-			if (line ~ /^[^[:space:]#]/) {
-				finish()
-				providers=(line ~ /^proxy-providers:[ \t]*(#.*)?$/)
-				if (providers) sections++
-			} else if (providers && line ~ /^  [^[:space:]#]/) {
-				finish()
-				if (line ~ /^  (Подписка|\042Подписка\042|\047Подписка\047):[ \t]*(#.*)?$/) {
-					owned=1; count++
-					n=types=urls=paths=badpath=in_path=nodes=disabled=reject=url_line=path_line=0
-				}
-			}
-			if (!owned) { if (action!="state") print; next }
-			rows[++n]=$0
-			if (line ~ /^    type:[ \t]/) { kind=scalar(substr(line, 10)); types++ }
-			if (line ~ /^    url:[ \t]/) { old=scalar(substr(line, 9)); urls++; url_line=n }
-			if (line ~ /^    [^[:space:]#]/) in_path=(line ~ /^    path:/)
-			if (line ~ /^    path:/) {
-				paths++; path_line=n
-				if (scalar(substr(line, 10)) !~ /^[^|>!&*[{]/) badpath=1
-			}
-			if (in_path && line ~ /^     +[^[:space:]#]/) badpath=1
-			if (line ~ /^      - name:/) nodes++
-			if (line ~ /^      - name: VPN отключён[ \t]*$/) disabled++
-			if (line ~ /^        type: reject[ \t]*$/) reject++
-		}
-		END {
-			finish()
-			if (invalid || sections!=1 || count!=1) exit 1
-			if (action=="state") print state
-		}' "$1"
-}
-
-_mx_apply_filters() {
-	[ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ] || return 0
-	local saved="$MIHOMO_DIR"
-	local MIHOMO_CONF="$1/config" MIHOMO_DIR="$1/filter-state" file
-	mkdir "$MIHOMO_DIR" || return 1
-	for file in .zm_filter_user .zm_filter_line; do
-		[ ! -f "$saved/$file" ] || cp -p "$saved/$file" "$MIHOMO_DIR/$file" || return 1
-	done
-	_mx_filter_apply
-}
-
-_mx_save_filter_state() {
-	local state="$1/filter-state" file
-	[ -d "$state" ] || return 0
-	for file in .zm_filter_user .zm_filter_line; do
-		if [ -f "$state/$file" ]; then
-			mv -f "$state/$file" "$MIHOMO_DIR/$file"
-		else
-			rm -f "$MIHOMO_DIR/$file"
-		fi || echo '   · не удалось сохранить состояние фильтров Mixomo' >&2
-	done
-}
-
-_mx_layout_subscription() {
-	local url="$1" state mode=created probe=VPN warp=false
-	state="$(_mx_managed_provider "$dir/original" state)" || {
-		echo '{"error":"Не найден штатный блок Подписка в proxy-providers. Проверьте конфигурацию Mihomo."}'
-		return 1
-	}
-	case "$url:$state" in
-		clear:*)
-			mode=removed; probe=''
-			if [ "$state" = active ]; then
-				if [ "$(_mt_all_on interface)" = MihomoVPN ]; then
-					echo '{"error":"Сначала выключите режим всего трафика через MihomoVPN."}'
-					return 1
-				fi
-				_mx_provider clear > "$dir/provider" &&
-					_mx_managed_provider "$dir/original" replace "$dir/provider" > "$dir/config" || return 1
-			fi ;;
-		*:active)
-			mode=updated
-			_mx_managed_provider "$dir/original" url "$url" > "$dir/config" ||
-				{ echo '{"error":"Не удалось обновить ссылку. Проверьте поля url и path блока Подписка."}'; return 1; } ;;
-		*)
-			_mx_provider "$url" > "$dir/provider" &&
-				_mx_managed_provider "$dir/original" replace "$dir/provider" > "$dir/config" &&
-				_mx_apply_filters "$dir" || { echo '{"error":"Не удалось подготовить подписку VPN."}'; return 1; } ;;
-	esac
-	if [ -f "$dir/config" ]; then
-		_mx_layout_apply "$probe" || {
-			case "$?:$url" in
-				2:*) echo '{"error":"Не удалось настроить интерфейс MihomoVPN. Проверьте, свободно ли имя интерфейса и нет ли несохранённых изменений сети или firewall в LuCI."}' ;;
-				*:clear) echo '{"error":"Не удалось очистить подписку VPN."}' ;;
-				*) echo '{"error":"Не удалось подтвердить выход через VPN. Проверьте ссылку и доступность серверов подписки."}' ;;
-			esac
-			return 1
-		}
-	fi
-	_mx_save_filter_state "$dir"
-	rm -f "$MIHOMO_DIR/.zm_names" "$MIHOMO_DIR/.zm_names_all"
-	_mx_warp_configured && warp=true
-	printf '{"ok":true,"mode":"%s","warp":%s,"parallel":true}\n' "$mode" "$warp"
-}
-
 mixomo_subscription_set() {
 	local sub_url="$1"
 	[ "$sub_url" = clear ] && { mixomo_subscription_clear; return; }
@@ -26474,10 +28190,6 @@ mixomo_subscription_set() {
 	esac
 	case "$sub_url" in *[[:space:]\"\\]*) echo '{"error":"в ссылке не должно быть пробелов, кавычек и обратных косых черт"}'; return 1 ;; esac
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_subscription "$sub_url"
-		return
-	fi
 	/etc/init.d/mihomo stop >/dev/null 2>&1
 	rm -rf "$MIHOMO_DIR/proxy-providers" "$MIHOMO_DIR/proxies"
 	rm -f "$MIHOMO_DIR/.zm_names" "$MIHOMO_DIR/.zm_names_all"
@@ -26499,40 +28211,47 @@ mixomo_subscription_set() {
 	[ -s "$MIHOMO_CONF" ] && cp -f "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
 	rm -f "$MIXOMO_SUB_PREV"
 	[ -s "$MIHOMO_CONF" ] && ! _mx_has_sub && cp -f "$MIHOMO_CONF" "$MIXOMO_SUB_PREV" 2>/dev/null
-	{
-		printf '%s\n' \
-			'mixed-port: 7890' 'allow-lan: false' 'tcp-concurrent: true' 'mode: rule' \
-			'log-level: error' 'ipv6: false' "external-controller: $(_mx_controller_default)" \
-			'external-ui: ui' 'secret:' 'unified-delay: true' \
-			'profile:' '  store-selected: true' '  store-fake-ip: true' ''
-		_mx_vpn_groups
-		printf '%s\n' 'proxy-providers:'
-		_mx_provider "$sub_url"
-	} > "$MIHOMO_CONF"
-	_mx_secret_ensure || :
+	printf '%s\n' \
+		'mixed-port: 7890' 'allow-lan: false' 'tcp-concurrent: true' 'mode: rule' \
+		'log-level: error' 'ipv6: false' 'external-controller: 0.0.0.0:9090' \
+		'external-ui: ui' 'secret:' 'unified-delay: true' \
+		'profile:' '  store-selected: true' '  store-fake-ip: true' '' \
+		'proxy-groups:' '  - name: GLOBAL' '    type: select' '    proxies:' \
+		'      - DIRECT' '    use:' '      - Подписка' '' \
+		'  - name: YouTube' '    type: select' '    proxies:' \
+		'      - DIRECT' '    use:' '      - Подписка' '' \
+		'rules:' '  - RULE-SET,youtube,YouTube' '  - MATCH,GLOBAL' '' \
+		'proxy-providers:' '  Подписка:' '    type: http' '    proxy: DIRECT' \
+		'    header:' '      x-hwid:' '        - b6e2d53b1b2c8618719f42fb95ab1e43' \
+		"    url: \"$sub_url\"" '    interval: 43200' '    health-check:' \
+		'      enable: true' '      interval: 300' \
+		'      url: "https://google.com/generate_204"' '      expected-status: 204' '' \
+		'rule-providers:' '  youtube:' '    type: http' '    format: yaml' \
+		'    behavior: classical' \
+		'    url: "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/YouTube/YouTube.yaml"' \
+		'    path: ./rule-providers/youtube.yaml' '    interval: 86400' \
+		> "$MIHOMO_CONF"
+	_mx_secret_ensure
 	rm -f "$MIHOMO_DIR/.zm_filter_user" "$MIHOMO_DIR/.zm_filter_line"
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
 	/etc/init.d/mihomo restart >/dev/null 2>&1
 	printf '{"ok":true,"mode":"created"}\n'
 }
 
-mixomo_magitrickle_list_set() { _mx_with_lock _mx_set_list "$@"; }
-
-_mx_set_list() {
+mixomo_magitrickle_list_set() {
 	local id="$1" url
 	case "$id" in
 		itdog) url="$MT_URL_ITDOG" ;;
 		ih1) url="$MT_URL_IH1" ;;
 		ih2) url="$MT_URL_IH2" ;;
 		all_on|all_off) _mt_all_set "${id#all_}"; return ;;
-		all_on_vpn|all_on_warp) _mt_all_set on "${id#all_on_}"; return ;;
 		*) echo '{"error":"неизвестный список"}'; return 1 ;;
 	esac
 	[ -x /etc/init.d/magitrickle ] || { echo '{"error":"MagiTrickle не установлен"}'; return 1; }
-	/etc/init.d/magitrickle enable >/dev/null 2>&1 && _mt_apply_list "$url" start || {
-		echo '{"error":"Не удалось загрузить список или применить его в MagiTrickle."}'
-		return 1
-	}
+	_mt_apply_list "$url" || { echo '{"error":"не удалось скачать список — текущие группы MagiTrickle не тронуты"}'; return 1; }
+	/etc/init.d/magitrickle enable >/dev/null 2>&1
+	/etc/init.d/magitrickle restart >/dev/null 2>&1
+	[ -x /etc/init.d/mihomo ] && /etc/init.d/mihomo restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
 }
 
@@ -26605,32 +28324,25 @@ mixomo_ui_action() {
 	job_start mixomo_ui_install do_mixomo_ui_install "$1"
 }
 
-_mx_warp_configured() {
-	_mx_is_dual && awk '
-		/^  - name:/ { warp=($0=="  - name: WARP-Cloudflare") }
-		warp && /^    type: wireguard[ \t\r]*$/ { found=1 }
-		END {exit !found}' "$MIHOMO_CONF"
-}
-
 mixomo_warp_status() {
-	local exists=false configured=false content=""
+	local exists="false" content=""
 	if [ -s "$MIXOMO_WARP_CONF" ]; then
 		exists="true"
 		content=$(cat "$MIXOMO_WARP_CONF")
 	fi
-	_mx_warp_configured && configured=true
-	printf '{"exists":%s,"configured":%s,"content":"%s"}\n' "$exists" "$configured" "$(esc_ml "$content")"
+	printf '{"exists":%s,"content":"%s"}\n' "$exists" "$(esc_ml "$content")"
 }
 
 mixomo_warp_config_set() {
-	local content="$1" tmp
+	local content="$1"
 	[ -n "$content" ] || { echo '{"error":"пустая конфигурация — сохранение отменено"}'; return 1; }
 	echo "$content" | grep -q '^\[Interface\]' || { echo '{"error":"файл должен начинаться с секции [Interface]"}'; return 1; }
 	echo "$content" | grep -q '^\[Peer\]' || { echo '{"error":"в файле нет секции [Peer]"}'; return 1; }
 	echo "$content" | grep -q '^PrivateKey' || { echo '{"error":"в секции [Interface] нет PrivateKey"}'; return 1; }
 	echo "$content" | grep -q '^PublicKey' || { echo '{"error":"в секции [Peer] нет PublicKey"}'; return 1; }
-	mkdir -p "$(dirname "$MIXOMO_WARP_CONF")" && tmp="$(mktemp "$MIXOMO_WARP_CONF.XXXXXX")" || return 1
-	printf '%s' "$content" > "$tmp" && mv -f "$tmp" "$MIXOMO_WARP_CONF" || { rm -f "$tmp"; return 1; }
+	mkdir -p "$(dirname "$MIXOMO_WARP_CONF")"
+	printf '%s' "$content" > "$MIXOMO_WARP_CONF"
+	chmod 600 "$MIXOMO_WARP_CONF"
 	printf '{"ok":true}\n'
 }
 
@@ -26663,79 +28375,19 @@ do_mixomo_warp_integrate() {
 	echo "==> Интегрируем WARP.conf в Mihomo"
 	grep -qiE '^[[:space:]]*(I2|RandomTrailers|DisableCookies)[[:space:]]*=' "$MIXOMO_WARP_CONF" &&
 		echo "   · I2, RandomTrailers и DisableCookies в Mihomo не переносим — с ними WARP в Mihomo не запускается. WARP.conf не меняется"
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_warp
-		return
-	fi
-	local tmp; tmp=$(mktemp) || return 1
-	if ! _mx_parse_warp > "$tmp" 2>/dev/null; then
-		echo "ОШИБКА: в WARP.conf отсутствуют обязательные поля"
-		rm -f "$tmp"
-		return 1
-	fi
-	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
-	_mx_secret_ensure "$tmp" || :
-	chmod 600 "$tmp"
-	mv -f "$tmp" "$MIHOMO_CONF"
-	rm -f "$MIXOMO_SUB_PREV"
-	/etc/init.d/mihomo restart >/dev/null 2>&1
-	echo "==> Готово, WARP интегрирован в Mihomo"
-}
-
-_mx_layout_warp() {
-	_mx_parse_warp WARP-Cloudflare > "$dir/warp" 2>/dev/null ||
-		{ echo "ОШИБКА: не удалось прочитать обязательные поля WARP.conf"; return 1; }
-	[ -s "$dir/warp" ] && _mx_replace_warp && _mx_layout_apply WARP || {
-		case $? in
-			2) echo "ОШИБКА: не удалось настроить интерфейс MihomoWARP. Проверьте имя интерфейса и несохранённые сетевые настройки в LuCI." ;;
-			*) echo "ОШИБКА: не удалось подтвердить выход через WARP. Проверьте ключ и точку входа." ;;
-		esac
-		return 1
-	}
-	echo "==> Выход MihomoWARP настроен. Выберите его для нужных групп в MagiTrickle"
-}
-
-_mx_parse_warp() {
-	local name="${1:-}"
-	if [ -z "$name" ]; then
-		name=WARP
-		cat <<-EOF_PROFILE || return 1
-			mixed-port: 7890
-			allow-lan: false
-			tcp-concurrent: true
-			mode: rule
-			log-level: error
-			ipv6: false
-			external-controller: $(_mx_controller_default)
-			external-ui: ./ui
-			unified-delay: true
-			profile:
-			  store-selected: true
-			  store-fake-ip: true
-
-			proxy-groups:
-			  - name: GLOBAL
-			    type: select
-			    proxies:
-			      - WARP
-			      - DIRECT
-
-			rules:
-			  - "MATCH,GLOBAL"
-
-			proxies:
-		EOF_PROFILE
-	fi
-	awk -v NAME="$name" '
+	local tmp; tmp=$(mktemp)
+	awk -v OUT="$tmp" '
 	function trim(s){ gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s); return s }
+	function lc(s){ return tolower(s) }
 	function yaml_quote(s,    o, i, c){ o=""; for(i=1;i<=length(s);i++){ c=substr(s,i,1); if(c=="\\") o=o "\\\\"; else if(c=="\"") o=o "\\\""; else if(c!="\r") o=o c } return "\"" o "\"" }
 	function split_endpoint(s,    a,n){ s=trim(s); n=split(s,a,":"); if(n<2){ host=s; port="" } else { port=a[n]; host=a[1]; for(i=2;i<n;i++) host=host ":" a[i] } sub(/^\[/, "", host); sub(/\]$/, "", host) }
+	BEGIN{ sec=""; addr4=""; addr6=""; priv=""; pub=""; psk=""; allowed=""; endpoint=""; keep=""; s1=""; s2=""; jc=""; jmin=""; jmax=""; h1=""; h2=""; h3=""; h4=""; i1=""; mtu="" }
 	{
 		line=$0; sub(/[;#].*$/, "", line); line=trim(line)
 		if(line=="") next
-		if(line ~ /^\[.*\]$/){ sec=tolower(trim(substr(line,2,length(line)-2))); next }
+		if(line ~ /^\[.*\]$/){ sec=lc(trim(substr(line,2,length(line)-2))); next }
 		if(index(line,"=")==0) next
-		key=trim(substr(line,1,index(line,"=")-1)); val=trim(substr(line,index(line,"=")+1)); k=tolower(key)
+		key=trim(substr(line,1,index(line,"=")-1)); val=trim(substr(line,index(line,"=")+1)); k=lc(key)
 		if(sec=="interface"){
 			if(k=="address"){ gsub(/,/, " ", val); n=split(val, a, /[ \t]+/); for(i=1;i<=n;i++){ if(a[i] ~ /:/) addr6=a[i]; else addr4=a[i] } }
 			else if(k=="privatekey") priv=val
@@ -26765,40 +28417,80 @@ _mx_parse_warp() {
 		ip=addr4; sub(/\/32$/, "", ip)
 		ipv6=addr6; sub(/\/128$/, "", ipv6)
 		if(allowed=="") allowed="0.0.0.0/0,::/0"
-		print "  - name: " NAME
-		print "    type: wireguard"
-		print "    server: " host
-		if(port!="") print "    port: " port
-		print "    private-key: " yaml_quote(priv)
-		print "    udp: true"
-		if(ip!="") print "    ip: " ip
-		if(ipv6!="") print "    ipv6: " ipv6
-		print "    public-key: " yaml_quote(pub)
-		if(psk!="") print "    pre-shared-key: " yaml_quote(psk)
-		print "    allowed-ips:"
 		n=split(allowed, aip, ",")
-		for(i=1;i<=n;i++) if(aip[i]!="") print "      - " yaml_quote(aip[i])
-		if(mtu!="") print "    mtu: " mtu
-		if(keep!="") print "    persistent-keepalive: " keep
+		allowed_block=""
+		for(i=1;i<=n;i++){ if(aip[i]=="") continue; allowed_block = allowed_block "      - " yaml_quote(aip[i]) "\n" }
+
+		print "mixed-port: 7890" > OUT
+		print "allow-lan: false" >> OUT
+		print "tcp-concurrent: true" >> OUT
+		print "mode: rule" >> OUT
+		print "log-level: error" >> OUT
+		print "ipv6: false" >> OUT
+		print "external-controller: 0.0.0.0:9090" >> OUT
+		print "external-ui: ./ui" >> OUT
+		print "unified-delay: true" >> OUT
+		print "profile:" >> OUT
+		print "  store-selected: true" >> OUT
+		print "  store-fake-ip: true" >> OUT
+		print "" >> OUT
+		print "proxy-groups:" >> OUT
+		print "  - name: GLOBAL" >> OUT
+		print "    type: select" >> OUT
+		print "    proxies:" >> OUT
+		print "      - WARP" >> OUT
+		print "      - DIRECT" >> OUT
+		print "" >> OUT
+		print "rules:" >> OUT
+		print "  - \"MATCH,GLOBAL\"" >> OUT
+		print "" >> OUT
+		print "proxies:" >> OUT
+		print "  - name: WARP" >> OUT
+		print "    type: wireguard" >> OUT
+		print "    server: " host >> OUT
+		if(port!="") print "    port: " port >> OUT
+		print "    private-key: " yaml_quote(priv) >> OUT
+		print "    udp: true" >> OUT
+		if(ip!="") print "    ip: " ip >> OUT
+		if(ipv6!="") print "    ipv6: " ipv6 >> OUT
+		print "    public-key: " yaml_quote(pub) >> OUT
+		if(psk!="") print "    pre-shared-key: " yaml_quote(psk) >> OUT
+		print "    allowed-ips:" >> OUT
+		printf "%s", allowed_block >> OUT
+		if(mtu!="") print "    mtu: " mtu >> OUT
+		if(keep!="") print "    persistent-keepalive: " keep >> OUT
 		if(s1!="" || s2!="" || jc!="" || jmin!="" || jmax!="" || h1!="" || h2!="" || h3!="" || h4!="" || i1!="" || hx){
-			print "    amnezia-wg-option:"
-			if(s1!="") print "      s1: " s1
-			if(s2!="") print "      s2: " s2
-			if(jc!="") print "      jc: " jc
-			if(jmin!="") print "      jmin: " jmin
-			if(jmax!="") print "      jmax: " jmax
-			if(h1!="") print "      h1: " h1
-			if(h2!="") print "      h2: " h2
-			if(h3!="") print "      h3: " h3
-			if(h4!="") print "      h4: " h4
-			if(i1!="") print "      i1: " yaml_quote(i1)
-			if("i3" in ext) print "      i3: " yaml_quote(ext["i3"])
-			if("i4" in ext) print "      i4: " yaml_quote(ext["i4"])
-			if("i5" in ext) print "      i5: " yaml_quote(ext["i5"])
-			if("s3" in ext) print "      s3: " ext["s3"]
-			if("s4" in ext) print "      s4: " ext["s4"]
+			print "    amnezia-wg-option:" >> OUT
+			if(s1!="") print "      s1: " s1 >> OUT
+			if(s2!="") print "      s2: " s2 >> OUT
+			if(jc!="") print "      jc: " jc >> OUT
+			if(jmin!="") print "      jmin: " jmin >> OUT
+			if(jmax!="") print "      jmax: " jmax >> OUT
+			if(h1!="") print "      h1: " h1 >> OUT
+			if(h2!="") print "      h2: " h2 >> OUT
+			if(h3!="") print "      h3: " h3 >> OUT
+			if(h4!="") print "      h4: " h4 >> OUT
+			if(i1!="") print "      i1: " yaml_quote(i1) >> OUT
+			if("i3" in ext) print "      i3: " yaml_quote(ext["i3"]) >> OUT
+			if("i4" in ext) print "      i4: " yaml_quote(ext["i4"]) >> OUT
+			if("i5" in ext) print "      i5: " yaml_quote(ext["i5"]) >> OUT
+			if("s3" in ext) print "      s3: " ext["s3"] >> OUT
+			if("s4" in ext) print "      s4: " ext["s4"] >> OUT
 		}
-	}' "$MIXOMO_WARP_CONF"
+	}' "$MIXOMO_WARP_CONF" 2>"$tmp.err"
+	if [ -s "$tmp.err" ]; then
+		echo "ОШИБКА: в WARP.conf отсутствуют обязательные поля"
+		rm -f "$tmp" "$tmp.err"
+		return 1
+	fi
+	rm -f "$tmp.err"
+	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
+	_mx_secret_ensure "$tmp"
+	chmod 600 "$tmp"
+	mv -f "$tmp" "$MIHOMO_CONF"
+	rm -f "$MIXOMO_SUB_PREV"
+	/etc/init.d/mihomo restart >/dev/null 2>&1
+	echo "==> Готово, WARP интегрирован в Mihomo"
 }
 
 mixomo_warp_integrate_action() {
@@ -28869,29 +30561,29 @@ _doh_host_ips() {
 _doh_wire() {
 	[ -s "$1" ] || { echo bad; return; }
 	if ! command -v hexdump >/dev/null 2>&1 && ! command -v od >/dev/null 2>&1; then
-		[ "$(wc -c < "$1")" -ge 12 ] && echo ok || echo bad
+		echo bad
 		return
 	fi
-	{ hexdump -v -e '1/1 "%02x "' "$1" 2>/dev/null || od -An -v -tx1 "$1" 2>/dev/null; } | awk -v ID="$2" -v NX="$3" '
+	{ hexdump -v -e '1/1 "%02x "' "$1" 2>/dev/null || od -An -v -tx1 "$1" 2>/dev/null; } | awk -v ID="$2" -v NX="$3" -v Q="${4:-example.com.}" '
 		function hx(s) { return (index(H, substr(s, 1, 1)) - 1) * 16 + index(H, substr(s, 2, 1)) - 1 }
-		function nm(p,   l) { while (p <= n) { l = b[p]; if (l == 0) return p + 1; if (l >= 192) return p + 2; p += l + 1 } return n + 1 }
+		function nm(p,   l,ptr) { while (p <= n) { l=b[p++]; if (!l) return p; if (l>=192) { ptr=(l-192)*256+b[p]+1; return (p<=n && ptr>=13 && ptr<p-1) ? p+1 : 0 }; if (l>63) return 0; p+=l }; return 0 }
 		BEGIN { H = "0123456789abcdef" }
-		{ for (i = 1; i <= NF; i++) b[++n] = hx(tolower($i)) }
+		{ for (i=1; i<=NF; i++) b[++n]=hx(tolower($i)) }
 		END {
-			if (n < 12 || b[1] * 256 + b[2] != ID || b[3] < 128) { print "bad"; exit }
-			rc = b[4] % 16; qd = b[5] * 256 + b[6]; an = b[7] * 256 + b[8]
-			if (NX) { print (rc == 0 || rc == 3) ? "ok" : "rcode"; exit }
-			if (rc != 0) { print "rcode"; exit }
-			if (an == 0) { print "empty"; exit }
-			p = 13
-			for (i = 0; i < qd; i++) p = nm(p) + 4
-			a = 0; z = 0
-			for (i = 0; i < an && p + 10 <= n; i++) {
-				p = nm(p); t = b[p] * 256 + b[p + 1]; l = b[p + 8] * 256 + b[p + 9]; p += 10
-				if (t == 1 && l == 4) { a++; if (b[p] == 0 || b[p] == 127) z++ }
-				p += l
+			if (n<17 || b[1]*256+b[2]!=ID || int(b[3]/8)!=16 || int(b[3]/2)%2 || b[5]!=0 || b[6]!=1) { print "bad"; exit }
+			p=13; name=""
+			while (p<=n && (l=b[p++])!=0) {
+				if (l>63 || p+l-1>n) { print "bad"; exit }
+				for (i=0;i<l;i++) name=name sprintf("%c",b[p++]); name=name "."
 			}
-			print (a && a == z) ? "sink" : "ok"
+			if (tolower(name)!=Q || p+3>n || b[p]!=0 || b[p+1]!=1 || b[p+2]!=0 || b[p+3]!=1) { print "bad"; exit }; p+=4
+			rc=b[4]%16; an=b[7]*256+b[8]; total=an+b[9]*256+b[10]+b[11]*256+b[12]
+			for (i=0;i<total;i++) {
+				p=nm(p); if (!p || p+9>n) { print "bad"; exit }; t=b[p]*256+b[p+1]; cl=b[p+2]*256+b[p+3]; l=b[p+8]*256+b[p+9]; p+=10
+				if (p+l-1>n || (t==1 && cl==1 && l!=4)) { print "bad"; exit }
+				if (i<an && t==1 && cl==1) { a++; if (b[p]==0 || b[p]==127) z++ }; p+=l
+			}
+			if (p!=n+1) print "bad"; else if (NX && rc==3) print "ok"; else if (rc) print "rcode"; else if (NX) print "ok"; else if (!a) print "empty"; else print (a==z) ? "sink" : "ok"
 		}'
 }
 
@@ -28918,7 +30610,7 @@ _doh_pos() { awk -v t="$1" 'BEGIN { gsub(/,/, ".", t); print (t + 0 > 0) ? 1 : 0
 _doh_ms() { awk -v t="$1" 'BEGIN { gsub(/,/, ".", t); v = t * 1000; if (v < 1) v = 1; printf "%d", v + 0.5 }'; }
 
 _doh_probe() {
-	local url="$1" t="${3:-/tmp/zm-doh.$$}" rest hp host port ips ip res w rc l1 l2 r="" best="" k n=0 lab
+	local url="$1" t="${3:-/tmp/zm-doh.$$}" rest hp host port ips ip res w rc l1 l2 r="" best="" k="" n=0 lab
 	local code1 tc1 ta1 tt1 ct1 ec1 code2 tt2 ct2 ec2 W='%{http_code}|%{time_connect}|%{time_appconnect}|%{time_total}|%{content_type}|%{exitcode}\n'
 	rest="${url#*://}"; hp="${rest%%/*}"
 	case "$hp" in
@@ -28952,20 +30644,22 @@ EOF
 		if [ -z "$l1" ] || [ "${code1:-000}" = 000 ]; then
 			[ "$ec1" = 0 ] && ec1="$rc"
 			r="$(_doh_fail_of "$ec1" "$(_doh_pos "$tc1")" "$(_doh_pos "$ta1")")"
+		elif [ "$ec1" != 0 ]; then r="$(_doh_fail_of "$ec1" 1 1)"
 		elif [ "$code1" != 200 ]; then r="http_$code1"
 		else
-			case "$(printf '%s' "$ct1" | tr 'A-Z' 'a-z')" in *application/dns-message*) r="$(_doh_wire "$t.b1" 11111 1)" ;; *) r=bad ;; esac
+			case "$(printf '%s' "${ct1%%;*}" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')" in application/dns-message) r="$(_doh_wire "$t.b1" 11111 1 "zm$lab.example.com.")" ;; *) r=bad ;; esac
 			if [ "$r" = ok ]; then
 				case "$ec2" in ''|*[!0-9]*) ec2="$rc" ;; esac
 				if [ -z "$l2" ] || [ "${code2:-000}" = 000 ]; then r="$(_doh_fail_of "${ec2:-28}" 1 1)"
+				elif [ "$ec2" != 0 ]; then r="$(_doh_fail_of "$ec2" 1 1)"
 				elif [ "$code2" != 200 ]; then r="http_$code2"
 				else
-					case "$(printf '%s' "$ct2" | tr 'A-Z' 'a-z')" in *application/dns-message*) r="$(_doh_wire "$t.b2" 4660)" ;; *) r=bad ;; esac
+					case "$(printf '%s' "${ct2%%;*}" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*$//')" in application/dns-message) r="$(_doh_wire "$t.b2" 4660)" ;; *) r=bad ;; esac
 				fi
 			fi
 			[ "$r" = ok ] && { best="ok $(_doh_ms "$tt2") $(_doh_ms "$ta1") $ip"; break; }
 		fi
-		[ -z "$k" ] || [ "$(_doh_rank "$r")" -gt "$(_doh_rank "$k")" ] && k="$r"
+		if [ -z "$k" ] || [ "$(_doh_rank "$r")" -gt "$(_doh_rank "$k")" ]; then k="$r"; fi
 	done
 	rm -f "$t.q1" "$t.q2" "$t.b1" "$t.b2"
 	[ -n "$best" ] && { echo "$best"; return 0; }
@@ -31089,6 +32783,14 @@ _st_install_awg() {
 
 _st_warp_field() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$ST_WARP_CONF" | head -n1; }
 
+_st_warp_jc() {
+	awk -v def="$MIXOMO_AWG_JC" '
+		{ sub(/[#;].*$/, ""); gsub(/[[:space:]]/, ""); l=tolower($0) }
+		l ~ /^\[/ { iface=(l=="[interface]"); next }
+		iface && l ~ /^jc=[0-9]+$/ { v=substr(l,4) }
+		END { print length(v) ? v : def }' "$ST_WARP_CONF"
+}
+
 _st_warp_conf_write() {
 	mkdir -p "$ST_DIR"
 	printf '%s\n' \
@@ -31122,7 +32824,7 @@ _st_warp_iface_write() {
 	uci set "network.$ST_WARP_IF.private_key=$priv"
 	uci add_list "network.$ST_WARP_IF.addresses=$addr"
 	uci set "network.$ST_WARP_IF.mtu=1280"
-	uci set "network.$ST_WARP_IF.awg_jc=$MIXOMO_AWG_JC"
+	uci set "network.$ST_WARP_IF.awg_jc=$(_st_warp_jc)"
 	uci set "network.$ST_WARP_IF.awg_jmin=$MIXOMO_AWG_JMIN"
 	uci set "network.$ST_WARP_IF.awg_jmax=$MIXOMO_AWG_JMAX"
 	uci set "network.$ST_WARP_IF.awg_s1=$MIXOMO_AWG_S1"
@@ -31248,7 +32950,7 @@ _st_warp_pre1() {
 	ip addr add "$addr" dev "$dev" >/dev/null 2>&1
 	ip link set "$dev" up >/dev/null 2>&1
 	( umask 077; printf '%s\n' "[Interface]" "PrivateKey = $key" \
-		"Jc = $MIXOMO_AWG_JC" "Jmin = $MIXOMO_AWG_JMIN" "Jmax = $MIXOMO_AWG_JMAX" "S1 = $MIXOMO_AWG_S1" "S2 = $MIXOMO_AWG_S2" \
+		"Jc = $(_st_warp_jc)" "Jmin = $MIXOMO_AWG_JMIN" "Jmax = $MIXOMO_AWG_JMAX" "S1 = $MIXOMO_AWG_S1" "S2 = $MIXOMO_AWG_S2" \
 		"H1 = $MIXOMO_AWG_H1" "H2 = $MIXOMO_AWG_H2" "H3 = $MIXOMO_AWG_H3" "H4 = $MIXOMO_AWG_H4" ${i1:+"I1 = $i1"} "" \
 		"[Peer]" "PublicKey = $AWG_WARP_PEER" "AllowedIPs = 0.0.0.0/0" "Endpoint = $ep" "PersistentKeepalive = 5" > "$conf" )
 	if ! awg setconf "$dev" "$conf" >/dev/null 2>&1; then
@@ -38189,7 +39891,7 @@ $(_i1_sip)"
 }
 
 _awg_iface_opts() {
-	awk -v JC="$MIXOMO_AWG_JC" 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+	awk 'function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
 		{ l = $0; sub(/[#;].*$/, "", l); l = trim(l); if (l == "") next
 		  if (l ~ /^\[.*\]$/) { sec = tolower(trim(substr(l, 2, length(l) - 2))); next }
 		  if (sec != "interface") next
@@ -38199,7 +39901,6 @@ _awg_iface_opts() {
 		  n = ""
 		  for (i = 1; i <= length(k); i++) { c = substr(k, i, 1); if (c ~ /[A-Z]/ && i > 1 && substr(k, i - 1, 1) ~ /[a-z0-9]/) n = n "_"; n = n tolower(c) }
 		  gsub(/[^a-z0-9_]/, "", n); if (n == "") next
-		  if (n == "jc") { print "awg_jc", JC; next }
 		  if (n ~ /^(random_trailers|disable_cookies)$/) { lv = tolower(v); v = (lv == "on" || lv == "true" || lv == "yes" || lv == "1") ? 1 : 0 }
 		  print "awg_" n, v }' "$1"
 }
@@ -38214,7 +39915,6 @@ _awg_uci_conf() {
 	for o in $(uci -q show "network.$1" | sed -n "s/^network\.$1\.\(awg_[a-z0-9_]*\)=.*/\1/p"); do
 		v="$(uci -q get "network.$1.$o")"
 		[ -n "$v" ] || continue
-		if [ "$o" = awg_jc ]; then v="$MIXOMO_AWG_JC"; fi
 		case "$o" in awg_random_trailers|awg_disable_cookies) [ "$v" = 1 ] && v=on || v=off ;; esac
 		echo "$(echo "${o#awg_}" | awk -F_ '{ for (i = 1; i <= NF; i++) printf "%s%s", toupper(substr($i, 1, 1)), substr($i, 2) }') = $v"
 	done
@@ -40956,7 +42656,12 @@ chmod 0644 "$_zmi_st"/mod/*.sh
 _zmi_swap() {
 	rm -rf "$_zmi_md.old"
 	if [ -d "$_zmi_md" ]; then mv -f "$_zmi_md" "$_zmi_md.old"; fi
-	mv -f "$1" "$_zmi_md" && mv -f "$2" "$_zmi_be"
+	if mv -f "$1" "$_zmi_md"; then
+		mv -f "$2" "$_zmi_be" && return 0
+		rm -rf "$_zmi_md"
+	fi
+	[ ! -d "$_zmi_md.old" ] || mv -f "$_zmi_md.old" "$_zmi_md"
+	return 1
 }
 if [ "$_zmi_st" = /opt/zapret-manager-luci/stage.zm ]; then
 	_zmi_swap "$_zmi_st/mod" "$_zmi_st/backend.sh"
@@ -40966,16 +42671,8 @@ else
 		_zmi_swap "$_zmi_md.zm" "$_zmi_be.zm-new"
 	else
 		rm -rf "$_zmi_md.zm" "$_zmi_be.zm-new"
-		_zmi_step "На флеше мало места ($(_zmi_free /opt/zapret-manager-luci) КБ) — заменяем основные файлы панели на месте"
-		_zm_n=0
-		while pgrep -f '/opt/zapret-manager-luci/backend[.]sh' >/dev/null 2>&1 && [ "$_zm_n" -lt 15 ]; do sleep 1; _zm_n=$((_zm_n + 1)); done
-		rm -rf "$_zmi_be" "$_zmi_md" "$_zmi_md.old"
-		if ! cp -R "$_zmi_st/mod" "$_zmi_md" 2>/dev/null || ! cp "$_zmi_st/backend.sh" "$_zmi_be" 2>/dev/null; then
-			rm -rf "$_zmi_be" "$_zmi_md" "$_zmi_st"
-			echo -e "${YELLOW}Не хватило места на флеше, чтобы записать панель (свободно $(_zmi_free /opt/zapret-manager-luci) КБ).${NC}"
-			echo -e "${YELLOW}Освободите место — например, удалите ненужные пакеты — и запустите установку ещё раз. Настройки панели сохранены.${NC}"
-			exit 1
-		fi
+		_zmi_warn "Не удалось подготовить новую версию. Проверьте место и права записи; прежние модули не удалены."
+		exit 1
 	fi
 fi
 rm -rf "$_zmi_st" "$_zmi_md.old"
@@ -45209,6 +46906,15 @@ list_methods() {
 	json_add_object "z2_strat_block_get";           json_add_string "name" "string"; json_close_object
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
+	json_add_object "fs2_list";                     json_close_object
+	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
+	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
+	json_add_object "fs2_ulist";                    json_add_string "on" "string"; json_close_object
+	json_add_object "fs2_default";                  json_close_object
+	json_add_object "ws_toggle";                    json_add_string "on" "string"; json_close_object
+	json_add_object "fs2_bins";                     json_close_object
+	json_add_object "fs2_job";                      json_close_object
+	json_add_object "fs2_check";                    json_close_object
 	json_add_object "tg_status";                   json_close_object
 	json_add_object "tg_action";                   json_add_string "variant" "string"; json_add_string "action" "string"; json_close_object
 	json_add_object "tg_restart_all";              json_close_object
@@ -45336,10 +47042,11 @@ zm_bk_down() {
 	[ -f "$f" ] || { echo '{"error":"копия не найдена"}'; return; }
 	case "$off" in ''|*[!0-9]*) off=0 ;; esac
 	sz="$(wc -c < "$f" | tr -d ' ')"
+	off="$(printf '%s' "$off" | sed 's/^0*//')"; off=${off:-0}
 	if command -v ucode >/dev/null 2>&1 && [ -f "$ZM_BK_UC" ]; then
 		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(ucode "$ZM_BK_UC" enc "$f" "$off" 196608)"
 	elif command -v base64 >/dev/null 2>&1; then
-		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=48 2>/dev/null | base64 | tr -d '\n')"
+		printf '{"size":%s,"off":%s,"data":"%s"}\n' "$sz" "$off" "$(dd if="$f" bs=4096 skip=$((off / 4096)) count=49 2>/dev/null | tail -c +$((off % 4096 + 1)) | head -c 196608 | base64 | tr -d '\n')"
 	else
 		echo '{"error":"на роутере нет ucode и base64 — скачать файл не получится"}'
 	fi
@@ -45414,6 +47121,15 @@ call_method() {
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
 		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
 		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
+		fs2_list)                     "$BACKEND" fs2_list ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
+		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
+		fs2_bins)                     "$BACKEND" fs2_bins ;;
+		fs2_job)                      "$BACKEND" fs2_job ;;
+		fs2_check)                    "$BACKEND" fs2_check ;;
+		fs2_ulist)                    json_get_var on on; "$BACKEND" fs2_ulist "$on" ;;
+		fs2_default)                  "$BACKEND" fs2_default ;;
+		ws_toggle)                    json_get_var on on; "$BACKEND" ws_toggle "$on" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -45574,6 +47290,11 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_conf_get",
 					"z2_strat_get",
 					"z2_blob_get",
+					"fs2_list",
+					"fs2_preview",
+					"fs2_bins",
+					"fs2_job",
+					"fs2_check",
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
@@ -45636,6 +47357,10 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 				"zapret-manager": [
 					"zapret_action",
 					"zapret2_action",
+					"fs2_replace",
+					"fs2_ulist",
+					"fs2_default",
+					"ws_toggle",
 					"strategy_set_v",
 					"strategy_set_flowseal",
 					"strategy_set_youtube",
@@ -46017,6 +47742,15 @@ var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get',
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
+var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
+var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
+var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
+var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', expect: {} });
+var callFs2Preview = zmDeclare({ object: 'zapret-manager', method: 'fs2_preview', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws'], expect: {} });
+var callFs2Replace = zmDeclare({ object: 'zapret-manager', method: 'fs2_replace', params: ['path', 'gf', 'gf_tcp', 'gf_udp', 'fake_game', 'fake_discord', 'ytws', 'ulist'], expect: {} });
+var callFs2Default = zmDeclare({ object: 'zapret-manager', method: 'fs2_default', expect: {} });
+var callWsToggle = zmDeclare({ object: 'zapret-manager', method: 'ws_toggle', params: ['on'], expect: {} });
+var callFs2Ulist = zmDeclare({ object: 'zapret-manager', method: 'fs2_ulist', params: ['on'], expect: {} });
 var callZ2BlobGet = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_get', expect: {} });
 var callZ2BlobCheck = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check', expect: {} });
 var callZ2BlobCheckResult = zmDeclare({ object: 'zapret-manager', method: 'z2_blob_check_result', expect: {} });
@@ -46579,8 +48313,11 @@ function logBar(logEl) {
 }
 
 function renderLog(logEl, text) {
+	// любой вывод сразу показываем: блок журнала больше не прячется
+	if (logEl && String(text || '').trim() !== '') logEl.classList.add('zm-show');
 	logEl.innerHTML = '';
 	var lines = (text || '').split('\n');
+	var finSeen = 0; // итог ещё не открыт: его открывает первый маркер ⇒
 	if (lines.some(function(l) { return l !== ''; })) logEl.appendChild(logBar(logEl));
 	lines.forEach(function(line) {
 		if (line === '') return;
@@ -46612,6 +48349,21 @@ function renderLog(logEl, text) {
 			div.textContent = line;
 		} else if (/^\s*✗/.test(line)) {
 			div.className = 'zm-log-step zm-log-step-bad';
+			div.textContent = line;
+		} else if (/^\s*⇒/.test(line)) {
+			div.className = 'zm-log-fin' + (finSeen++ ? '' : ' zm-log-fin-first');
+			// Маркер и текст — разными span: ⇒ красится как ==> (циан), текст остаётся жёлтым
+			var mkA = line.match(/^(\s*⇒\s?)([\s\S]*)$/);
+			var mkAr = document.createElement('span');
+			mkAr.className = 'zm-log-fin-arrow';
+			mkAr.textContent = mkA[1];
+			var mkTx = document.createElement('span');
+			mkTx.className = 'zm-log-fin-text';
+			mkTx.textContent = mkA[2];
+			div.appendChild(mkAr);
+			div.appendChild(mkTx);
+		} else if (finSeen && /^\s*·/.test(line)) {
+			div.className = 'zm-log-fin-sub';
 			div.textContent = line;
 		} else if (/^\s*[→↻]/.test(line)) {
 			div.className = 'zm-log-step';
@@ -48936,6 +50688,15 @@ return baseclass.extend({
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
+	fs2List: callFs2List,
+	wsToggle: callWsToggle,
+	fs2Preview: callFs2Preview,
+	fs2Replace: callFs2Replace,
+	fs2Ulist: callFs2Ulist,
+	fs2Default: callFs2Default,
+	fs2Bins: callFs2Bins,
+	fs2Job: callFs2Job,
+	fs2Check: callFs2Check,
 	z2BlobGet: callZ2BlobGet,
 	z2BlobCheck: callZ2BlobCheck,
 	z2BlobCheckResult: callZ2BlobCheckResult,
@@ -55856,7 +57617,8 @@ var LABELS = {
 	rutracker: [ 'rutracker.org', 'Торренты' ],
 	scell: [ 'Supercell', 'Clash, Brawl Stars' ],
 	roblox: [ 'Картинки Roblox', 'tr.rbxcdn.com — аватары и превью' ],
-	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — превью и миниатюры' ],
+	ytpics: [ 'Картинки YouTube', 'i.ytimg.com — основной адрес превью' ],
+	ytpicsplus: [ 'Картинки YouTube +', 'Расширенный набор адресов превью' ],
 	githubraw: [ 'GitHub Raw', 'githubusercontent.com' ],
 	github: [ 'GitHub', 'Код и релизы' ],
 	tapeop: [ 'tapeop.dev', 'Сайт' ],
@@ -55913,7 +57675,14 @@ return view.extend({
 			function tile(it) {
 				var l = LABELS[it.id] || [ it.id, '' ];
 				return zm.svcCard({ name: l[0], key: it.id, on: !!sel[it.id], title: l[1] ? l[0] + ' — ' + l[1] : l[0], click: function() {
-					edit(function(p) { if (p[it.id]) delete p[it.id]; else p[it.id] = true; });
+					edit(function(p) {
+						if (p[it.id]) delete p[it.id];
+						else {
+							if (it.id === 'ytpics') delete p.ytpicsplus;
+							if (it.id === 'ytpicsplus') delete p.ytpics;
+							p[it.id] = true;
+						}
+					});
 				} });
 			}
 			function aiGroup(ai) {
@@ -55966,6 +57735,7 @@ return view.extend({
 		function applyPick() {
 			var list = changes();
 			if (!list.length || busy) return;
+			list.sort(function(a, b) { return (!!pick[a] ? 1 : 0) - (!!pick[b] ? 1 : 0); });
 			if (list.some(function(id) { return !!pick[id]; })) {
 				return hostsRisk(false).then(function(ok) { if (ok) applyNow(list); return ok ? undefined : false; });
 			}
@@ -57233,7 +59003,7 @@ return view.extend({
 					d.forkozz ? 'Стоит ' + (d.fk_name || 'Forkozz') + ' — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите ' + (d.fk_name || 'Forkozz') + '.' : 'Стоит ByeTube — он тоже использует hev-socks5-tunnel, вместе они мешают друг другу. Чтобы поставить Mixomo, удалите ByeTube.');
 				return;
 			}
-			var allRunning = d.mihomo_running === true && (d.hev_running === true || d.hev_needed === false) && d.magitrickle_running === true;
+			var allRunning = d.mihomo_running === true && d.hev_running === true && d.magitrickle_running === true;
 			var hasUpdate = (d.mihomo_version && d.mihomo_latest && d.mihomo_version !== d.mihomo_latest) ||
 				(d.magitrickle_version && d.magitrickle_latest && d.magitrickle_version !== d.magitrickle_latest);
 			var actions = [];
@@ -57290,7 +59060,7 @@ return view.extend({
 				statusCard.appendChild(verRow('Версия Mihomo', d.mihomo_version, d.mihomo_latest));
 				statusCard.appendChild(E('div', { 'class': 'zm-row' }, [
 					E('span', { 'class': 'zm-label' }, 'hev-socks5-tunnel'),
-					d.hev === 'installed' && d.hev_needed === false ? E('span', { 'class': 'zm-hint' }, 'Ожидает настройки VPN или WARP') : zm.badge(d.hev === 'installed' && d.hev_running === true, d.hev === 'installed' ? 'запущен' : '', d.hev === 'installed' ? 'остановлен' : 'не установлен')
+					zm.badge(d.hev === 'installed' && d.hev_running === true, d.hev === 'installed' ? 'запущен' : '', d.hev === 'installed' ? 'остановлен' : 'не установлен')
 				]));
 				if (d.hev_version) {
 					statusCard.appendChild(E('div', { 'class': 'zm-row' }, [
@@ -57438,7 +59208,7 @@ return view.extend({
 				zm.dialog({ title: 'Очистить подписку?', danger: true, okText: 'Очистить подписку',
 					blocks: [ { type: 'list', title: 'Что произойдёт', items: [
 						'Подписка уберётся из конфигурации Mihomo вместе с её серверами и списком исключённых серверов',
-						data.parallel ? 'Группы с MihomoVPN останутся без выхода до добавления подписки. MihomoWARP продолжит работать.' : 'Если подписку ставили поверх другой конфигурации — вернётся профиль до подписки',
+						'Если подписку ставили поверх другой конфигурации (например, с WARP) — вернётся та, что была до подписки',
 						'Если подписка была в вашей конфигурации — уберётся только она, остальное останется; группы без серверов пойдут напрямую (DIRECT)',
 						'Текущая конфигурация сохранится в config.yaml.bak, Mihomo перезапустится'
 					] } ]
@@ -57460,19 +59230,15 @@ return view.extend({
 				});
 			}
 		}, 'Очистить подписку');
-		var subHint = E('p', { 'class': 'zm-hint' });
 		function renderSub(d) {
-			subHint.textContent = d && d.parallel
-				? 'Подписка настраивает выход MihomoVPN. Сервер выбирается автоматически. Нужным группам в MagiTrickle назначьте MihomoVPN.'
-				: 'Вставьте ссылку на VPN-подписку. Для одновременной работы подписки и WARP нужна чистая установка Mixomo.';
 			subOn = !!(d && d.subscription);
 			subHead.innerHTML = '';
-			subHead.appendChild(document.createTextNode(d && d.parallel ? 'Подписка · MihomoVPN ' : 'Подписка '));
+			subHead.appendChild(document.createTextNode('Подписка '));
 			subHead.appendChild(zm.badge(subOn, 'настроена', 'не настроена'));
 			subClearBtn.style.display = subOn ? '' : 'none';
 		}
 		subCard.appendChild(subHead);
-		subCard.appendChild(subHint);
+		subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Вставьте ссылку на VPN-подписку. Если подписка в конфигурации уже есть, заменится только ссылка. Если нет — создастся готовая конфигурация, где YouTube и остальной трафик идут через подписку отдельными группами. Прежняя конфигурация (например, с WARP) запоминается — «Очистить подписку» вернёт её.'));
 		subCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 			subInput,
 			E('button', {
@@ -57482,13 +59248,9 @@ return view.extend({
 					var url = subInput.value.trim();
 					if (!/^https?:\/\//i.test(url)) { zm.toast('Ссылка должна начинаться с http:// или https://', 'error'); return; }
 					(subOn ? Promise.resolve(true) : zm.dialog({ title: 'Применить подписку?', okText: 'Применить подписку',
-						blocks: [ { type: 'list', title: 'Что произойдёт', items: data.parallel ? [
-							'Будет настроен MihomoVPN с автоматическим выбором сервера подписки',
-							'При создании интерфейса OpenWrt перечитает настройки сети и firewall',
-							'В MagiTrickle выбирайте MihomoVPN для нужных групп'
-						] : [
-							'В существующей одновыходной установке подписка заменит текущий профиль Mihomo',
-							'Сервер подписки выбирается автоматически',
+						blocks: [ { type: 'list', title: 'Что произойдёт', items: [
+							'Подписка не добавляется рядом, а заменяет текущую конфигурацию Mihomo — например, с WARP',
+							'Будет готовая конфигурация: YouTube и остальной трафик через серверы подписки',
 							'Прежняя конфигурация запомнится — вернуть её можно кнопкой «Очистить подписку»'
 						] } ]
 					})).then(function(v) {
@@ -57498,7 +59260,7 @@ return view.extend({
 						zm.mixomoApplySubscription(url).then(function(res) {
 							subBusy = false;
 							if (res.error) { zm.toast(res.error, 'error'); return; }
-							zm.toast(res.mode === 'updated' ? 'Ссылка на подписку обновлена' : res.parallel ? 'Подписка настроена для MihomoVPN' : 'Подписка применена', 'info');
+							zm.toast(res.mode === 'updated' ? 'Ссылка на подписку обновлена' : 'Подписка применена, создана новая конфигурация', 'info');
 							refreshAll();
 							setTimeout(loadMxSrv, 4000);
 							refreshConfig();
@@ -57694,7 +59456,7 @@ return view.extend({
 			renderAll(d);
 		}
 
-		var allBusy = false, allExit = '';
+		var allBusy = false;
 		function renderAll(d) {
 			allCard.innerHTML = '';
 			allCard.appendChild(E('h3', {}, 'Весь трафик'));
@@ -57703,40 +59465,17 @@ return view.extend({
 				return;
 			}
 			var on = !!d.mt_all;
-			var exits = [];
-			if (d.subscription) exits.push(['vpn', 'MihomoVPN']);
-			if (d.warp_configured) exits.push(['warp', 'MihomoWARP']);
-			var selected = exits.length === 1 ? exits[0][0] : allExit;
-			if (d.parallel && !on) {
-				if (!exits.length) {
-					allCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сначала настройте VPN или WARP.'));
-					return;
-				}
-				if (exits.length === 2) {
-					var select = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Выход для всего трафика' }, [
-						E('option', { 'value': '' }, 'Выберите выход')
-					].concat(exits.map(function(exit) { return E('option', { 'value': exit[0] }, exit[1]); })));
-					select.value = selected;
-					select.disabled = allBusy;
-					select.addEventListener('change', function() { allExit = selected = select.value; });
-					allCard.appendChild(select);
-				}
-			}
-			var iface = on ? d.mt_all_interface : d.parallel && exits.length === 1 ? exits[0][1] : '';
 			allCard.appendChild(zm.swRow(on, allBusy ? 'Пустить весь трафик через Mixomo — применяем…' : 'Пустить весь трафик через Mixomo', on
-				? 'Весь IPv4-трафик устройств направляется через ' + (iface || 'Mixomo') + '. После выключения опять действуют списки.'
-				: 'Направит весь IPv4-трафик устройств в ' + (iface || 'выбранный туннель') + '.', function() {
+				? 'Включено: в MagiTrickle есть группа «Весь трафик через Mixomo» с правилом 0.0.0.0/0 — весь IPv4-трафик устройств идёт в туннель. Выключите — снова пойдут только сайты из списков.'
+				: 'Добавит в MagiTrickle группу с правилом 0.0.0.0/0: в туннель пойдёт весь IPv4-трафик устройств, а не только сайты из списков. Локальная сеть и сам роутер работают как обычно.', function() {
 				if (allBusy || presetBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
-				if (d.parallel && !on && !selected) { zm.toast('Выберите VPN или WARP.', 'warning'); return; }
 				allBusy = true;
 				renderAll(d);
 				zm.toast(on ? 'Убираем правило 0.0.0.0/0 из MagiTrickle' : 'Добавляем правило 0.0.0.0/0 в MagiTrickle', 'warning');
-				var action = on ? 'all_off' : d.parallel ? 'all_on_' + selected : 'all_on';
-				zm.mixomoMagitrickleListSet(action).then(function(res) {
+				zm.mixomoMagitrickleListSet(on ? 'all_off' : 'all_on').then(function(res) {
 					allBusy = false;
 					if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderAll(d); return; }
 					d.mt_all = !!res.mt_all;
-					d.mt_all_interface = res.mt_all_interface;
 					renderAll(d);
 					zm.toast(res.mt_all ? 'Весь трафик идёт через Mixomo' + (res.running ? '' : ' — заработает после запуска MagiTrickle') : 'Через Mixomo снова идут только сайты из списков', 'info');
 					refreshAll();
@@ -57758,12 +59497,12 @@ return view.extend({
 				return E('div', {
 					'class': 'zm-tile' + (d.magitrickle_list === p.id ? ' zm-active' : ''),
 					'click': function() {
-						if (presetBusy || allBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (presetBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
 						presetBusy = true;
 						zm.toast('Применяем список: ' + p.label, 'warning');
 						zm.mixomoMagitrickleListSet(p.id).then(function(res) {
 							presetBusy = false;
-							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
+							if (res.error) { zm.toast(res.error, 'error'); return; }
 							zm.toast('Список применён: ' + p.label, 'info');
 							waitForListAppliedThenRefresh(p.id);
 						}).catch(function() { presetBusy = false; });
@@ -57799,8 +59538,6 @@ return view.extend({
 		function renderEmbed(d) {
 			embedCard.innerHTML = '';
 			embedCard.appendChild(E('h3', {}, 'Окно MagiTrickle'));
-			if (d.parallel) embedCard.appendChild(E('p', { 'class': 'zm-hint' },
-				'Включите нужные группы и выберите для каждой MihomoVPN или MihomoWARP. Пока соответствующий выход не настроен, назначенный ему трафик блокируется.'));
 			if (d.magitrickle !== 'installed') {
 				embedCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Установите Mixomo, чтобы открыть управление группами и подписками MagiTrickle.'));
 				mtFrame = null;
@@ -57845,10 +59582,6 @@ return view.extend({
 				E('span', { 'class': 'zm-label' }, 'WARP.conf'),
 				zm.badge(w.exists === true, 'сгенерирован', 'не сгенерирован')
 			]));
-			if (data.parallel) warpStatusCard.appendChild(E('div', { 'class': 'zm-row' }, [
-				E('span', { 'class': 'zm-label' }, 'MihomoWARP'),
-				zm.badge(w.configured === true, 'настроен', 'не настроен')
-			]));
 			warpStatusCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', {
 					'class': 'cbi-button cbi-button-positive',
@@ -57869,12 +59602,8 @@ return view.extend({
 							if (res.error) { warpIntegrateBusy = false; zm.toast(res.error, 'error'); return; }
 							zm.pollJob('mixomo_warp_integrate', warpLogEl, function(ok) {
 								warpIntegrateBusy = false;
-								zm.toast(ok ? (data.parallel ? 'WARP настроен для MihomoWARP' : 'WARP добавлен в Mihomo') : 'Ошибка интеграции', ok ? 'info' : 'error');
-								if (ok) {
-									refreshAll();
-									refreshConfig();
-									zm.mixomoWarpStatus().then(renderWarpStatus);
-								}
+								zm.toast(ok ? 'WARP добавлен в Mihomo как прокси' : 'Ошибка интеграции', ok ? 'info' : 'error');
+								if (ok) refreshConfig();
 							});
 						}).catch(function() { warpIntegrateBusy = false; });
 					}
@@ -61347,6 +63076,453 @@ function z2StratCard(view) {
 			return node;
 		}
 
+		function z2FlowsealCard(view) {
+			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// logText — единственный источник правды для журнала; settled — итог уже дописан
+			var logText = '', settled = false;
+			// снимок формы: пока он совпадает с текущими полями, применять нечего
+			var base = '';
+			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
+			var SEL2 = { 'class': 'cbi-input-select', 'style': 'flex:0 1 15em; min-width:9em; width:auto' };
+			var INP = { 'class': 'cbi-input-text', 'style': 'width:9.5em; font-family:monospace', 'inputmode': 'numeric' };
+			var fileSel = E('select', SEL);
+			var gfSel = E('select', SEL);
+			var gfTcp = E('input', INP);
+			var gfUdp = E('input', INP);
+			var gameSel = E('select', SEL2);
+			var discSel = E('select', SEL2);
+			var ytSel = E('select', SEL);
+			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
+			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
+			// Панель «что стоит сейчас»: имя набора и его характеристики из последней замены.
+			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
+			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
+			var ulBox = E('div', {});
+			var wsBox = E('div', { 'style': 'margin:0 0 8px' });
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
+			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
+			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
+			var logEl = E('pre', { 'class': 'zm-log' });
+			var YT = {
+				'ws-disorder': 'включён: disorder (как в Flowseal)',
+				'ws-disorder2': 'включён: disorder 2',
+				'ws-fake': 'включён: fake',
+				'disabled': 'выключен'
+			};
+			var GF = { 'disabled': 'выключен', 'tcp': 'TCP', 'udp': 'UDP', 'all': 'TCP и UDP' };
+
+			[['disabled', GF['disabled']], ['tcp', GF.tcp], ['udp', GF.udp], ['all', GF.all]].forEach(function(p) {
+				var o = document.createElement('option');
+				o.value = p[0];
+				o.textContent = p[1];
+				gfSel.appendChild(o);
+			});
+			[['ws-disorder', YT['ws-disorder']], ['ws-disorder2', YT['ws-disorder2']], ['ws-fake', YT['ws-fake']], ['disabled', YT.disabled]].forEach(function(p) {
+				var o = document.createElement('option');
+				o.value = p[0];
+				o.textContent = p[1];
+				ytSel.appendChild(o);
+			});
+			gfTcp.value = '1024-65535';
+			gfUdp.value = '1024-65535';
+			gfSel.value = 'disabled';
+
+			function drawUl() {
+				ulBox.innerHTML = '';
+				ulBox.appendChild(zm.swRow(ulOn, 'Пользовательский список в Domain_TLS',
+					'применится вместе с заменой: list hostlist «list_hosts_user» только в Domain_TLS, в других блоках его не будет',
+					function() { if (!busy) { ulOn = !ulOn; drawUl(); refreshB(); } }, busy));
+			}
+
+			// Мастер-выключатель профиля YouTube WS. Меняет только GooglevideoWS:
+			// остальные стратегии не трогаются, выбранный режим остаётся в конфиге.
+			function drawWs() {
+				wsBox.innerHTML = '';
+				var on = cur.ws_on !== false;
+				wsBox.appendChild(zm.swRow(on, 'Профиль YouTube WS',
+					'GooglevideoWS для googlevideo.com: wssize + disorder. Выключение не трогает остальные стратегии и переживает «Заменить».',
+					function() { wsFlip(!on); }, busy));
+			}
+
+			function wsFlip(on) {
+				if (busy) return;
+				lock(true);
+				say(on ? 'Включаем YouTube WS…' : 'Выключаем YouTube WS…');
+				zm.wsToggle(on ? '1' : '0').then(function(res) {
+					if (!res || res.error) { lock(false); say((res && res.error) || 'Роутер не ответил', true); drawWs(); return; }
+					cur.ws_on = !!res.on;
+					lock(false);
+					drawCur();
+					say('');
+					zm.toast(on
+						? (res.live === false ? 'YouTube WS включён, но в nfqws2 профиль не виден — смотрите журнал' : 'YouTube WS включён')
+						: 'YouTube WS выключен',
+						(on && res.live === false) ? 'warning' : 'info');
+				}).catch(function(e) { lock(false); say(why(e), true); drawWs(); });
+			}
+
+
+			function say(t, bad) {
+				note.textContent = t || "";
+				note.classList.toggle("zm-fs2-note-bad", !!bad);
+			}
+
+			function why(e) {
+				var m = String((e && e.message) || '');
+				if (/\u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445/i.test(m))
+					return 'Роутер вернул пустой ответ — служба rpcd держит старую версию панели. Выполните /etc/init.d/rpcd restart и обновите страницу.';
+				if (/\u043c\u0435\u0442\u043e\u0434 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d/i.test(m))
+					return 'Служба rpcd не знает про этот метод — перезапустите rpcd и обновите страницу.';
+				return m || 'Роутер не ответил';
+			}
+
+			function drawAll(lines) {
+				var t = lines.join("\n");
+				logText = t;
+				zm.renderLog(logEl, t);
+				if (!t.trim() && !busy) logEl.classList.remove("zm-show");
+				logEl.scrollTop = logEl.scrollHeight;
+			}
+
+			// дописать строки к тому, что уже показано: итог замены не должен затирать её журнал
+			// Берём logText, а не logEl.textContent: renderLog() рисует по <div> на строку,
+			// поэтому в textContent нет ни одного \n и весь журнал склеивается в один абзац.
+			// Плюс первым потомком logEl лежит кнопка сворачивания — её «_» попадала в начало.
+			function appendLog(lines) {
+				var t = String(logText || '').replace(/\s+$/, '');
+				drawAll((t ? t.split('\n') : []).concat(lines));
+			}
+
+			function openOut(what) {
+				logEl.classList.add('zm-show');
+				drawAll(['==> ' + (what || 'Работа') + '…', '   Подождите, это может занять до минуты.']);
+			}
+
+			function gameOff() { return gfSel.value === 'disabled'; }
+
+			// Пустой base — замены ещё не было: применять есть что. Иначе сравниваем со снимком,
+			// снятым после загрузки списка или после успешной замены.
+			function snap() {
+				return [fileSel.value, gfSel.value, gfTcp.value, gfUdp.value,
+					gameSel.value, discSel.value, ytSel.value, ulOn ? 1 : 0].join('\u0001');
+			}
+
+			function refreshB() {
+				var hot = !busy && !!fileSel.value && (!base || snap() !== base);
+				applyB.disabled = !hot;
+				applyB.classList.toggle('zm-fs2-hot', hot);
+				applyB.title = hot ? 'Применить выбранное' : 'Ничего не изменено';
+			}
+
+			function lock(on) {
+				busy = !!on;
+				checkB.disabled = busy;
+				fileSel.disabled = busy;
+				gfSel.disabled = busy;
+				gameSel.disabled = busy;
+				discSel.disabled = busy;
+				ytSel.disabled = busy;
+				gfTcp.disabled = busy || gameOff();
+				gfUdp.disabled = busy || gameOff();
+				var dim = gameOff() ? '0.45' : '1';
+				gfTcp.style.opacity = dim;
+				gfUdp.style.opacity = dim;
+				tcpWrap.style.opacity = dim;
+				udpWrap.style.opacity = dim;
+				drawUl();
+				drawWs();
+				refreshB();
+			}
+
+			function setVal(sel, v) {
+				var i, want = String(v || '').replace(/\.bin$/, '');
+				if (!want) return false;
+				for (i = 0; i < sel.options.length; i++) {
+					if (String(sel.options[i].value).replace(/\.bin$/, '') === want) {
+						sel.value = sel.options[i].value;
+						return true;
+					}
+				}
+				return false;
+			}
+
+			function fillSel(sel, list, pick) {
+				sel.innerHTML = '';
+				(list || []).forEach(function(n) {
+					var o = document.createElement('option');
+					o.value = n;
+					o.textContent = String(n).replace(/\.bin$/, '');
+					sel.appendChild(o);
+				});
+				if (pick) setVal(sel, pick);
+			}
+			// Что стоит сейчас: имя набора и его характеристики. Если применять было нечего — панели нет.
+			function curFace(n) { return String(n || "").replace(/\.bin$/, ""); }
+
+			function curRows() {
+				var rows = [], p = [];
+				if (cur.ports_tcp) p.push("TCP " + cur.ports_tcp);
+				if (cur.ports_udp) p.push("UDP " + cur.ports_udp);
+				if (p.length) rows.push(["Порты захвата", p.join(" · ")]);
+				if (cur.gf === "disabled") rows.push(["Игровой фильтр", "выключен"]);
+				else if (cur.gf) {
+					var gt = cur.gf_tcp || "—", gu = cur.gf_udp || "—";
+					rows.push(["Игровой фильтр", (GF[cur.gf] || cur.gf) + ": " + (gt === gu ? gt : "TCP " + gt + " · UDP " + gu)]);
+				}
+				if (cur.game) rows.push(["Фейк game", curFace(cur.game)]);
+				if (cur.discord) rows.push(["Фейк discord", curFace(cur.discord)]);
+				if (cur.ws_on === false) rows.push(["YouTube WS", "выключен мастер-выключателем"]);
+				else if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
+				if (cur.blocks) rows.push(["Блоков в конфиге", String(cur.blocks)]);
+				// Конфиг подменили после установки — показываем, что ставилось, но не выдаём за текущее
+				if ((cur.origin === "changed" || cur.origin === "unknown") && cur.was) rows.push(["Ставилось ранее", cur.was]);
+				return rows;
+			}
+
+			// Метка состояния: зелёная — Flowseal подтверждён отпечатком, жёлтая — нет.
+			function curTag(txt, warn) {
+				return E("span", { "class": "zm-fs2-cur-tag" + (warn ? " zm-fs2-cur-tag-warn" : "") }, txt);
+			}
+			
+			function curWhen(ts) {
+				var t = Number(ts) || 0, d, p2 = function(x) { return (x < 10 ? "0" : "") + x; };
+				if (!t) return "";
+				d = new Date(t * 1000);
+				return p2(d.getDate()) + "." + p2(d.getMonth() + 1) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes());
+			}
+			
+			// Карточка состояния. «Установленная стратегия» пишется только когда отпечаток блока
+			// стратегий совпал с записанным при установке: у штатного конфига Zapret2 имена секций
+			// те же, что у Flowseal, поэтому по именам их не различить и легко соврать.
+			function drawCur() {
+				curBox.innerHTML = "";
+				var org = cur.origin || "", rows = curRows(), head, fp = "";
+				if (!org) { curBox.style.display = "none"; return; }
+				if (org === "flowseal") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Установленная стратегия"), E("b", {}, cur.name)];
+					head.push(curTag("подтверждено", false));
+					if (cur.fp) fp = "Отпечаток конфига: " + cur.fp.slice(0, 8) + (curWhen(cur.at) ? "  ·  " + curWhen(cur.at) : "");
+				} else if (org === "unknown") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "не подтверждено")];
+					head.push(curTag("нет отпечатка", true));
+				} else if (org === "default") {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "штатный Zapret2")];
+					head.push(curTag("Flowseal не применён", true));
+				} else {
+					head = [E("span", { "class": "zm-fs2-cur-t" }, "Сейчас в конфиге"), E("b", {}, "не Flowseal")];
+					head.push(curTag("не подтверждён", true));
+				}
+				curBox.appendChild(E("div", { "class": "zm-fs2-cur-h" }, head));
+				if (rows.length) {
+					var g = E("div", { "class": "zm-fs2-cur-grid" });
+					rows.forEach(function(r) {
+						g.appendChild(E("span", {}, r[0]));
+						g.appendChild(E("span", {}, r[1]));
+					});
+					curBox.appendChild(g);
+				}
+				if (fp) curBox.appendChild(E("div", { "class": "zm-fs2-fp" }, fp));
+				curBox.style.display = "";
+			}
+
+			function loadBins() {
+				return zm.fs2Bins().then(function(r) {
+					if (!r || !r.items || !r.items.length) return;
+					fillSel(gameSel, r.items, r.game);
+					fillSel(discSel, r.items, r.discord);
+				}).catch(function() {});
+			}
+
+			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Заменить».
+			function loadFiles() {
+				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
+				return zm.fs2List().then(function(res) {
+					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
+					var files = res.items || [], last = res.last || {}, c = res.cur || {};
+					fileSel.innerHTML = '';
+					files.forEach(function(f) {
+						var o = document.createElement('option');
+						o.value = f.path;
+						// маркер прямо в списке: видно, какой файл реально лежит в конфиге
+						o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
+						fileSel.appendChild(o);
+					});
+					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
+					if (last.gf) gfSel.value = last.gf;
+					if (last.ytws) ytSel.value = last.ytws;
+					if (last.gf_tcp) gfTcp.value = last.gf_tcp;
+					if (last.gf_udp) gfUdp.value = last.gf_udp;
+					if (last.game) setVal(gameSel, last.game);
+					if (last.discord) setVal(discSel, last.discord);
+					ulOn = String(res.ulist) === '1';
+					cur = {
+						name: c.name || '', live: !!c.live, first: res.now || '',
+						origin: c.origin || '', fp: c.fp || '', at: c.at || 0, was: c.was || '',
+						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '',
+						ws_on: res.ws_on !== false
+					};
+					drawCur();
+					say('');
+					// не было ни одной замены — пустой снимок, кнопка сразу живая
+					base = last.path ? snap() : '';
+					lock(false);
+				}).catch(function(e) { say(why(e), true); });
+			}
+
+			// первые ~секунду после «Заменить» может прилететь ещё результат прошлой операции:
+			// его не показываем и не даём ему остановить опрос.
+			function drawJob(j) {
+				if (!j || !j.ok) return;
+				if (settled) { stopPoll(); return; }
+				if (j.done && Date.now() < guardUntil) return;
+				drawAll(j.lines || []);
+				if (j.done) stopPoll();
+			}
+
+			function startPoll() {
+				stopPoll();
+				settled = false;
+				poll = setInterval(function() {
+					zm.fs2Job().then(drawJob).catch(function() {});
+				}, 350);
+			}
+
+			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
+
+			// Итог операции уже в журнале: гасим опрос и запрещаем запоздавшему ответу
+			// перерисовать журнал из j.lines — иначе итог мигает и исчезает.
+			function settle() { settled = true; stopPoll(); }
+
+			// Итог замены: остаётся в журнале, ничего не перечитывается и не перерисовывается.
+			function afterOk(res) {
+				base = snap();
+				lock(false);
+				settle();
+				var nm = String(res.file || fileSel.value || '').replace(/\.bat$/, '');
+				// Итог отдельным блоком (маркер ⇒, жёлтый), а не продолжением шагов:
+				// детали серым, состояние службы — последней строкой, чтобы лог не казался незаконченным.
+				var lines = ['',
+					'   ⇒ Стратегия применена: ' + nm,
+					'      · Блоков в конфиге: ' + (res.installed != null ? res.installed : '?') +
+						(res.skipped ? ', пропущено ' + res.skipped : ''),
+					'      · Порты захвата: TCP ' + (res.ports_tcp || '—') + ' / UDP ' + (res.ports_udp || '—')];
+				if (res.missing_blobs) lines.push('      ! при следующей проверке докачаются блобы: ' + res.missing_blobs);
+				lines.push(res.running === false
+					? '   ! Zapret не был запущен — конфиг записан, служба поднимется при включении'
+					: '   ⇒ Zapret перезапущен');
+				appendLog(lines);
+				cur = {
+					name: nm, live: true, origin: 'flowseal', fp: res.fp || '', at: 0, was: nm, first: '',
+					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
+					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
+					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
+					blocks: res.installed != null ? res.installed : '', ws_on: cur.ws_on !== false
+				};
+				drawCur();
+				zm.toast(res.running === false
+					? 'Стратегия применена. Zapret2 остановлен — включите его кнопкой выше'
+					: 'Стратегия применена, Zapret2 перезапущен', res.running === false ? 'warning' : 'info');
+				zm.changed({ svc: 'zapret2' });
+				if (view.z2StratLoad) view.z2StratLoad();
+				if (view.z2BlobLoad) view.z2BlobLoad();
+			}
+
+			function apply() {
+				if (busy) return;
+				var p = {
+					path: fileSel.value, gf: gfSel.value, gfTcp: gfTcp.value, gfUdp: gfUdp.value,
+					game: gameSel.value, disc: discSel.value, yt: ytSel.value
+				};
+				if (!p.path) { say('Выберите стратегию Flowseal', true); return; }
+				if (!gameOff()) {
+					var re = /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/;
+					if (!re.test(p.gfTcp) || !re.test(p.gfUdp)) {
+						say('Диапазон портов игры: цифры, запятые и дефис — например 1024-65535', true);
+						return;
+					}
+				}
+				var nm = (fileSel.options[fileSel.selectedIndex] || {}).textContent || p.path;
+				lock(true);
+				say('');
+				guardUntil = Date.now() + 900;
+				openOut('Замена стратегии на «' + nm + '»');
+				startPoll();
+				zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc, p.yt, ulOn ? 1 : 0)
+					.then(function(res) {
+						if (!res || res.error) {
+							settle();
+							lock(false);
+							appendLog(['', '   ! Замена не выполнена: ' + ((res && res.error) || 'роутер не ответил')]);
+							say((res && res.error) || 'Роутер не ответил', true);
+							return;
+						}
+						afterOk(res);
+					}).catch(function(e) {
+						settle();
+						lock(false);
+						appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
+						say(why(e), true);
+					});
+			}
+
+			function runCheck() {
+				if (busy) return;
+				lock(true);
+				openOut('Проверка блобов и lua');
+				startPoll();
+				zm.fs2Check().then(function(res) {
+					if (res && res.error) { say(res.error, true); }
+					lock(false);
+					stopPoll();
+					zm.fs2Job().then(drawJob).catch(function() {});
+				}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
+			}
+
+			// Поля меняют только состояние кнопки: стратегию не читаем, на роутер не летим.
+			[gfSel, fileSel, gameSel, discSel, ytSel].forEach(function(el) {
+				el.addEventListener('change', function() { lock(busy); });
+			});
+			[gfTcp, gfUdp].forEach(function(el) {
+				el.addEventListener('input', function() { refreshB(); });
+			});
+
+			drawUl();
+			lock(false);
+			loadBins().then(function() { return loadFiles(); });
+			// обновление по явному действию: переоткрытие панели. При смене полей ничего не читаем.
+			view.z2Fs2Load = function() { if (!busy) loadFiles(); };
+
+			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
+				E('h3', {}, 'Стратегии Flowseal'),
+				E('p', { 'class': 'zm-hint' },
+					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
+					'Сначала выставьте, что нужно, и нажмите «Заменить» — файл читается и применяется только в этот момент. ' +
+					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и доскачиваются сами.'),
+				curBox,
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
+				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
+				E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'Порты игры'),
+					tcpWrap, gfTcp, udpWrap, gfUdp
+				]),
+				E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'Фейк game'),
+					gameSel,
+					E('span', { 'class': 'zm-label', 'style': 'margin-left:10px' }, 'Фейк discord'),
+					discSel
+				]),
+				E('div', { 'class': 'zm-row' }, [
+					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
+					ytSel
+				]),
+				wsBox,
+				ulBox,
+				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
+				note,
+				logEl
+			]);
+		}
 		function z2BlobCard(view) {
 			var items = [], orig = [], busy = false, query = '', onlyOn = false, open = {}, fileSt = {}, fileSrc = {};
 			var GROUPS = [ { k: 'tls', t: 'TLS' }, { k: 'quic', t: 'QUIC' }, { k: 'other', t: 'Прочее' } ];
@@ -61732,15 +63908,18 @@ function z2StratCard(view) {
 			if (d.zapret2 === 'installed') {
 				var z2Reopen = !view.z2Shown, z2Had = !!view.z2StratNode;
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
+				if (!view.z2Fs2Node) view.z2Fs2Node = z2FlowsealCard(view);
 				if (!view.z2BlobNode) view.z2BlobNode = z2BlobCard(view);
 				if (!view.z2ConfCard) view.z2ConfCard = z2ConfCard(view);
 				z2PanelBox.appendChild(view.z2StratNode);
+				z2PanelBox.appendChild(view.z2Fs2Node);
 				z2PanelBox.appendChild(view.z2BlobNode);
 				z2PanelBox.appendChild(view.z2ConfCard);
 				z2PanelBox.style.display = '';
 				view.z2Shown = true;
 				if (z2Had && z2Reopen) {
 					if (view.z2StratLoad) view.z2StratLoad();
+					if (view.z2Fs2Load) view.z2Fs2Load();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2EditorLoad) view.z2EditorLoad();
 				}
@@ -61941,6 +64120,47 @@ html.zm-theme-dark .zm-tile.zm-tile-off { color: #ff7b72; }
 html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 
 .zm-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+.zm-fs2-list { margin: 10px 0 0; max-height: 22em; overflow: auto; border: 1px solid rgba(128,128,128,.25); border-radius: 6px; }
+.zm-fs2-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.zm-fs2-table th { text-align: left; font-weight: 600; padding: 5px 8px; opacity: .7; border-bottom: 1px solid rgba(128,128,128,.25); }
+.zm-fs2-table td { padding: 4px 8px; border-bottom: 1px solid rgba(128,128,128,.12); vertical-align: top; }
+.zm-fs2-table tr:last-child td { border-bottom: 0; }
+.zm-fs2-mono { font-family: monospace; white-space: nowrap; }
+.zm-fs2-off td { opacity: .45; }
+.zm-fs2-cur { margin: 0 0 14px; padding: 10px 12px 11px; font-size: 13px; border-radius: 8px;
+	border: 1px solid rgba(128,128,128,.28); border-left: 3px solid rgba(64,158,255,.75); background: rgba(128,128,128,.045); }
+.zm-fs2-cur-h { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.zm-fs2-cur-h b { font-size: 14px; font-weight: 600; }
+.zm-fs2-cur-t { font-size: 12px; opacity: .6; }
+.zm-fs2-cur-tag { font-size: 11px; line-height: 1.65; padding: 0 8px; border-radius: 999px; white-space: nowrap;
+	border: 1px solid rgba(63,185,80,.45); color: #2da44e; background: rgba(63,185,80,.10); }
+html.zm-theme-dark .zm-fs2-cur-tag { color: #56d364; border-color: rgba(86,211,100,.40); background: rgba(86,211,100,.10); }
+.zm-fs2-cur-tag-warn { border-color: rgba(212,132,15,.50); color: #9a6700; background: rgba(212,132,15,.10); }
+html.zm-theme-dark .zm-fs2-cur-tag-warn { color: #d29922; border-color: rgba(210,153,34,.45); background: rgba(210,153,34,.12); }
+.zm-fs2-fp { margin-top: 8px; font-family: monospace; font-size: 11.5px; line-height: 1.5; opacity: .55; }
+.zm-fs2-cur-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 16px; font-size: 12.5px; line-height: 1.5; }
+.zm-fs2-cur-grid > span:nth-child(odd) { opacity: .6; white-space: nowrap; }
+.zm-fs2-cur-grid > span:nth-child(even) { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.zm-fs2-note { opacity: .8; }
+.zm-fs2-note.zm-fs2-note-bad { opacity: 1; color: #cf222e; }
+html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
+/* «Заменить»: ничего не трогали — кнопка спит; что-то поменяли — слегка краснеет и оживает.
+   !important нужен: темы (micro, ink, oled…) перекрывают .cbi-button-action своими правилами. */
+.zm-z2-fs2 .zm-actions .cbi-button { transition: background-color .18s ease, border-color .18s ease, color .18s ease; }
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot,
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover {
+	background: rgba(228,77,82,.15) !important;
+	border-color: rgba(228,77,82,.55) !important;
+	color: #c22d35 !important;
+}
+.zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover { background: rgba(228,77,82,.25) !important; }
+html.zm-theme-dark .zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot,
+html.zm-theme-dark .zm-z2-fs2 .zm-actions .cbi-button.zm-fs2-hot:hover {
+	background: rgba(248,81,73,.18) !important;
+	border-color: rgba(248,81,73,.52) !important;
+	color: #ff9b98 !important;
+}
+.zm-z2-fs2 .zm-log { margin-top: 12px; }
 
 .zm-secret { filter: blur(5px); cursor: pointer; user-select: none; -webkit-user-select: none; border-radius: 4px; transition: filter .2s; }
 .zm-secret:hover { filter: blur(4px); }
@@ -62499,6 +64719,13 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
+/* Итог операции: отдельный блок, а не продолжение шагов */
+.zm-log-fin { white-space: pre-wrap; }
+.zm-log-fin-first { margin-top: 10px; }
+/* Маркер итога — тем же цветом, что и ==> у заголовка блока: это один язык разметки журнала */
+.zm-log-fin-arrow { color: #56d4dd; font-weight: 700; }
+.zm-log-fin-text { color: #e3c04a; font-weight: 600; }
+.zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
 
@@ -73059,6 +75286,13 @@ html.zm-theme-dark .zm-list-dirty { color: #d29922; }
 .zm-log-msg-error { color: #ff7b72; font-weight: 600; }
 .zm-log-msg-warn { color: #ffa657; }
 .zm-log-code { color: #8b949e; }
+/* Итог операции: отдельный блок, а не продолжение шагов */
+.zm-log-fin { white-space: pre-wrap; }
+.zm-log-fin-first { margin-top: 10px; }
+/* Маркер итога — тем же цветом, что и ==> у заголовка блока: это один язык разметки журнала */
+.zm-log-fin-arrow { color: #56d4dd; font-weight: 700; }
+.zm-log-fin-text { color: #e3c04a; font-weight: 600; }
+.zm-log-fin-sub { color: #8b949e; white-space: pre-wrap; }
 
 .zm-hint { font-size: 12px; opacity: .65; margin-top: 6px; line-height: 1.5; overflow-wrap: break-word; }
 
@@ -74039,9 +76273,9 @@ chmod 0644 /www/luci-static/resources/zapret-manager/build.txt 2>/dev/null || tr
 
 ZM_RPC_WANT="$(grep -c 'json_add_object' /usr/libexec/rpcd/zapret-manager 2>/dev/null || true)"
 _zm_rpcd_ready() {
-	ubus -t 5 list zapret-manager >/dev/null 2>&1 || return 1
-	_zm_have="$(ubus -v list zapret-manager 2>/dev/null | grep -c '^[[:space:]]*"' || true)"
-	[ "$_zm_have" = "$ZM_RPC_WANT" ] || [ "$_zm_have" = 0 ]
+	[ "${ZM_RPC_WANT:-0}" -gt 0 ] || return 1
+	_zm_have="$(ubus -t 5 -v list zapret-manager 2>/dev/null | grep -c '^[[:space:]]*"' || true)"
+	[ "$_zm_have" = "$ZM_RPC_WANT" ]
 }
 _zm_rpcd_wait() {
 	_zm_i=0
@@ -78034,15 +80268,16 @@ function showLogin(note, noteKind) {
 	if (loginEl) return;
 	var user = E('input', { 'type': 'text', 'name': 'username', 'autocomplete': 'username', 'autocapitalize': 'off', 'spellcheck': 'false', 'value': sget(K_USER) || 'root', 'required': '' });
 	var pass = E('input', { 'type': 'password', 'name': 'password', 'autocomplete': 'current-password', 'placeholder': '••••••••' });
-	var eye = E('button', { 'type': 'button', 'class': 'zmw-eye', 'tabindex': '-1', 'aria-label': 'Показать пароль' }, [ icon('eye') ]);
+	var eye = E('button', { 'type': 'button', 'class': 'zmw-eye', 'aria-label': 'Показать пароль' }, [ icon('eye') ]);
 	eye.addEventListener('click', function () {
 		var show = pass.type === 'password';
 		pass.type = show ? 'text' : 'password';
+		eye.setAttribute('aria-label', show ? 'Скрыть пароль' : 'Показать пароль');
 		eye.innerHTML = ''; eye.appendChild(icon(show ? 'eyeOff' : 'eye'));
 		pass.focus();
 	});
 	var remember = E('input', { 'type': 'checkbox', 'checked': '' });
-	var errEl = E('div', { 'class': 'zmw-login-msg' + (note ? ' zmw-show zmw-' + (noteKind || 'info') : '') }, [ note || '' ]);
+	var errEl = E('div', { 'role': 'status', 'aria-live': 'polite', 'class': 'zmw-login-msg' + (note ? ' zmw-show zmw-' + (noteKind || 'info') : '') }, [ note || '' ]);
 	var btn = E('button', { 'type': 'submit', 'class': 'zmw-btn-primary' }, [ E('span', {}, [ 'Войти' ]), icon('arrow') ]);
 
 	var mxRain = E('canvas', { 'class': 'zmw-mx-rain', 'aria-hidden': 'true' });
@@ -78083,6 +80318,7 @@ function showLogin(note, noteKind) {
 			if (acl && !acl['zapret-manager'] && !acl['*']) { fail('У пользователя нет доступа к Zapret Manager'); return; }
 			return ubus('zapret-manager', 'status', {}, s).then(function (st) {
 				if (st[0] === 3 || st[0] === 4) { fail('rpcd-плагин zapret-manager не найден — переустановите панель'); return; }
+				if (st[0] !== 0) { fail('Не удалось подтвердить доступ к панели (ubus: ' + st[0] + ')'); return; }
 				sid = s;
 				L.env.sessionid = s;
 				sset(K_SID, s, remember.checked);
@@ -79624,6 +81860,10 @@ html[data-theme="dark"] #zmw-view .zm-tile.zm-active::before { color: #a594ff; }
 #zmw-view .zm-log-msg-error { color: #fb7185; }
 #zmw-view .zm-log-msg-warn { color: #fdba74; }
 #zmw-view .zm-log-code { color: #94a3b8; }
+#zmw-view .zm-log-fin { white-space: pre-wrap; }
+#zmw-view .zm-log-fin-arrow { color: #67e8f9; }
+#zmw-view .zm-log-fin-text { color: #fcd34d; }
+#zmw-view .zm-log-fin-sub { color: #94a3b8; white-space: pre-wrap; }
 
 #zmw-view .zm-config-editor {
 	background: var(--console); color: #e2e8f0;
