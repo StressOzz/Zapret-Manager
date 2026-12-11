@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.107
+# Version: 5.108
 ZM_VERSION_EOF
 set -e
 
@@ -148,6 +148,7 @@ if [ -n "$_zmi_uim" ]; then
 fi
 sed "s/@ZM_VERSION@/$ZM_NEW_VER/" > "$_zmi_st/backend.sh" << 'ZM_INSTALLER_EOF'
 #!/bin/sh
+# ZM-PATCH steerfix 5.106 — страница Steer: метка установки, список подписки, скорость
 umask 022
 ZSKIP_FILE="/opt/zapret-manager-luci/zapret_vpn_skip"
 ZSKIP_NFT="/usr/share/nftables.d/ruleset-post/90-zm-zskip.nft"
@@ -6579,13 +6580,20 @@ _stl_ver_ok() {
 }
 
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
-stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
+stl_version() {
+	local c="${JOBS_DIR:-/tmp}/steer.ver" b v
+	b="$(command -v steer 2>/dev/null)"
+	if [ -n "$b" ] && [ -s "$c" ] && [ ! "$b" -nt "$c" ]; then sed -n '2p' "$c"; return 0; fi
+	v="$(steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
+	[ -n "$b" ] && [ -n "$v" ] && { mkdir -p "${c%/*}" 2>/dev/null; printf '%s\n%s\n' "$b" "$v" > "$c" 2>/dev/null; }
+	printf '%s\n' "$v"
+}
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b s
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
 	if [ -s "$d/plugin.json" ]; then
-		s="$(_stl_t 15 steer plugin status "$1" --json 2>/dev/null)"
+		s="$(_stl_t 4 steer plugin status "$1" --json 2>/dev/null)"
 		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:[[:space:]]*"enabled"'; then return 0; fi
 		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:'; then return 1; fi
 		return 0
@@ -6956,7 +6964,16 @@ _st_phase() { printf '%s\n' "$1" > "$ST_PHASE_FILE"; }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
 _st_running() { _job_alive steer; }
-_st_installed() { stl_present && { _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; }; }
+_st_installed() {
+	stl_present || return 1
+	if _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; then
+		return 0
+	fi
+	# Ядро есть, а метки владения нет: установка извне или чистка /etc/zm-steer.
+	# Раньше из-за этого страница Steer показывала «не установлен».
+	_st_own "engine" 2>/dev/null
+	return 0
+}
 _st_warp_on() {
 	if _st_warp_ext; then [ "$(uci -q get "network.$ST_WARP_IF.proto")" = amneziawg ]; else _st_owns "net $ST_WARP_IF" && [ -s "$ST_WARP_CONF" ]; fi
 }
@@ -35240,6 +35257,7 @@ do_steer_dnsopt() {
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/steer2.sh" << 'ZM_INSTALLER_EOF'
+# ZM-PATCH steerfix 5.106 — список серверов без привязки к ext
 do_steer_onfail() {
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
@@ -37857,7 +37875,7 @@ steer_sub_status() {
 			expire="$(sed -n 's/^expire=//p' "$ST_SUB_INFO" | head -n1)"
 		fi
 		mt="$(date -r "$ST_SUB" +%s 2>/dev/null)"
-		if [ "$ext" = true ] && t="$(_st_nodes)"; then
+		if t="$(_st_nodes)"; then
 			list="$(_st_nodes_json "$t")"
 			hidden="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ',' | sed 's/,$//')"
 			stubs="$(_st_stub_ids "$t" | tr '\n' ',' | sed 's/,$//')"
@@ -53756,6 +53774,7 @@ chmod 0644 '/www/luci-static/resources/view/zapret-manager/tailscale.js'
 
 
 cat > '/www/luci-static/resources/view/zapret-manager/steer.js' << 'ZM_INSTALLER_EOF'
+// ZM-PATCH steerfix 5.106 — отложенная перерисовка и лимит узлов
 'use strict';
 'require view';
 'require zapret-manager.common as zm';
@@ -56280,7 +56299,7 @@ return view.extend({
 				subErr = !!(res && res.error);
 				if (probeAfterLoad && res && !res.error) {
 					probeAfterLoad = false;
-					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(); }, 300);
+					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(24); }, 300);
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
@@ -56470,8 +56489,10 @@ return view.extend({
 		}
 		var autoPick = mkNoAuto();
 
-		function probeAll() {
+		function probeAll(limitMax) {
+			limitMax = typeof limitMax === 'number' && limitMax > 0 ? limitMax : 0;
 			var hm = subHidden(), nodes = subNodesAll().filter(function(n) { return !hm[n.index]; });
+			if (limitMax > 0) nodes = nodes.slice(0, limitMax);
 			if (probing || !nodes.length) return;
 			probing = true; probeDone = 0; probeTotal = nodes.length; lat = {};
 			nodes.forEach(function(n) { lat[n.index] = { busy: true }; });
@@ -56490,7 +56511,7 @@ return view.extend({
 					else if (tcp > 0 && r) lat[i] = { ok: false, blocked: true, tcp: tcp, why: r.why || '' };
 					else if (tcp > 0) lat[i] = { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' + (res && res.error ? ': ' + res.error : '') };
 					else lat[i] = r ? { ok: false, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why } : { ok: false, why: (res && res.error) || '' };
-				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSub(); });
+				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSubSoon(); });
 			}
 			function nextChunk() {
 				if (!chunks.length || g !== secGen) return Promise.resolve();
@@ -56507,7 +56528,7 @@ return view.extend({
 					});
 				}).catch(function() { if (g === secGen) part.forEach(function(i) { lat[i] = { ok: false }; probeDone++; }); }).then(function() {
 					if (g !== secGen) return;
-					renderSub();
+					renderSubSoon();
 					return nextChunk();
 				});
 			}
@@ -56537,6 +56558,11 @@ return view.extend({
 			if (data.blocker || !data.installed) return false;
 			if (!isMain()) return (secObj(secCur) || {}).kind === 'vpn';
 			return mainKind() === 'vpn';
+		}
+		var subPaintT = null;
+		function renderSubSoon() {
+			if (subPaintT) return;
+			subPaintT = setTimeout(function() { subPaintT = null; renderSub(); }, 120);
 		}
 		function renderSub() {
 			subCard.innerHTML = '';
@@ -63098,7 +63124,6 @@ function z2StratCard(view) {
 			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
 			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
 			var ulBox = E('div', {});
-			var wsBox = E('div', { 'style': 'margin:0 0 8px' });
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
@@ -63133,34 +63158,6 @@ function z2StratCard(view) {
 					'применится вместе с заменой: list hostlist «list_hosts_user» только в Domain_TLS, в других блоках его не будет',
 					function() { if (!busy) { ulOn = !ulOn; drawUl(); refreshB(); } }, busy));
 			}
-
-			// Мастер-выключатель профиля YouTube WS. Меняет только GooglevideoWS:
-			// остальные стратегии не трогаются, выбранный режим остаётся в конфиге.
-			function drawWs() {
-				wsBox.innerHTML = '';
-				var on = cur.ws_on !== false;
-				wsBox.appendChild(zm.swRow(on, 'Профиль YouTube WS',
-					'GooglevideoWS для googlevideo.com: wssize + disorder. Выключение не трогает остальные стратегии и переживает «Заменить».',
-					function() { wsFlip(!on); }, busy));
-			}
-
-			function wsFlip(on) {
-				if (busy) return;
-				lock(true);
-				say(on ? 'Включаем YouTube WS…' : 'Выключаем YouTube WS…');
-				zm.wsToggle(on ? '1' : '0').then(function(res) {
-					if (!res || res.error) { lock(false); say((res && res.error) || 'Роутер не ответил', true); drawWs(); return; }
-					cur.ws_on = !!res.on;
-					lock(false);
-					drawCur();
-					say('');
-					zm.toast(on
-						? (res.live === false ? 'YouTube WS включён, но в nfqws2 профиль не виден — смотрите журнал' : 'YouTube WS включён')
-						: 'YouTube WS выключен',
-						(on && res.live === false) ? 'warning' : 'info');
-				}).catch(function(e) { lock(false); say(why(e), true); drawWs(); });
-			}
-
 
 			function say(t, bad) {
 				note.textContent = t || "";
@@ -63230,7 +63227,6 @@ function z2StratCard(view) {
 				tcpWrap.style.opacity = dim;
 				udpWrap.style.opacity = dim;
 				drawUl();
-				drawWs();
 				refreshB();
 			}
 
@@ -63271,7 +63267,6 @@ function z2StratCard(view) {
 				}
 				if (cur.game) rows.push(["Фейк game", curFace(cur.game)]);
 				if (cur.discord) rows.push(["Фейк discord", curFace(cur.discord)]);
-				if (cur.ws_on === false) rows.push(["YouTube WS", "выключен мастер-выключателем"]);
 				else if (cur.ytws) rows.push(["YouTube WS", String(YT[cur.ytws] || cur.ytws).replace(/^включён:\s*/, "")]);
 				if (cur.blocks) rows.push(["Блоков в конфиге", String(cur.blocks)]);
 				// Конфиг подменили после установки — показываем, что ставилось, но не выдаём за текущее
@@ -63359,8 +63354,7 @@ function z2StratCard(view) {
 						name: c.name || '', live: !!c.live, first: res.now || '',
 						origin: c.origin || '', fp: c.fp || '', at: c.at || 0, was: c.was || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
-						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '',
-						ws_on: res.ws_on !== false
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || ''
 					};
 					drawCur();
 					say('');
@@ -63417,7 +63411,7 @@ function z2StratCard(view) {
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
 					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
-					blocks: res.installed != null ? res.installed : '', ws_on: cur.ws_on !== false
+					blocks: res.installed != null ? res.installed : ''
 				};
 				drawCur();
 				zm.toast(res.running === false
@@ -63516,7 +63510,6 @@ function z2StratCard(view) {
 					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
 					ytSel
 				]),
-				wsBox,
 				ulBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
 				note,
