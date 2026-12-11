@@ -5526,13 +5526,13 @@ mixomo_status() {
 		esac
 	fi
 
-	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_needed":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","api_open":%s,"parallel":%s,"warp_configured":%s,"mt_all_interface":"%s"}\n' \
+	printf '{"mihomo":"%s","mihomo_running":%s,"mihomo_version":"%s","mihomo_latest":"%s","magitrickle":"%s","magitrickle_running":%s,"magitrickle_version":"%s","magitrickle_latest":"%s","hev":"%s","hev_running":%s,"hev_needed":%s,"hev_version":"%s","lan_ip":"%s","subscription":%s,"magitrickle_list":"%s","autorestart":"%s","ui_panel":"%s","forkozz":%s,"fk_name":"%s","bytetube":%s,"exclude":"%s","mt_all":%s,"api_port":%s,"api_secret":"%s","parallel":%s,"warp_configured":%s,"mt_all_interface":"%s"}\n' \
 		"$mihomo" "$mihomo_running" "$(esc "$mihomo_ver")" "$(esc "$mihomo_latest")" \
 		"$magitrickle" "$magitrickle_running" "$(esc "$mt_ver")" "$(esc "$mt_latest")" \
 		"$hev" "$hev_running" "$hev_needed" "$(esc "$hev_ver")" \
 		"$(esc "$lan_ip")" "$subscription" "$mt_list" "$(esc "$autorestart")" "$(esc "$ui_panel")" \
 		"$(_fk_installed && echo true || echo false)" "$(_fk_name)" "$(_bt_installed && echo true || echo false)" "$(esc "$(cat "$MIXOMO_EXCL" 2>/dev/null)")" \
-		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" "$([ -f "$MX_OPEN" ] && echo true || echo false)" \
+		"$(_mt_all_on && echo true || echo false)" "$(_mx_api_port)" "$(esc "$(_mx_secret_get)")" \
 		"$(_mx_is_dual && echo true || echo false)" "$(_mx_warp_configured && echo true || echo false)" "$(_mt_all_on interface)"
 }
 
@@ -5563,7 +5563,9 @@ _mx_secret_get() {
 	case "$sec" in
 		\"*) sec="${sec#\"}"; sec="${sec%%\"*}" ;;
 		\'*) sec="${sec#\'}"; sec="${sec%%\'*}" ;;
-		*) sec="$(printf '%s' "$sec" | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//')" ;;
+		*)
+			sec="$(printf '%s' "$sec" | sed 's/[[:space:]][[:space:]]*#.*$//; s/[[:space:]]*$//')"
+			case "$sec" in \#*|null|Null|NULL|'~') sec="" ;; esac ;;
 	esac
 	printf '%s' "$sec"
 }
@@ -5574,7 +5576,6 @@ _mx_api_port() {
 	case "$port" in ''|*[!0-9]*) port=9090 ;; esac
 	echo "$port"
 }
-MX_OPEN="$ZM_STATE_DIR/mx.open"
 _mx_api() {
 	local ec host port sec
 	ec="$(sed -n 's/^external-controller:[[:space:]]*//p' "$MIHOMO_CONF" 2>/dev/null | head -n1 | sed 's/[[:space:]]*#.*$//; s/^["'\'']//; s/["'\''][[:space:]]*$//; s/[[:space:]]*$//')"
@@ -27798,7 +27799,7 @@ _mx_layout_restore() {
 }
 
 _mx_layout_apply() {
-	[ -s "$dir/config" ] &&
+	_mx_prepare_access "$dir/config" &&
 		GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$dir/config" >/dev/null 2>&1 &&
 		cmp -s "$dir/original" "$MIHOMO_CONF" || return 1
 	local exit_name="${1:-}" changed=0
@@ -27966,8 +27967,8 @@ _mx_install() {
 			return 1
 		}
 	fi
-	_mx_secret_ensure && echo "==> Панель и API Mihomo закрыты паролем — панель открывается кнопкой на вкладке Mixomo"
-	mkdir -p "$ZM_STATE_DIR" 2>/dev/null; : > "$ZM_STATE_DIR/mx.secret"
+	_mx_prepare_access "$MIHOMO_CONF" || { echo "ОШИБКА: не удалось задать пароль панели Mihomo"; return 1; }
+	rm -f "$ZM_STATE_DIR/mx.open" "$ZM_STATE_DIR/mx.secret"
 
 	echo "==> Создаём службу mihomo"
 	printf '%s\n' '#!/bin/sh /etc/rc.common' 'START=99' 'USE_PROCD=1' '' \
@@ -28234,7 +28235,7 @@ _mx_remove() {
 
 	_zm_cron_drop 'mihomo|magitrickle' "Mixomo"
 	_zm_wipe /tmp/metacubexd /tmp/metacubexd.tgz /tmp/zashboard /tmp/zashboard.zip /etc/config/magitrickle-opkg || rc=1
-	rm -f "$MX_OPEN" "$ZM_STATE_DIR/mx.secret"
+	rm -f "$ZM_STATE_DIR/mx.open" "$ZM_STATE_DIR/mx.secret"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	_zm_after_remove "Mixomo"
 	_zm_rm_done "$rc" "Mixomo"
@@ -28254,8 +28255,6 @@ mixomo_action() {
 			fi
 			job_start mixomo_install do_mixomo_install ;;
 		remove)  job_start mixomo_remove do_mixomo_remove ;;
-		api_open) _mx_access open ;;
-		api_secret) _mx_access secret ;;
 		start)
 			[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
 			/etc/init.d/mihomo start >/dev/null 2>&1
@@ -28290,8 +28289,14 @@ mixomo_config_set() {
 		_mx_layout_edit _mx_layout_config_set "$content"
 		return
 	fi
-	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
-	printf '%s' "$content" > "$MIHOMO_CONF"
+	local tmp
+	tmp="$(mktemp "$MIHOMO_CONF.edit.XXXXXX")" || return 1
+	printf '%s' "$content" > "$tmp" && _mx_prepare_access "$tmp" &&
+		cp -p "$MIHOMO_CONF" "$MIHOMO_CONF.bak" && mv -f "$tmp" "$MIHOMO_CONF" || {
+		rm -f "$tmp"
+		echo '{"error":"не удалось сохранить конфигурацию Mihomo с паролем панели"}'
+		return 1
+	}
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
 	/etc/init.d/mihomo restart >/dev/null 2>&1
 	sleep 1
@@ -28356,108 +28361,62 @@ _mx_filter_val() {
 	}'
 }
 
-_mx_secret_clear() {
-	local f="${1:-$MIHOMO_CONF}" t
-	[ -s "$f" ] || return 1
-	[ -n "$(_mx_secret_get "$f")" ] || return 1
-	t="$f.zmsec.$$"
-	awk '/^secret:/ { print "secret: \"\""; next } { print }' "$f" > "$t"
-	if [ -s "$t" ] && [ -z "$(_mx_secret_get "$t")" ]; then cat "$t" > "$f"; chmod 600 "$f" 2>/dev/null; rm -f "$t"; return 0; fi
-	rm -f "$t"
-	return 1
-}
-
-_mx_access() {
-	local r
-	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
-	mkdir -p "$ZM_STATE_DIR"
-	if _mx_is_dual; then
-		_mx_layout_edit _mx_layout_access "$1"
-		return
-	fi
-	if [ "$1" = open ]; then
-		: > "$MX_OPEN"
-		_mx_secret_clear && r=1
-		[ -z "$(_mx_secret_get)" ] || { rm -f "$MX_OPEN"; echo '{"error":"не удалось убрать пароль из конфигурации Mihomo"}'; return 1; }
-	else
-		rm -f "$MX_OPEN"
-		_mx_secret_ensure && r=1
-		[ -n "$(_mx_secret_get)" ] || { echo '{"error":"не удалось задать пароль в конфигурации Mihomo"}'; return 1; }
-	fi
-	if [ -n "$r" ] && pidof mihomo >/dev/null 2>&1; then
-		/etc/init.d/mihomo restart >/dev/null 2>&1
-		logger -t zapret-manager "Mixomo: панель Mihomo $([ "$1" = open ] && echo "открыта без пароля для домашней сети" || echo "закрыта паролем")"
-	fi
-	mixomo_status
-}
-
-_mx_layout_access() {
-	local endpoint
-	if [ "$1" = open ]; then
-		if grep -qE '^external-controller-(tls|unix|pipe):' "$dir/original"; then
-			echo '{"error":"Для доступа без пароля оставьте в профиле один локальный контроллер Mihomo."}'
-			return 1
-		fi
-		endpoint="$(_mx_controller_default)"
-		endpoint="${endpoint%:*}:$(_mx_api_port)"
-		awk -v endpoint="$endpoint" '
-			/^external-controller:/ {count++; print "external-controller: " endpoint; next}
-			{print} END {exit count != 1}' "$dir/original" > "$dir/config" || return 1
-		_mx_secret_clear "$dir/config" || :
-		[ -z "$(_mx_secret_get "$dir/config")" ] || return 1
-	else
-		cp -p "$dir/original" "$dir/config" || return 1
-		_mx_secret_ensure "$dir/config" required || :
-		[ -n "$(_mx_secret_get "$dir/config")" ] || return 1
-	fi
-	_mx_layout_apply || { echo '{"error":"Не удалось применить режим доступа к Mihomo."}'; return 1; }
-	if [ "$1" = open ]; then
-		: > "$MX_OPEN" || { _mx_layout_restore; return 1; }
-	else
-		rm -f "$MX_OPEN" || { _mx_layout_restore; return 1; }
-	fi
-	mixomo_status
-}
-
-_mx_secret_ensure() {
-	local f="${1:-$MIHOMO_CONF}" sec t
-	[ -s "$f" ] || return 1
-	if [ -f "$MX_OPEN" ] && [ "${2:-}" != required ]; then _mx_secret_clear "$f"; return 1; fi
-	grep -q '^external-controller:' "$f" || return 1
-	[ -n "$(_mx_secret_get "$f")" ] && return 1
-	sec="$(head -c 512 /dev/urandom 2>/dev/null | tr -dc 'A-HJ-NP-Za-km-z2-9' | head -c 24)"
-	[ "${#sec}" -ge 16 ] || return 1
-	t="$f.zmsec.$$"
-	if grep -q '^secret:' "$f"; then
-		awk -v S="$sec" '!d && /^secret:/ { print "secret: " S; d = 1; next } { print }' "$f" > "$t"
-	else
-		awk -v S="$sec" '{ print } !d && /^external-controller:/ { print "secret: " S; d = 1 }' "$f" > "$t"
-	fi
-	if [ -s "$t" ] && grep -q "^secret: $sec\$" "$t"; then cat "$t" > "$f"; chmod 600 "$f" 2>/dev/null; rm -f "$t"; return 0; fi
-	rm -f "$t"
-	return 1
+_mx_has_controller() {
+	grep -qE '^external-controller(-tls)?:' "$1"
 }
 
 _mx_prepare_access() {
-	_mx_secret_ensure "$1" || :
-	if [ -f "$MX_OPEN" ]; then
-		[ -z "$(_mx_secret_get "$1")" ]
-	else
-		[ -n "$(_mx_secret_get "$1")" ]
+	local f="$1" sec t
+	[ -s "$f" ] || return 1
+	_mx_has_controller "$f" || return 0
+	[ -z "$(_mx_secret_get "$f")" ] || return 0
+	sec="$(head -c 512 /dev/urandom 2>/dev/null | LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9' | head -c 24)"
+	[ "${#sec}" -ge 16 ] || return 1
+	t="$(mktemp "$f.zmsec.XXXXXX")" || return 1
+	if awk -v secret="$sec" '
+		FNR == NR { if (/^secret:/) present=1; next }
+		/^secret:/ { print "secret: " secret; next }
+		{ print }
+		!present && !added && /^external-controller(-tls)?:/ {
+			print "secret: " secret
+			added=1
+		}' "$f" "$f" > "$t" && [ "$(_mx_secret_get "$t")" = "$sec" ] && mv -f "$t" "$f"; then
+		return 0
 	fi
+	rm -f "$t"
+	return 1
 }
 
 mixomo_secure() {
-	local done="$ZM_STATE_DIR/mx.secret" r=false
-	[ -f "$done" ] && { echo '{"ok":true,"changed":false}'; return 0; }
-	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] || { echo '{"ok":true,"changed":false}'; return 0; }
-	if _mx_secret_ensure; then
-		r=true
-		pidof mihomo >/dev/null 2>&1 && /etc/init.d/mihomo restart >/dev/null 2>&1
-		logger -t zapret-manager "Mixomo: панель и API Mihomo закрыты паролем — открывайте панель кнопкой на вкладке Mixomo"
+	[ -x "$MIHOMO_BIN" ] && [ -s "$MIHOMO_CONF" ] && _mx_has_controller "$MIHOMO_CONF" ||
+		{ echo '{"ok":true,"changed":false}'; return 0; }
+	_mx_with_lock _mx_secure
+}
+
+_mx_secure() {
+	local changed=false
+	if [ -z "$(_mx_secret_get)" ]; then
+		_mx_layout_session _mx_secure_profile || {
+			echo '{"error":"Не удалось включить пароль панели Mihomo"}'
+			return 1
+		}
+		changed=true
 	fi
-	mkdir -p "$ZM_STATE_DIR" 2>/dev/null; : > "$done"
-	printf '{"ok":true,"changed":%s}\n' "$r"
+	rm -f "$ZM_STATE_DIR/mx.open" "$ZM_STATE_DIR/mx.secret"
+	printf '{"ok":true,"changed":%s}\n' "$changed"
+}
+
+_mx_secure_profile() {
+	cp -p "$dir/original" "$dir/config" && _mx_prepare_access "$dir/config" &&
+		GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$dir/config" >/dev/null 2>&1 &&
+		cmp -s "$dir/original" "$MIHOMO_CONF" && mv -f "$dir/config" "$MIHOMO_CONF" || return 1
+	pidof mihomo >/dev/null 2>&1 || return 0
+	if /etc/init.d/mihomo restart >/dev/null 2>&1; then
+		sleep 1
+		pidof mihomo >/dev/null 2>&1 && return 0
+	fi
+	mv -f "$dir/original" "$MIHOMO_CONF" && /etc/init.d/mihomo restart >/dev/null 2>&1
+	return 1
 }
 
 _mx_filter_apply() {
@@ -28619,7 +28578,8 @@ mixomo_subscription_clear() {
 		_mx_sub_strip "$MIHOMO_CONF" > "$tmp" && [ -s "$tmp" ] || { rm -f "$tmp"; echo '{"error":"не получилось разобрать конфигурацию — уберите подписку вручную в редакторе конфигурации"}'; return 1; }
 		how=removed
 	fi
-	if [ -x "$MIHOMO_BIN" ] && ! GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$tmp" >/dev/null 2>&1; then
+	if ! _mx_prepare_access "$tmp" ||
+		{ [ -x "$MIHOMO_BIN" ] && ! GOMEMLIMIT="$(_zm_gml)" "$MIHOMO_BIN" -t -d "$MIHOMO_DIR" -f "$tmp" >/dev/null 2>&1; }; then
 		rm -f "$tmp"
 		echo '{"error":"без подписки конфигурация не проходит проверку Mihomo — ничего не меняли. Уберите подписку вручную в редакторе конфигурации"}'
 		return 1
@@ -28817,7 +28777,11 @@ mixomo_subscription_set() {
 		printf '%s\n' 'proxy-providers:'
 		_mx_provider "$sub_url"
 	} > "$MIHOMO_CONF"
-	_mx_secret_ensure || :
+	_mx_prepare_access "$MIHOMO_CONF" || {
+		cp -p "$MIHOMO_CONF.bak" "$MIHOMO_CONF" 2>/dev/null && /etc/init.d/mihomo start >/dev/null 2>&1
+		echo '{"error":"не удалось задать пароль панели Mihomo"}'
+		return 1
+	}
 	rm -f "$MIHOMO_DIR/.zm_filter_user" "$MIHOMO_DIR/.zm_filter_line"
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
 	/etc/init.d/mihomo restart >/dev/null 2>&1
@@ -28982,7 +28946,7 @@ do_mixomo_warp_integrate() {
 		return 1
 	fi
 	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
-	_mx_secret_ensure "$tmp" || :
+	_mx_prepare_access "$tmp" || { rm -f "$tmp"; echo "ОШИБКА: не удалось задать пароль панели Mihomo"; return 1; }
 	chmod 600 "$tmp"
 	mv -f "$tmp" "$MIHOMO_CONF"
 	rm -f "$MIXOMO_SUB_PREV"
@@ -59649,14 +59613,14 @@ return view.extend({
 					'class': hasUpdate ? 'cbi-button cbi-button-positive' : 'cbi-button',
 					'click': function() { doAction('update'); }
 				}, hasUpdate ? 'Обновить (есть новые версии)' : 'Переустановить/обновить'));
-				if (d.mihomo_running) {
+				if (d.mihomo_running && d.api_secret) {
 					var mxHost = window.location.hostname, mxPort = +d.api_port || 9090, mxHostQ = /:/.test(mxHost) && mxHost.charAt(0) !== '[' ? '[' + mxHost + ']' : mxHost;
-					var mxUrl = 'http://' + mxHostQ + ':' + mxPort + '/ui/' + (d.api_secret ? '#/setup?hostname=' + encodeURIComponent(mxHost) + '&port=' + mxPort + '&secret=' + encodeURIComponent(d.api_secret) : '');
+					var mxUrl = 'http://' + mxHostQ + ':' + mxPort + '/ui/#/setup?hostname=' + encodeURIComponent(mxHost) + '&port=' + mxPort + '&secret=' + encodeURIComponent(d.api_secret);
 					actions.push(E('a', {
 						'class': 'cbi-button',
 						'href': mxUrl,
 						'target': '_blank', 'rel': 'noreferrer',
-						'title': d.api_secret ? 'Панель закрыта паролем — эта кнопка открывает её уже с ним' : ''
+						'title': 'Панель закрыта паролем — эта кнопка открывает её уже с ним'
 					}, 'Войти в панель Mihomo'));
 				}
 			} else {
@@ -59698,9 +59662,7 @@ return view.extend({
 		}
 
 		var uiBusy = false;
-		var panelD = null;
 		function renderPanel(d) {
-			panelD = d;
 			panelCard.innerHTML = '';
 			panelCard.appendChild(E('h3', {}, 'Веб-панель Mihomo'));
 			panelCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Собственный веб-интерфейс Mihomo (статистика, выбор прокси вручную). По умолчанию ставится MetaCubeXD.'));
@@ -59722,39 +59684,19 @@ return view.extend({
 					'click': function() { doUi('metacubexd'); }
 				}, 'MetaCubeXD')
 			]));
-			var open = !d.api_secret, port = +d.api_port || 9090, host = d.lan_ip || window.location.hostname;
+			if (!d.api_secret) return;
+			var port = +d.api_port || 9090, host = d.lan_ip || window.location.hostname;
 			var addr = 'http://' + (/:/.test(host) && host.charAt(0) !== '[' ? '[' + host + ']' : host) + ':' + port;
-			var seg = E('div', { 'class': 'zm-seg' + (accBusy ? ' zm-seg-busy' : ''), 'role': 'radiogroup', 'aria-label': 'Доступ к панели Mihomo' });
-			[ [ false, 'С паролем' ], [ true, 'Без пароля' ] ].forEach(function(o) {
-				var on = open === o[0], pick = function() { if (!on) setAccess(o[0]); };
-				seg.appendChild(E('div', { 'class': 'zm-seg-item' + (on ? ' zm-active' : ''), 'role': 'radio', 'tabindex': '0', 'aria-checked': on ? 'true' : 'false', 'click': pick,
-					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } } }, o[1]));
-			});
-			panelCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Доступ к панели'));
-			panelCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Вход'), seg ]));
+			panelCard.appendChild(E('div', { 'class': 'zm-row' }, [
+				E('span', { 'class': 'zm-label' }, 'Вход'), E('span', {}, 'С паролем')
+			]));
 			panelCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Адрес'),
 				E('span', { 'class': 'zm-mx-acc' }, [ E('a', { 'href': addr + '/ui/', 'target': '_blank', 'rel': 'noreferrer' }, addr + '/ui'),
 					E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { zm.copyText(addr, 'Адрес скопирован'); } }, 'Скопировать') ]) ]));
-			if (!open) panelCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Пароль (Секрет)'),
+			panelCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Пароль (Секрет)'),
 				E('span', { 'class': 'zm-mx-acc' }, [ zm.secret(d.api_secret),
 					E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { zm.copyText(d.api_secret, 'Пароль скопирован'); } }, 'Скопировать') ]) ]));
-			panelCard.appendChild(E('p', { 'class': 'zm-hint' }, open
-				? 'Панель открывается с любого устройства домашней сети по адресу выше — пароль не нужен. Из интернета её не видно, пока порт ' + port + ' не открыт на WAN.'
-				: 'Кнопка «Войти в панель Mihomo» подставляет пароль сама. С другого устройства откройте адрес выше и введите в поле «Секрет» пароль — или выберите «Без пароля».'));
-		}
-
-		var accBusy = false;
-		function setAccess(open) {
-			if (accBusy || busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
-			accBusy = true;
-			if (panelD) renderPanel(panelD);
-			zm.toast(open ? 'Убираем пароль панели и перезапускаем Mihomo' : 'Ставим пароль на панель и перезапускаем Mihomo', 'warning');
-			zm.mixomoAction(open ? 'api_open' : 'api_secret').then(function(res) {
-				accBusy = false;
-				if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); refreshAll(); return; }
-				renderStatus(res); renderPanel(res);
-				zm.toast(open ? 'Панель Mihomo открыта для домашней сети без пароля' : 'Панель Mihomo закрыта паролем', 'info');
-			}).catch(function() { accBusy = false; zm.toast('Роутер не ответил', 'error'); refreshAll(); });
+			panelCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Кнопка «Войти в панель Mihomo» подставляет пароль автоматически. С другого устройства откройте адрес выше и введите пароль в поле «Секрет».'));
 		}
 
 		function doUi(which) {
@@ -84403,6 +84345,7 @@ fi
 
 case "$(/opt/zapret-manager-luci/backend.sh mixomo_secure 2>/dev/null || true)" in
 	*'"changed":true'*) _zmi_ok "Mixomo: панель и API Mihomo закрыты паролем — открывайте панель кнопкой на вкладке Mixomo" ;;
+	*'"error":'*) _zmi_warn "Mixomo: не удалось включить пароль панели Mihomo" ;;
 esac
 case "$(/opt/zapret-manager-luci/backend.sh mem_heal 2>/dev/null || true)" in
 	*'"patched":true,"low":true'*) _zmi_ok "Mixomo и TG WS Proxy: включён мягкий лимит памяти — роутеру с малым ОЗУ проще, сработает при их следующем запуске" ;;
