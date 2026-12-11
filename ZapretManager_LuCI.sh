@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.108
+# Version: 5.109
 ZM_VERSION_EOF
 set -e
 
@@ -148,7 +148,6 @@ if [ -n "$_zmi_uim" ]; then
 fi
 sed "s/@ZM_VERSION@/$ZM_NEW_VER/" > "$_zmi_st/backend.sh" << 'ZM_INSTALLER_EOF'
 #!/bin/sh
-# ZM-PATCH steerfix 5.106 — страница Steer: метка установки, список подписки, скорость
 umask 022
 ZSKIP_FILE="/opt/zapret-manager-luci/zapret_vpn_skip"
 ZSKIP_NFT="/usr/share/nftables.d/ruleset-post/90-zm-zskip.nft"
@@ -6580,24 +6579,15 @@ _stl_ver_ok() {
 }
 
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
-stl_version() {
-	local c="${JOBS_DIR:-/tmp}/steer.ver" b v
-	b="$(command -v steer 2>/dev/null)"
-	if [ -n "$b" ] && [ -s "$c" ] && [ ! "$b" -nt "$c" ]; then sed -n '2p' "$c"; return 0; fi
-	v="$(steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
-	[ -n "$b" ] && [ -n "$v" ] && { mkdir -p "${c%/*}" 2>/dev/null; printf '%s\n%s\n' "$b" "$v" > "$c" 2>/dev/null; }
-	printf '%s\n' "$v"
-}
+stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
-	local d="$STL_PLUG/$1" b s
+	local d="$STL_PLUG/$1" b
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	if [ -s "$d/plugin.json" ]; then
-		s="$(_stl_t 4 steer plugin status "$1" --json 2>/dev/null)"
-		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:[[:space:]]*"enabled"'; then return 0; fi
-		if printf '%s' "$s" | grep -q '"state"[[:space:]]*:'; then return 1; fi
-		return 0
-	fi
+	# Как в 5.105: наличия plugin.json достаточно. Проверка состояния через
+	# «steer plugin status» с таймаутом 15 с спавнила ядро до 9 раз за каждый
+	# запрос статуса — отсюда тормоза страницы и пустой список серверов.
+	[ -s "$d/plugin.json" ] && return 0
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
@@ -6964,16 +6954,7 @@ _st_phase() { printf '%s\n' "$1" > "$ST_PHASE_FILE"; }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
 _st_running() { _job_alive steer; }
-_st_installed() {
-	stl_present || return 1
-	if _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; then
-		return 0
-	fi
-	# Ядро есть, а метки владения нет: установка извне или чистка /etc/zm-steer.
-	# Раньше из-за этого страница Steer показывала «не установлен».
-	_st_own "engine" 2>/dev/null
-	return 0
-}
+_st_installed() { stl_present && { _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; }; }
 _st_warp_on() {
 	if _st_warp_ext; then [ "$(uci -q get "network.$ST_WARP_IF.proto")" = amneziawg ]; else _st_owns "net $ST_WARP_IF" && [ -s "$ST_WARP_CONF" ]; fi
 }
@@ -35257,7 +35238,6 @@ do_steer_dnsopt() {
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/steer2.sh" << 'ZM_INSTALLER_EOF'
-# ZM-PATCH steerfix 5.106 — список серверов без привязки к ext
 do_steer_onfail() {
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
@@ -37875,7 +37855,7 @@ steer_sub_status() {
 			expire="$(sed -n 's/^expire=//p' "$ST_SUB_INFO" | head -n1)"
 		fi
 		mt="$(date -r "$ST_SUB" +%s 2>/dev/null)"
-		if t="$(_st_nodes)"; then
+		if [ "$ext" = true ] && t="$(_st_nodes)"; then
 			list="$(_st_nodes_json "$t")"
 			hidden="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ',' | sed 's/,$//')"
 			stubs="$(_st_stub_ids "$t" | tr '\n' ',' | sed 's/,$//')"
@@ -53774,7 +53754,6 @@ chmod 0644 '/www/luci-static/resources/view/zapret-manager/tailscale.js'
 
 
 cat > '/www/luci-static/resources/view/zapret-manager/steer.js' << 'ZM_INSTALLER_EOF'
-// ZM-PATCH steerfix 5.106 — отложенная перерисовка и лимит узлов
 'use strict';
 'require view';
 'require zapret-manager.common as zm';
@@ -56299,7 +56278,7 @@ return view.extend({
 				subErr = !!(res && res.error);
 				if (probeAfterLoad && res && !res.error) {
 					probeAfterLoad = false;
-					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(24); }, 300);
+					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(); }, 300);
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
@@ -56489,10 +56468,8 @@ return view.extend({
 		}
 		var autoPick = mkNoAuto();
 
-		function probeAll(limitMax) {
-			limitMax = typeof limitMax === 'number' && limitMax > 0 ? limitMax : 0;
+		function probeAll() {
 			var hm = subHidden(), nodes = subNodesAll().filter(function(n) { return !hm[n.index]; });
-			if (limitMax > 0) nodes = nodes.slice(0, limitMax);
 			if (probing || !nodes.length) return;
 			probing = true; probeDone = 0; probeTotal = nodes.length; lat = {};
 			nodes.forEach(function(n) { lat[n.index] = { busy: true }; });
@@ -56511,7 +56488,7 @@ return view.extend({
 					else if (tcp > 0 && r) lat[i] = { ok: false, blocked: true, tcp: tcp, why: r.why || '' };
 					else if (tcp > 0) lat[i] = { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' + (res && res.error ? ': ' + res.error : '') };
 					else lat[i] = r ? { ok: false, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why } : { ok: false, why: (res && res.error) || '' };
-				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSubSoon(); });
+				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSub(); });
 			}
 			function nextChunk() {
 				if (!chunks.length || g !== secGen) return Promise.resolve();
@@ -56528,7 +56505,7 @@ return view.extend({
 					});
 				}).catch(function() { if (g === secGen) part.forEach(function(i) { lat[i] = { ok: false }; probeDone++; }); }).then(function() {
 					if (g !== secGen) return;
-					renderSubSoon();
+					renderSub();
 					return nextChunk();
 				});
 			}
@@ -56558,11 +56535,6 @@ return view.extend({
 			if (data.blocker || !data.installed) return false;
 			if (!isMain()) return (secObj(secCur) || {}).kind === 'vpn';
 			return mainKind() === 'vpn';
-		}
-		var subPaintT = null;
-		function renderSubSoon() {
-			if (subPaintT) return;
-			subPaintT = setTimeout(function() { subPaintT = null; renderSub(); }, 120);
 		}
 		function renderSub() {
 			subCard.innerHTML = '';
