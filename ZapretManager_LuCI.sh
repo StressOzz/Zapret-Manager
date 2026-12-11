@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.106
+# Version: 5.107
 ZM_VERSION_EOF
 set -e
 
