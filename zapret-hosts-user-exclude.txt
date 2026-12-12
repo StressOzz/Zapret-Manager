@@ -804,6 +804,7 @@ nstool.netease.com
 #################################### Xmey
 xmeye.org
 xmeye.net
+xiaozhi.me
 xmsecu.com
 jftechws.com
 xiongmaitech.com
