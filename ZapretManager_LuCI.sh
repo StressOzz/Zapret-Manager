@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.109
+# Version: 5.115
 ZM_VERSION_EOF
 set -e
 
@@ -608,12 +608,6 @@ _zm_fetch_one() {
 	return 1
 }
 _zm_size_txt() { local b="${1:-0}"; if [ "$b" -lt 1024 ]; then echo "$b Б"; elif [ "$b" -lt 1048576 ]; then echo "$(( (b + 512) / 1024 )) КБ"; else awk -v b="$b" 'BEGIN { printf "%.1f МБ\n", b / 1048576 }'; fi; }
-_zm_get() {
-	local nm="${3:-${1##*/}}"
-	if _zm_fetch "$1" "$2" "${4:-120}"; then echo "   ✓ $nm — $(_zm_size_txt "$ZM_FETCH_SIZE")"; return 0; fi
-	echo "   !! $nm — не скачался: $ZM_FETCH_ERR"
-	return 1
-}
 gh_mirrors() { _zm_ghp_load; [ "$ZM_GHP_MODE" = auto ] && echo $(_zm_ghp_order); return 0; }
 gh_net() {
 	_zm_ghp_load
@@ -1019,7 +1013,7 @@ monitor_snapshot() {
 	if [ -n "$4" ]; then printf ',"zram":[%s,%s,%s,%s]' "$1" "$2" "$3" "$4"; else printf ',"zram":null'; fi
 	printf ',"fan":%s' "${fan:-null}"
 	printf ',"freq":%s,"leases":%s,"temps":[%s],"htop":{"inst":%s,"ttyd":%s,"open":%s},%s}\n' \
-		"$((t / 1000))" "$(cat /tmp/dhcp.leases 2>/dev/null | grep -c .)" "$(_mon_temps)" \
+		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null)" "$(_mon_temps)" \
 		"$([ -x /usr/bin/htop ] && echo true || echo false)" "$([ -x /usr/bin/ttyd ] && echo true || echo false)" \
 		"$([ -s "$JOBS_DIR/htop.pid" ] && kill -0 "$(cat "$JOBS_DIR/htop.pid" 2>/dev/null)" 2>/dev/null && echo true || echo false)" "$(_mon_static)"
 }
@@ -1521,6 +1515,7 @@ _fk_hdr_patch() { _zmL forkozz && _fk_hdr_patch "$@"; }
 _fk_autogrp_watch() { _zmL forkozz && _fk_autogrp_watch "$@"; }
 _fk_autogrp_sync() { _zmL forkozz && _fk_autogrp_sync "$@"; }
 _fk_listsvia_patch() { _zmL forkozz && _fk_listsvia_patch "$@"; }
+_fk_plainlist_patch() { _zmL forkozz && _fk_plainlist_patch "$@"; }
 _fk_subvia_patch() { _zmL forkozz && _fk_subvia_patch "$@"; }
 _fk_reality_patch() { _zmL forkozz && _fk_reality_patch "$@"; }
 _fk_rsinit_patch() { _zmL forkozz && _fk_rsinit_patch "$@"; }
@@ -1649,7 +1644,7 @@ _zm_tmo() {
 	  if kill -0 "$p" 2>/dev/null; then kill "$p" 2>/dev/null; sleep 1; kill -9 "$p" 2>/dev/null; fi ) >/dev/null 2>&1 </dev/null &
 	w=$!
 	wait "$p" 2>/dev/null; rc=$?
-	wait "$w" 2>/dev/null
+	kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
 	case "$rc" in 137|143) rc=124 ;; esac
 	return $rc
 }
@@ -1824,6 +1819,19 @@ _zm_kill_tree() {
 _zm_pkg_unlock() {
 	pidof opkg >/dev/null 2>&1 || rm -f /var/lock/opkg.lock 2>/dev/null
 	return 0
+}
+
+_zm_pkg_lock_wait() {
+	local n="${1:-25}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if ! pidof opkg >/dev/null 2>&1; then
+			_zm_pkg_unlock
+			return 0
+		fi
+		sleep 1; i=$((i + 1))
+	done
+	_zm_pkg_unlock
+	return 1
 }
 
 _zm_dots() {
@@ -2187,7 +2195,6 @@ _zm_sess_restore() {
 	return 1
 }
 
-# Перезапуск rpcd с сохранением сессий: иначе панель и LuCI выбрасывают на форму входа.
 _zm_rpcd_restart_keep() {
 	local kept=0
 	_zm_sess_snapshot && kept=1
@@ -2666,74 +2673,14 @@ _z2_luci_path() {
 }
 
 _z2_arch() { awk -F\' '/DISTRIB_ARCH/ {print $2}' /etc/openwrt_release 2>/dev/null; }
-_z2_arch_ok() { case "$(_z2_arch)" in aarch64_*) return 0 ;; esac; return 1; }
 
-Z2_REPO_OLD="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"
-Z2_REPO_NEW="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"
 Z2_IDX_TTL=21600
 
-_z2_repo_url() { if [ "$PKG" = apk ]; then printf '%s\n' "$Z2_REPO_NEW"; else printf '%s\n' "$Z2_REPO_OLD"; fi; }
 
-_z2_idx_sane() {
-	[ -s "$1" ] || return 1
-	grep -qiE 'href="[^"]+\.(apk|ipk)"' "$1" 2>/dev/null || return 1
-	! grep -qiE '<title>[^<]*(40[0-9]|50[0-9]|not found|forbidden|error)' "$1" 2>/dev/null
-}
 
-_z2_index() {
-	local idx="$JOBS_DIR/z2.index" ts="$JOBS_DIR/z2.index.ts" now age=999999999
-	local any="$ZM_FETCH_ANY" rc=1
-	mkdir -p "$JOBS_DIR" 2>/dev/null
-	now="$(date +%s)"
-	[ -s "$ts" ] && age=$(( now - $(sed -n '1p' "$ts" 2>/dev/null || echo 0) ))
-	if [ -s "$idx" ] && [ "$age" -lt "$Z2_IDX_TTL" ] 2>/dev/null; then cat "$idx"; return 0; fi
-	ZM_FETCH_ANY=1
-	_zm_fetch "$(_z2_repo_url)" "$idx.zm" 20 && _z2_idx_sane "$idx.zm" && rc=0
-	ZM_FETCH_ANY="$any"
-	if [ "$rc" = 0 ]; then
-		mv -f "$idx.zm" "$idx" && printf '%s\n' "$now" > "$ts"
-		cat "$idx"; return 0
-	fi
-	rm -f "$idx.zm" 2>/dev/null
-	[ -s "$idx" ] && { cat "$idx"; return 0; }
-	return 1
-}
 
-_z2_name_ver() {
-	local n="$1" f="$2" k="$3" v
-	case "$k" in
-		apk) v="${n#"$f"-}"; v="${v%.apk}" ;;
-		*)   v="${n#"$f"_}"; v="${v%%_*}" ;;
-	esac
-	[ -n "$v" ] && printf '%s' "$v"
-}
 
-_z2_idx_pick() {
-	local f="$1" k="$2" all n v max="" best=""
-	case "$k" in
-		apk) all="$(sed -n "s/.*href=\"\($f-[0-9][^\"]*\.apk\)\".*/\1/p")" ;;
-		*)   all="$(sed -n "s/.*href=\"\($f_[0-9][^\"]*\.ipk\)\".*/\1/p")" ;;
-	esac
-	[ -n "$all" ] || return 0
-	while IFS= read -r n; do
-		[ -n "$n" ] || continue
-		v="$(_z2_name_ver "$n" "$f" "$k")"
-		[ -n "$v" ] || continue
-		if [ -z "$max" ] || _z2_newer "$max" "$v"; then max="$v"; best="$n"; fi
-	done <<ZMEOF
-$all
-ZMEOF
-	[ -n "$best" ] && printf '%s' "$best"
-	return 0
-}
 
-_z2_idx_ver() {
-	local f="$1" k n
-	case "$PKG" in apk) k=apk ;; *) k=ipk ;; esac
-	n="$(_z2_index 2>/dev/null | _z2_idx_pick "$f" "$k")"
-	[ -n "$n" ] && _z2_name_ver "$n" "$f" "$k"
-	return 0
-}
 
 _z2_vnum() {
 	printf '%s' "$1" | sed 's/^[[:space:]]*[vV]//' | awk -F'-r' '{
@@ -2762,7 +2709,8 @@ _z2_latest_cache() { [ -s "$ZM_STATE_DIR/z2.latest" ] && sed -n '1p' "$ZM_STATE_
 
 _z2_latest() {
 	local c="$ZM_STATE_DIR/z2.latest" v
-	v="$(_z2_idx_ver zapret2)"
+	v="$(_z2_gh_tag 2>/dev/null)"
+	v="${v#v}"
 	if [ -n "$v" ]; then
 		mkdir -p "$ZM_STATE_DIR" 2>/dev/null
 		printf '%s\n' "$v" > "$c.zm" 2>/dev/null && mv -f "$c.zm" "$c" 2>/dev/null
@@ -6516,15 +6464,16 @@ STL_INIT="${STL_INIT:-/etc/init.d/steer}"
 STL_SBIN="${STL_SBIN:-/usr/sbin}"
 STL_STATE="${STL_STATE:-/var/lib/steer}"
 STL_PLUG="${STL_PLUG:-/usr/lib/steer/plugins}"
+STL_PLUG_RETRY="$ST_DIR/plug.retry"
 STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
-# Минимум net1 берём из version.json (products.steer.net1_min), это запасное значение.
-# Выше того, что реально лежит в индексе плагинов, не пинить: net1 1.9.2 из 2.4.2 —
-# переиздание, индекс отдаёт 1.9.1, и запрос 1.9.2 гонял бы ensure на каждом прогоне.
-STL_NET1_VER="1.7.0"
-STL_NET1_CORE="2.3.0"
+# Версия net1, которую требует текущее стабильное ядро: 2.5.0 ставит net1 1.10.0
+# (ABI libs2p-net.so.1 = 1.9). Значения — только нижняя граница: релизный version.json
+# поля net1_min больше не публикует, поэтому запасной вариант здесь и работает.
+STL_NET1_VER="1.10.0"
+STL_NET1_CORE="2.5.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
 STL_INPLACE_CORE="2.3.0"
 STL_FO_NATIVE="2.3.0"
@@ -6584,22 +6533,54 @@ stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
-	# Как в 5.105: наличия plugin.json достаточно. Проверка состояния через
-	# «steer plugin status» с таймаутом 15 с спавнила ядро до 9 раз за каждый
-	# запрос статуса — отсюда тормоза страницы и пустой список серверов.
 	[ -s "$d/plugin.json" ] && return 0
 	[ -e "$d/MANIFEST" ] && return 0
 	for b in "$d/bin"/*; do [ -e "$b" ] && return 0; done
 	return 1
 }
+STL_STATE_J="$STL_ETC/plugins/state.json"
+_stl_off_load() {
+	[ -n "${_STL_OFF_SET:-}" ] && return 0
+	_STL_OFF_SET=1
+	_STL_OFF=" "
+	[ -s "$STL_STATE_J" ] || return 0
+	_STL_OFF=" $(LC_ALL=C awk '{
+		s = $0
+		while (match(s, /"[A-Za-z0-9_.-]+":\{[^{}]*\}/)) {
+			b = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+			if (b !~ /"state":"(disabled|failed)"/) continue
+			sub(/^"/, "", b); sub(/".*/, "", b)
+			printf "%s ", b
+		}
+	}' "$STL_STATE_J" 2>/dev/null) "
+	return 0
+}
+
+_stl_mod_on() {
+	_stl_mod_x "$1" || return 1
+	_stl_off_load
+	case "$_STL_OFF" in *" $1 "*) return 1 ;; esac
+	return 0
+}
+
+_stl_dep_ok() {
+	case "$1" in
+		vless|hysteria2|proxy|xsteer) _stl_mod_on net1 ;;
+		warpbox) _stl_mod_on net1 && _stl_mod_on awg ;;
+		*) return 0 ;;
+	esac
+}
+
 stl_has() {
 	stl_v2 || return 1
 	case "$1" in
-		vpn|vless) _stl_mod_x vless ;;
-		hy2|hysteria2) _stl_mod_x hysteria2 ;;
-		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_x proxy ;;
-		xsteer|obfs|warpbox|awg|tgws) _stl_mod_x "$1" ;;
-		net1) stl_v2 && ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_x net1 ;;
+		vpn|vless) _stl_mod_on vless && _stl_dep_ok vless ;;
+		hy2|hysteria2) _stl_mod_on hysteria2 && _stl_dep_ok hysteria2 ;;
+		proxy|trojan|shadowsocks|ss|socks|http|vmess) _stl_mod_on proxy && _stl_dep_ok proxy ;;
+		xsteer) _stl_mod_on xsteer && _stl_dep_ok xsteer ;;
+		warpbox) _stl_mod_on warpbox && _stl_dep_ok warpbox ;;
+		obfs|awg|tgws) _stl_mod_on "$1" ;;
+		net1) ! _st_ver_lt "$(stl_version)" "$STL_LIB_VER" && _stl_mod_on net1 ;;
 		*) return 1 ;;
 	esac
 }
@@ -6833,7 +6814,6 @@ BEGIN {
 				else if (cl == "идёт через обход") cl = "сервисы идут через обход блокировок"
 			}
 			if (v == "warn" && rest ~ / — группа .+ работает через /) {
-				# Steer 2.4.10: сохранить рабочий маршрут группы и причину от ядра.
 				sub(/^узел перестал отвечать/, "узел не отвечает", rest)
 			} else if (rest ~ /^узел перестал отвечать/) {
 				rest = "узел не отвечает"
@@ -6911,7 +6891,6 @@ stl_sub_fetch() {
 	fi
 	rm -f "$2"
 	STL_SUB_ERR="$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)"
-	# В ядре steer 2.1+ команды sub-fetch нет (она была только в 2.0.x) — качаем сами
 	if c="$(_zm_bin curl)"; then
 		_st_sub_curl "$c" "" "$1" "$2" "$3" && return 0
 	fi
@@ -9084,7 +9063,7 @@ _zm_plural() {
 FK_ZASH_MARK=".zm-zashboard"
 
 FK_REPO="yandexru45/netshift"
-FK_PIN="0.9.12"
+FK_PIN="0.9.13"
 FK_MARK="/usr/lib/netshift/zm-managed"
 FK_UC="/opt/zapret-manager-luci/netshift.uc"
 ZM_AG_JQ="/opt/zapret-manager-luci/autogrp.jq"
@@ -9102,6 +9081,7 @@ FK_DL_CHAIN="zm_dnsloop"
 FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
 /etc/init.d/netshift-naive /etc/rc.d/*netshift-naive /var/run/netshift* /var/lock/netshift* /tmp/netshift* /tmp/local-ruleset.json /tmp/local-ruleset.srs /tmp/sing-box-config.json /tmp/sing-box/rulesets /tmp/sing-box/subscription* \
 /www/luci-static/resources/view/netshift /usr/share/luci/menu.d/luci-app-netshift.json /usr/share/rpcd/acl.d/luci-app-netshift.json \
+/usr/bin/netshift-read /usr/share/nftables.d/chain-pre/input/90-netshift-tproxy.nft /var/run/netshift-fw4 \
 /tmp/zm-fk-* /tmp/zm-zash /tmp/zm-zash.zip /opt/zapret-manager-luci/fk-rs $FK_DL_NFT"
 
 _fk_say() { echo "==> $*"; }
@@ -9125,6 +9105,10 @@ _fk_sb_newpid() {
 }
 _fk_nft_on() { nft list chain inet "$FK_NFT" mangle >/dev/null 2>&1 || nft list table inet "$FK_NFT" >/dev/null 2>&1; }
 _fk_up() { _fk_sb_alive && _fk_nft_on; }
+# NetShift 0.9.13: режим паники (option panic_mode, `netshift panic on`) — служба намеренно не стартует,
+# весь трафик идёт напрямую. Перезапускать её в этом режиме бессмысленно: только засоряем журнал
+# и мешаем вернуть всё обратно вручную.
+_fk_panic() { [ "$(uci -q get netshift.settings.panic_mode)" = 1 ]; }
 FK_SERIAL_DIR="/var/run/netshift-zm-serial"
 _fk_sb_ver() { command -v sing-box >/dev/null 2>&1 && sing-box version 2>/dev/null | head -n1 | awk '{print $NF}'; }
 _pkgs_installed() {
@@ -9366,6 +9350,7 @@ _fk_wait_up() {
 
 _fk_why() {
 	local l
+	_fk_panic && { echo "включён режим паники NetShift — служба остановлена, весь трафик идёт напрямую"; return 0; }
 	if [ -n "$FK_LOGMARK" ]; then
 		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	else
@@ -9461,6 +9446,7 @@ _fk_service0() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -9671,7 +9657,6 @@ yabs.yandex.ru
 redirect.appmetrica.yandex.com
 trk.mail.ru
 s.click.aliexpress.com
-# Виджеты Кинопоиска (трейлеры и оценки на сайте) — без них страницы ломаются
 widgets.kinopoisk.ru'
 
 _ab_get() {
@@ -10113,6 +10098,7 @@ _zm_pkg_add() {
 	local rc names p miss=""
 	names="$(_zm_pkg_names "$@")"
 	echo "   → Устанавливаем: $names"
+	_zm_pkg_lock_wait 20
 	_zm_run 300 $PKG_ADD "$@" > "/tmp/zm-pkg.$$" 2>&1
 	rc=$?
 	_zm_pkg_fmt < "/tmp/zm-pkg.$$"
@@ -11110,7 +11096,6 @@ _tg_rs_pkgs() {
 	[ -z "$miss" ] && return 0
 	echo "==> Для Rust-прокси не хватает пакетов:$miss — устанавливаем"
 	$UPDATE >&2
-	# shellcheck disable=SC2086
 	$INSTALL $miss >&2
 	for p in $miss; do
 		_pkg_is_installed "$p" || bad="$bad $p"
@@ -12021,7 +12006,7 @@ _zmw_used() {
 	local h
 	h="$(printf '%04X' "$1")"
 	uci -q show uhttpd 2>/dev/null | grep -v '^uhttpd\.zmweb\.' | grep -E "\.listen_https?=" | tr ' ' '\n' | sed "s/'//g" | grep -q ":$1\$" && { echo "его уже слушает веб-сервер LuCI"; return 0; }
-	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' && { echo "его уже занимает другая программа на роутере"; return 0; }
+	awk -v h=":$h" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && { echo "его уже занимает другая программа на роутере"; return 0; }
 	return 1
 }
 webui() {
@@ -12179,7 +12164,6 @@ for zm_d in $(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' /var/etc/dnsmasq.conf.* 2>/d
 done
 nft delete table inet zm_adblock_free >/dev/null 2>&1
 nft delete table inet zm_adblock_ip >/dev/null 2>&1
-# родительский контроль: при обновлении панели блокировка не прерывается, при удалении — снимается
 [ -z "$ZM_SAVE" ] && nft delete table inet zm_parental >/dev/null 2>&1
 [ -s /var/run/zm-adblock-free.pid ] && kill "$(cat /var/run/zm-adblock-free.pid)" 2>/dev/null
 rm -f /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs
@@ -13948,6 +13932,7 @@ _fk_guard() {
 _fk_watch() {
 	local f="$ZM_STATE_DIR/fk.watch" n=0 last=0 now wait
 	_fk_installed && _fk_enabled || { rm -f "$f"; return 0; }
+	_fk_panic && { rm -f "$f"; return 0; }
 	_fk_engine_busy && return 0
 	if _fk_up; then
 		rm -f "$f"
@@ -14765,10 +14750,6 @@ zm_download_to_file_gh() {
 	done
 	return 1
 }
-# Zapret Manager: saved copies of the lists (RAM, /tmp/zm-fk-dl). While the panel applies a
-# change of the settings (/tmp/zm-fk-dlcache.on), a list downloaded less than 12 hours ago is
-# not downloaded again; otherwise a copy is reused only within 3 minutes (the same list asked
-# twice in one update). A list that does not download falls back to its copy (up to 3 days).
 zm_dlc_good() { [ -s "$1" ] && ! head -c 512 "$1" 2> /dev/null | grep -qiE '<(!doctype|html)'; }
 zm_dlc_age() {
 	local zm_t
@@ -14817,12 +14798,56 @@ ZM_FK_GHDL_EOF
 	return 0
 }
 
-_fk_updl_patch() {
-	local f=/usr/lib/netshift/updater.sh
+_fk_dup_collapse() {
+	local f="$1" fn="$2" t n
 	[ -f "$f" ] || return 0
+	n="$(grep -c "^$fn() {$" "$f" 2> /dev/null)"
+	case "$n" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$n" -gt 1 ] || return 0
+	t="$f.zm-collapse.$$"
+	awk -v fn="$fn" '
+		skip { if ($0 == "}") skip = 0; next }
+		$0 == fn "() {" {
+			if (seen) { skip = 1; next }
+			seen = 1; print; next
+		}
+		{ print }
+	' "$f" > "$t" 2> /dev/null
+	[ -s "$t" ] || { rm -f "$t"; return 0; }
+	cp -p "$f" "$f.zm-broken" 2> /dev/null
+	mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
+	return 0
+}
+
+_fk_updl_patch() {
+	local f=/usr/lib/netshift/updater.sh t
+	[ -f "$f" ] || return 0
+
+	# 5.115: до этой версии блок дописывался без маркеров, поэтому патч
+	# применялся повторно на каждом из четырёх вызовов. Второй вызов
+	# переименовывал обёртку в zm_updates_download_to_file_raw, она начинала
+	# вызывать сама себя, стек заканчивался и шелл падал с SIGSEGV (rc=139).
+	# Схлопываем такие дубли и дальше пишем блок с маркерами, как в 5.109.
+	_fk_dup_collapse "$f" zm_updates_download_to_file_raw
+
 	grep -q '^# zm-updl-begin 1$' "$f" && return 0
 	if grep -q '^# zm-updl-begin' "$f"; then
 		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' "$f"
+	fi
+
+	if grep -q '^zm_updates_download_to_file_raw() {$' "$f"; then
+		if grep -q '^updates_download_to_file() {$' "$f"; then
+			t="$f.zm-wrap.$$"
+			awk '
+				skip { if ($0 == "}") skip = 0; next }
+				/^updates_download_to_file\(\) \{/ { skip = 1; next }
+				{ print }
+			' "$f" > "$t" 2> /dev/null
+			if [ -s "$t" ]; then
+				mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
+			fi
+			rm -f "$t"
+		fi
 	else
 		[ "$(grep -c '^updates_download_to_file() {$' "$f")" = 1 ] || return 0
 		sed -i 's/^updates_download_to_file() {$/zm_updates_download_to_file_raw() {/' "$f"
@@ -15110,14 +15135,21 @@ _fk_autogrp_watch() {
 }
 
 _fk_listsvia_patch() {
-	local f=/usr/bin/netshift tmp
+	local f=/usr/bin/netshift tmp w b
 	[ -f "$f" ] || return 0
-	grep -q '^# ZM_LISTS_FALLBACK 1$' "$f" && return 0
-	[ "$(grep -c '^get_service_proxy_address() {$' "$f")" = 1 ] &&
-		[ "$(grep -c '^            if curl -s -x "http://\$service_proxy_address" -m \$curl_timeout https://github.com > /dev/null; then$' "$f")" = 1 ] || return 0
+	[ "$(grep -c '^        echolog "GitHub is unavailable \[\$i/\$curl_attempts\]' "$f")" = 1 ] || return 0
+	w="$(grep -c '^zm_get_service_proxy_address_raw() {$' "$f")"
+	b="$(grep -c '^        # ZM_LISTS_DIRECT 1$' "$f")"
 	tmp="$f.zm-lists"
-	awk '
-		$0 == "get_service_proxy_address() {" {
+	awk -v w0="$w" -v b0="$b" '
+		BEGIN {
+			w = w0; b = b0
+			old = "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
+		}
+		skip > 0 { skip--; next }
+		$0 == old { skip = 5; next }
+		$0 == "get_service_proxy_address() {" && w == 0 {
+			w = 1
 			print "# ZM_LISTS_FALLBACK 1"
 			print "# Zapret Manager: when the VPN does not answer, list_update downloads lists directly this time"
 			print "# (ZM_LISTS_DIRECT) instead of leaving every list undownloaded until the next scheduled update."
@@ -15127,20 +15159,126 @@ _fk_listsvia_patch() {
 			print "}"
 			print ""
 			print "zm_get_service_proxy_address_raw() {"
-			r++; next
+			next
 		}
-		$0 == "            if curl -s -x \"http://$service_proxy_address\" -m $curl_timeout https://github.com > /dev/null; then" { a = 1 }
+		/^        echolog "GitHub is unavailable \[/ && b == 0 {
+			b = 1
+			print "        # ZM_LISTS_DIRECT 1"
+			print "        # Zapret Manager: the VPN does not answer, GitHub opens directly - download lists directly this time"
+			print "        if [ -n \"$service_proxy_address\" ] && [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
+			print "            ZM_LISTS_DIRECT=1"
+			print "            echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
+			print "            break"
+			print "        fi"
+		}
 		{ print }
-		a && $0 == "            fi" {
-			a = 0; c++
-			print "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
-			print "            if [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
-			print "                ZM_LISTS_DIRECT=1"
-			print "                echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
-			print "                break"
-			print "            fi"
-		}
-		END { exit (r == 1 && c == 1) ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
+		END { exit (w && b) ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp"; return 0; }
+	if sh -n "$tmp" && chmod 0755 "$tmp"; then
+		mv -f "$tmp" "$f"
+	fi
+	rm -f "$tmp"
+	return 0
+}
+
+_fk_plainlist_patch() {
+	local f=/usr/bin/netshift lib=/usr/lib/netshift tmp blk n
+	[ -f "$f" ] && [ -f "$lib/rulesets.sh" ] || return 0
+	grep -q '^# ZM_PLAINLIST 1$' "$f" && return 0
+	for n in import_domains_from_remote_domain_lists import_domains_from_remote_domain_list_handler \
+		import_subnets_from_remote_subnet_lists import_subnets_from_remote_subnet_list_handler \
+		section_is_dns_rule nft_select_subnet_target; do
+		grep -q "^$n() {" "$f" || return 0
+	done
+	for n in get_ruleset_tag create_source_rule_set; do
+		grep -q "^$n() {" "$lib/rulesets.sh" || return 0
+	done
+	grep -q '^case "\$1" in$' "$f" || return 0
+	blk="$f.zm-plainlist.block"
+	cat > "$blk" <<'ZM_FK_PLAINLIST_EOF'
+# ZM_PLAINLIST 1
+# Zapret Manager: a plain-text URL list removed from a section stops routing at the
+# next list update. Upstream only APPENDS to the section's shared rule set
+# ("<section>-remote-domains-ruleset" / "<section>-remote-subnets-ruleset"), and only
+# a full restart wipes TMP_RULESET_FOLDER, so entries of a removed list kept working
+# until then. These overrides rebuild the file from scratch and keep the previous
+# content when a download of the section failed.
+ZM_PL_FILE=
+ZM_PL_BAK=
+ZM_PL_FAILED=0
+
+zm_pl_begin() {
+    local section="$1"
+    local type="$2"
+
+    ZM_PL_FAILED=0
+    ZM_PL_FILE="$TMP_RULESET_FOLDER/$(get_ruleset_tag "$section" "remote" "$type").json"
+    ZM_PL_BAK="$ZM_PL_FILE.zm-old"
+    rm -f "$ZM_PL_BAK"
+    [ -f "$ZM_PL_FILE" ] && mv -f "$ZM_PL_FILE" "$ZM_PL_BAK" 2> /dev/null
+    create_source_rule_set "$ZM_PL_FILE"
+}
+
+zm_pl_commit() {
+    [ -n "$ZM_PL_FILE" ] || return 0
+    if [ "$ZM_PL_FAILED" -eq 1 ]; then
+        rm -f "$ZM_PL_FILE"
+        if [ -f "$ZM_PL_BAK" ]; then
+            mv -f "$ZM_PL_BAK" "$ZM_PL_FILE" 2> /dev/null
+        else
+            create_source_rule_set "$ZM_PL_FILE"
+        fi
+        log "A plain-text list could not be downloaded; the rule set of the section keeps its previous content" "warn"
+    else
+        rm -f "$ZM_PL_BAK"
+    fi
+    ZM_PL_FILE=
+    ZM_PL_BAK=
+}
+
+zm_pl_domains_one() {
+    import_domains_from_remote_domain_list_handler "$1" "$2" || ZM_PL_FAILED=1
+}
+
+zm_pl_subnets_one() {
+    import_subnets_from_remote_subnet_list_handler "$1" "$2" || ZM_PL_FAILED=1
+}
+
+import_domains_from_remote_domain_lists() {
+    local section="$1"
+    local remote_domain_lists
+
+    config_get remote_domain_lists "$section" "remote_domain_lists"
+    if [ -n "$remote_domain_lists" ]; then
+        log "Importing domains from remote domain lists for '$section' section"
+        zm_pl_begin "$section" "domains"
+        config_list_foreach "$section" "remote_domain_lists" zm_pl_domains_one "$section"
+        zm_pl_commit
+    fi
+}
+
+import_subnets_from_remote_subnet_lists() {
+    local section="$1"
+    local remote_subnet_lists
+
+    section_is_dns_rule "$section" && return 0
+    nft_select_subnet_target "$section"
+    config_get remote_subnet_lists "$section" "remote_subnet_lists"
+    if [ -n "$remote_subnet_lists" ]; then
+        log "Importing subnets from remote subnet lists for '$section' section"
+        zm_pl_begin "$section" "subnets"
+        config_list_foreach "$section" "remote_subnet_lists" zm_pl_subnets_one "$section"
+        zm_pl_commit
+    fi
+}
+ZM_FK_PLAINLIST_EOF
+	[ -s "$blk" ] || { rm -f "$blk"; return 0; }
+	tmp="$f.zm-plainlist"
+	awk -v blkfile="$blk" '
+		BEGIN { while ((getline line < blkfile) > 0) { n++; b[n] = line } }
+		/^case "\$1" in$/ && !done { for (i = 1; i <= n; i++) print b[i]; print ""; done = 1 }
+		{ print }
+		END { exit done ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp" "$blk"; return 0; }
+	rm -f "$blk"
 	if sh -n "$tmp" && chmod 0755 "$tmp"; then
 		mv -f "$tmp" "$f"
 	fi
@@ -15959,31 +16097,22 @@ _fk_mlkem_patch() {
 	local f=/usr/lib/netshift/sing_box_config_facade.sh tmp
 	[ -f "$f" ] || return 0
 	grep -q '^        # ZM_REALITY_MLKEM 1$' "$f" && return 0
-	grep -q '^_add_outbound_security() {$' "$f" && grep -q '^        local reality_mlkem=""$' "$f" || return 0
+	grep -q '^_add_outbound_security() {$' "$f" && grep -q '^        local reality_mlkem=""' "$f" || return 0
 	grep -q '^is_sing_box_extended_at_least() {' /usr/lib/netshift/helpers.sh 2>/dev/null || return 0
 	grep -q '^SB_EXTENDED_REALITY_MLKEM_MIN=' /usr/lib/netshift/constants.sh 2>/dev/null || return 0
 	[ "$(awk '/^_add_outbound_security\(\) \{$/ { f = 1 } f && /^}$/ { f = 0 } f && $0 == "        config=$(" { n++ } END { print n + 0 }' "$f")" = 1 ] || return 0
 	tmp="$f.zm-mlkem"
 	cat > "$tmp.blk" << 'ZM_FK_MLKEM_EOF'
         # ZM_REALITY_MLKEM 1
-        if [ "$security" = "reality" ] && [ -z "$reality_mlkem" ]; then
-            case "$(url_get_query_param "$url" "support-x25519mlkem768")" in
-            true | 1)
-                case "$outbound_tag" in
-                *-fb[0-9]*-out)
-                    fingerprint="chrome"
-                    reality_mlkem="true"
-                    ;;
-                *)
-                    if is_sing_box_extended_at_least "$SB_EXTENDED_REALITY_MLKEM_MIN"; then
-                        [ "$fingerprint" = "chrome" ] || log "Link for '$outbound_tag' has support-x25519mlkem768: using fingerprint chrome instead of '${fingerprint:-none}', only it sends the X25519MLKEM768 key share" "info"
-                        fingerprint="chrome"
-                        reality_mlkem="true"
-                    else
-                        log "Link for '$outbound_tag' has support-x25519mlkem768: the X25519MLKEM768 key share requires sing-box-extended $SB_EXTENDED_REALITY_MLKEM_MIN or newer, the server will reject this connection" "warn"
-                    fi
-                    ;;
-                esac
+        # Zapret Manager: the X25519MLKEM768 key share is sent by the chrome, firefox and safari
+        # fingerprints only. When the link asks for it (support-x25519mlkem768=true; the server is on
+        # Xray-core 26.9.8 or newer) and the core writes the field, a fingerprint that cannot send the
+        # share is switched to chrome — otherwise the REALITY server refuses the handshake.
+        if [ "$security" = "reality" ] && [ "$want_mlkem" = "1" ]; then
+            case "$fingerprint" in
+            edge | ios | android | 360 | qq | random | randomized)
+                log "Link for '$outbound_tag' asks for the X25519MLKEM768 key share, but the fingerprint '$fingerprint' cannot send it: using chrome" "info"
+                fingerprint="chrome"
                 ;;
             esac
         fi
@@ -15999,23 +16128,10 @@ ZM_FK_MLKEM_EOF
 		f && !done && $0 == "        config=$(" { while ((getline l < bf) > 0) print l; done = 1 }
 		{ print }
 		END { exit done ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp" "$tmp.blk"; return 0; }
-	if [ "$(grep -c -- '^        --argjson reality_mlkem "$reality_mlkem" \\$' "$tmp")" = 1 ] &&
-	   [ "$(grep -c '^                      then (if \$reality_mlkem$' "$tmp")" = 1 ]; then
-		awk '
-			$0 == "        --argjson reality_mlkem \"$reality_mlkem\" \\" {
-				print
-				print "        --argjson zm_mlkem \"$(is_sing_box_extended_at_least \"$SB_EXTENDED_REALITY_MLKEM_MIN\" && echo true || echo false)\" \\"
-				next
-			}
-			$0 == "                      then (if $reality_mlkem" {
-				print "                      # ZM_REALITY_MLKEM_SUB: ключ и у узлов, чья ссылка его просила (support-x25519mlkem768)"
-				print "                      then (if ($reality_mlkem or ($zm_mlkem and ((.tls.reality.support_x25519mlkem768 // false) == true)))"
-				next
-			}
-			{ print }' "$tmp" > "$tmp.2" && mv -f "$tmp.2" "$tmp"
+	if sh -n "$tmp" && chmod 0644 "$tmp"; then
+		mv -f "$tmp" "$f"
 	fi
-	sh -n "$tmp" && cat "$tmp" > "$f"
-	rm -f "$tmp" "$tmp.2" "$tmp.blk"
+	rm -f "$tmp" "$tmp.blk"
 	return 0
 }
 
@@ -16548,6 +16664,7 @@ do_fk_install() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -16922,6 +17039,7 @@ do_fk_lists() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -17137,6 +17255,7 @@ do_fk_subs() {
 	_fk_mlkem_patch
 	_fk_serial_patch
 	_fk_listsvia_patch
+	_fk_plainlist_patch
 	_fk_subvia_patch
 	_fk_reality_patch
 	_fk_rsinit_patch
@@ -17244,57 +17363,360 @@ _fk_sbext_say() {
 		*"Installed sing-box-extended"*) ;;
 		*"[error]"*|*"[fatal]"*) echo "   ✗ ${m#*Updater: }" ;;
 		*"[warn]"*) echo "   ! ${m#*Updater: }" ;;
+		*"Updater: "*) echo "   · ${m#*Updater: }" ;;
 	esac
 }
 
 _fk_sbext_run() {
-	local out="$1" p seen="$JOBS_DIR/fk-sbx.seen" new="$JOBS_DIR/fk-sbx.new" t=0 a sz=0 last=0 still=0 unp=0 dl=0 nolog=0 rs=0 l
+	local out="$1" p seen="$JOBS_DIR/fk-sbx.seen" new="$JOBS_DIR/fk-sbx.new" errf="$JOBS_DIR/fk-sbx.err" t=0 a sz=0 last=0 still=0 unp=0 dl=0 nolog=0 rs=0 l rc=0 killed=0
 	local act=install_extended tg="/tmp/netshift-sbext.*/sing-box-extended.tar.gz" td="/tmp/netshift-sbext.*" nm=sing-box-extended
-	[ "$2" = lite ] && { act=install_extended_lite; tg="/tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz"; td="/tmp/netshift-sblite.*"; nm=sing-box-extended-lite; }
+	if [ "$2" = lite ]; then
+		act=install_extended_lite
+		tg="/tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz"
+		td="/tmp/netshift-sblite.*"
+		nm=sing-box-extended-lite
+	fi
 	ZM_SBX_RESTORE=""
 	_fk_updl_patch
-	logread 2>/dev/null | grep 'Updater: ' > "$seen"
-	/usr/bin/netshift component_action sing_box "$act" > "$out" 2>/dev/null &
+	logread 2> /dev/null | grep 'Updater: ' > "$seen" || true
+	: > "$errf"
+	/usr/bin/netshift component_action sing_box "$act" > "$out" 2> "$errf" &
 	p=$!
-	while kill -0 "$p" 2>/dev/null; do
-		sleep 2; t=$((t + 2))
+	while kill -0 "$p" 2> /dev/null; do
+		sleep 2
+		t=$((t + 2))
 		if [ "$t" -ge 900 ]; then
 			_zm_kill_tree "$p"
+			killed=1
 			echo "!! Движок не закончил установку за 15 минут — прерываем"
 			break
 		fi
-		logread 2>/dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new"
+		logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new" || true
 		if [ -s "$new" ]; then
 			while IFS= read -r l; do
 				case "$l" in
 					*"Downloading sing-box-extended"*|*"Downloading sing-box extended lite"*) dl=1 ;;
-					*"Restarting netshift"*) unp=1; [ "$rs" = 1 ] && continue; rs=1; [ -n "$ZM_FK_SB_FRESH" ] && continue ;;
+					*"Restarting netshift"*)
+						unp=1
+						if [ "$rs" = 1 ]; then continue; fi
+						rs=1
+						if [ -n "$ZM_FK_SB_FRESH" ]; then continue; fi ;;
 				esac
 				_fk_sbext_say "$l"
 			done < "$new"
 			cat "$new" >> "$seen"
 		fi
-		a="$(ls -l $tg 2>/dev/null | awk '{ print int($5 / 1048576); exit }')"
+		a="$(ls -l $tg 2> /dev/null | awk '{ print int($5 / 1048576); exit }')"
 		if [ -n "$a" ] && [ "$dl" = 0 ]; then
 			nolog=$((nolog + 1))
-			if [ "$nolog" -ge 2 ]; then dl=1; echo "   → Скачиваем $nm"; else a=""; fi
+			if [ "$nolog" -ge 2 ]; then
+				dl=1
+				echo "   → Скачиваем $nm"
+			else
+				a=""
+			fi
 		fi
 		if [ -n "$a" ]; then
 			if [ "$a" -gt "$sz" ]; then
-				sz="$a"; still=0
-				[ "$((sz - last))" -ge 5 ] && { last="$sz"; echo "   · Скачано $sz МБ"; }
+				sz="$a"
+				still=0
+				if [ "$((sz - last))" -ge 5 ]; then
+					last="$sz"
+					echo "   · Скачано $sz МБ"
+				fi
 			elif [ "$dl" = 1 ] && [ "$unp" = 0 ] && [ "$sz" -gt 0 ]; then
 				still=$((still + 1))
-				[ "$still" = 2 ] && { unp=1; echo "   ✓ Архив скачан ($sz МБ) — распаковываем и проверяем новое ядро"; }
+				if [ "$still" = 2 ]; then
+					unp=1
+					echo "   ✓ Архив скачан ($sz МБ) — распаковываем и проверяем новое ядро"
+				fi
 			fi
 		fi
-		if [ "$unp" = 1 ] && [ "$rs" = 0 ] && ! ls -d $td >/dev/null 2>&1; then
-			rs=1; [ -n "$ZM_FK_SB_FRESH" ] || echo "   → Новое ядро на месте — движок перезапускает Forkozz на нём"
+		if [ "$unp" = 1 ] && [ "$rs" = 0 ] && ! ls -d $td > /dev/null 2>&1; then
+			rs=1
+			if [ -z "$ZM_FK_SB_FRESH" ]; then
+				echo "   → Новое ядро на месте — движок перезапускает Forkozz на нём"
+			fi
 		fi
 	done
-	wait "$p" 2>/dev/null
-	logread 2>/dev/null | grep 'Updater: ' | grep -vxF -f "$seen" | while IFS= read -r l; do _fk_sbext_say "$l"; done
+	wait "$p" 2> /dev/null || rc=$?
+	logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" | while IFS= read -r l; do _fk_sbext_say "$l"; done || true
 	rm -f "$seen" "$new"
+	if [ "$rc" != 0 ]; then
+		if [ "$killed" = 1 ]; then
+			echo "   ✗ Установка прервана по таймауту"
+		else
+			echo "   ✗ Движок завершился с ошибкой: $(_fk_sbext_rc_hint "$rc")"
+		fi
+		_fk_sbext_report "$rc" "$out" "$errf" "$td"
+	fi
+	return 0
+}
+
+_fk_sbext_rc_hint() {
+	case "$1" in
+		2) echo "rc=2 — файл не запустился как ELF, шелл попытался прочитать его как скрипт" ;;
+		126) echo "rc=126 — файл не исполняемый" ;;
+		127) echo "rc=127 — не найдена команда или загрузчик: сборка не статическая либо обрезана" ;;
+		132) echo "rc=132 — SIGILL, инструкции не поддерживаются этим процессором (сборка под другую ARM)" ;;
+		137) echo "rc=137 — SIGKILL, процесс убит из-за нехватки памяти" ;;
+		139) echo "rc=139 — SIGSEGV, движок упал на этом роутере" ;;
+		143) echo "rc=143 — SIGTERM, установка прервана" ;;
+		*) echo "rc=$1" ;;
+	esac
+	return 0
+}
+
+_fk_sbext_report() {
+	local rc="$1" of="$2" ef="$3" td="$4" d f n ver sz note
+	echo "   ─── разбор неудачи ───"
+	echo "   Код возврата: $(_fk_sbext_rc_hint "$rc")"
+	if [ -s "$of" ]; then
+		echo "   Ответ движка:"
+		tail -n 3 "$of" 2> /dev/null | cut -c1-400 | sed 's/^/     /'
+	fi
+	if [ -s "$ef" ]; then
+		echo "   stderr движка:"
+		tail -n 5 "$ef" 2> /dev/null | cut -c1-400 | sed 's/^/     /'
+	else
+		echo "   stderr пуст — движок упал молча"
+	fi
+	for d in $td; do
+		if [ -d "$d" ]; then
+			echo "   Остался каталог загрузки: $d"
+			for f in "$d"/*; do
+				if [ -f "$f" ]; then
+					n="$(wc -c < "$f" 2> /dev/null | tr -d ' ')"
+					note=""
+					case "$n" in
+						15943867) note=" — архив обычной сборки, целый" ;;
+						10343560) note=" — архив сжатой сборки, целый" ;;
+						47644798) note=" — распакованное ядро, целое" ;;
+						10342708) note=" — распакованное ядро UPX, целое" ;;
+					esac
+					echo "     ${n:-?} байт — ${f##*/}$note"
+				fi
+			done
+		fi
+	done
+	if [ -f /usr/bin/sing-box ]; then
+		sz="$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')"
+		ver="$(/usr/bin/sing-box version 2> /dev/null | head -n1 | awk '{print $NF}')"
+		if [ -n "$ver" ]; then
+			echo "   Сейчас на месте: sing-box $ver, ${sz:-?} байт"
+		else
+			echo "   Сейчас на месте: файл ${sz:-?} байт, но не запускается — ядро битое"
+		fi
+	else
+		echo "   Сейчас на месте: /usr/bin/sing-box ОТСУТСТВУЕТ — Forkozz остался без ядра"
+		echo "   Обход: sh /tmp/sb-tool.sh install"
+	fi
+	if [ "$rc" = 139 ] && [ -f /usr/bin/sing-box ]; then
+		echo "   Вывод: падение движка до записи ядра — /usr/bin/sing-box не менялся, Forkozz работает на прежнем"
+		echo "   Это дефект Forkozz, не сети и не сборки. Обход: поставить ядро вручную из релиза"
+	elif [ "$rc" = 139 ]; then
+		echo "   Вывод: движок упал УЖЕ УДАЛИВ прежнее ядро — /usr/bin/sing-box пуст, Forkozz не поднимется"
+		echo "   Это дефект порядка операций в движке Forkozz. Ядро надо вернуть из архива вручную"
+	else
+		df -k /overlay 2> /dev/null | awk 'NR==2 {print "   Место на /overlay: свободно " int($4/1024) " МБ"}'
+	fi
+	return 0
+}
+
+_fk_sbext_verify() {
+	local sz ver rc sb
+	sb=/usr/bin/sing-box
+	[ -x "$sb" ] || sb=sing-box
+	sz="$(ls -l "$sb" 2> /dev/null | awk '{print $5}')"
+	if [ -z "$sz" ] || [ "$sz" = 0 ]; then
+		echo "   ✗ После установки $sb отсутствует или пуст"
+		return 1
+	fi
+	if "$sb" version > /dev/null 2>&1; then
+		ver="$(_fk_sb_ver)"
+		echo "   ✓ Проверка: sing-box ${ver:-?} запускается, размер ${sz} байт"
+		return 0
+	else
+		rc=$?
+	fi
+	echo "   ✗ Файл записан ($sz байт), но ядро не запускается: $(_fk_sbext_rc_hint "$rc")"
+	echo "     Похоже, записалось не всё. Освободите место и повторите установку."
+	return 1
+}
+_fk_sb_arch() {
+	case "$(uname -m)" in
+		aarch64|arm64) echo arm64 ;;
+		armv7l|armv7) echo armv7 ;;
+		armv6l|armv6) echo armv6 ;;
+		x86_64|amd64) echo amd64 ;;
+		mips) echo mips-softfloat ;;
+		mipsel) echo mipsle-softfloat ;;
+		*) echo "" ;;
+	esac
+}
+
+_fk_hex_at() {
+	local f="$1" n="$2" off="$3" x=""
+	if command -v od > /dev/null 2>&1; then
+		x="$(od -An -tx1 -j "$off" -N "$n" "$f" 2> /dev/null | tr -d ' \n' | tr -cd '0-9a-f')"
+	fi
+	if [ -z "$x" ] && command -v hexdump > /dev/null 2>&1; then
+		x="$(hexdump -v -s "$off" -n "$n" -e '1/1 "%02x"' "$f" 2> /dev/null)"
+	fi
+	if [ -z "$x" ] && command -v dd > /dev/null 2>&1; then
+		if command -v hexdump > /dev/null 2>&1; then
+			x="$(dd if="$f" bs=1 skip="$off" count="$n" 2> /dev/null | hexdump -v -e '1/1 "%02x"' 2> /dev/null)"
+		fi
+	fi
+	if [ -z "$x" ]; then
+		x=""
+	fi
+	printf '%s' "$x"
+}
+
+_fk_sb_snapshot() {
+	local dst=/tmp/zm-sb-core-bak v
+	[ -f /usr/bin/sing-box ] || { echo "   · Снимок не нужен: прежнего ядра нет"; return 0; }
+	v="$(_fk_sb_ver)"
+	[ -n "$v" ] || { echo "   · Снимок не делаем: текущее ядро не запускается"; return 0; }
+	rm -f "$dst"
+	if cp -p /usr/bin/sing-box "$dst" 2> /dev/null && sync 2> /dev/null; then
+		if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" = "$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')" ]; then
+			echo "   · Снимок прежнего ядра: sing-box $v ($(wc -c < "$dst" 2> /dev/null | tr -d ' ') байт)"
+			return 0
+		fi
+	fi
+	rm -f "$dst"
+	echo "   ! Снимок сделать не удалось — прежнее ядро не защищено"
+	return 0
+}
+
+_fk_sb_restore_snapshot() {
+	local src=/tmp/zm-sb-core-bak dst=/usr/bin/sing-box
+	[ -s "$src" ] || return 1
+	if [ -f "$dst" ] && [ -n "$(_fk_sb_ver)" ]; then
+		rm -f "$src"
+		return 0
+	fi
+	echo "   → Восстанавливаем прежнее ядро из снимка, движок его успел удалить"
+	if ! cp -f "$src" "$dst.new.$$" 2> /dev/null; then
+		echo "   ✗ Не удалось записать $dst.new.$$ — мало места на флеше"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	chmod 0755 "$dst.new.$$" 2> /dev/null
+	if ! mv -f "$dst.new.$$" "$dst" 2> /dev/null; then
+		echo "   ✗ Не удалось заменить $dst"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	sync 2> /dev/null
+	if [ -z "$(_fk_sb_ver)" ]; then
+		echo "   ✗ Снимок восстановлен, но ядро не запускается — нужен ручной ремонт"
+		return 1
+	fi
+	/etc/init.d/netshift start > /dev/null 2>&1
+	rm -f "$src"
+	echo "   ✓ Прежнее ядро восстановлено ($(_fk_sb_ver)) — Forkozz работает как раньше"
+	return 0
+}
+
+_fk_sb_install_from_archive() {
+	local tgz="" tg tn xd b sz em exp bld rc v dst=/usr/bin/sing-box
+	ZM_SB_ARCH_BUILD=""
+	for tg in /tmp/netshift-sblite.*/sing-box-extended-lite.tar.gz; do
+		[ -f "$tg" ] && tgz="$tg"
+	done
+	[ -n "$tgz" ] || { echo "   ! Скачанного архива не осталось — ставить напрямую не из чего"; return 1; }
+	tn="$(wc -c < "$tgz" 2> /dev/null | tr -d ' ')"
+	echo "   → Ставим ядро сами из скачанного архива ($tn байт), движок не участвует"
+	tar -tzf "$tgz" > /dev/null 2>&1 || { echo "   ✗ Архив повреждён — распаковать нельзя"; return 1; }
+	xd="/tmp/zm-sb-direct.$$"
+	rm -rf "$xd"
+	mkdir -p "$xd" || { echo "   ✗ Не создаётся $xd"; return 1; }
+	if ! tar -xzf "$tgz" -C "$xd" 2> /dev/null; then
+		echo "   ✗ Распаковка не прошла — скорее всего мало места в /tmp"
+		echo "   Что успело распаковаться:"
+		ls -l "$xd" 2> /dev/null | tail -n +2 | sed 's/^/     /'
+		if command -v df > /dev/null 2>&1; then
+			df -k /tmp 2> /dev/null | awk 'NR==2 {print "   Свободно в /tmp: " int($4/1024) " МБ"}'
+		fi
+		rm -rf "$xd"
+		return 1
+	fi
+	b="$xd/sing-box"
+	[ -f "$b" ] || { echo "   ✗ В архиве нет файла sing-box"; rm -rf "$xd"; return 1; }
+	sz="$(wc -c < "$b" 2> /dev/null | tr -d ' ')"
+	case "$sz" in ''|*[!0-9]*) echo "   ✗ Не удалось определить размер распакованного файла"; rm -rf "$xd"; return 1 ;; esac
+	mag="$(_fk_hex_at "$b" 4 0)"
+	if [ -n "$mag" ] && [ "$mag" != "7f454c46" ]; then
+		echo "   ✗ Распакованный файл не ELF (начало: $mag) — архив битый"
+		rm -rf "$xd"
+		return 1
+	fi
+	exp=""
+	case "$(_fk_sb_arch)" in
+		arm64) exp=b700 ;;
+		amd64) exp=3e00 ;;
+		armv7|armv6) exp=2800 ;;
+		mips*) exp=0800 ;;
+	esac
+	if [ -n "$mag" ] && [ -n "$exp" ]; then
+		em="$(_fk_hex_at "$b" 2 18)"
+		if [ -z "$em" ]; then
+			echo "   · e_machine прочитать не удалось — решает пробный запуск"
+		elif [ "$em" != "$exp" ]; then
+			echo "   ✗ Архив собран под другую архитектуру: e_machine=$em, нужен $exp"
+			rm -rf "$xd"
+			return 1
+		fi
+	fi
+	chmod 0755 "$b" 2> /dev/null
+	v="$("$b" version 2>&1)"; rc=$?
+	if [ "$rc" != 0 ]; then
+		echo "   ✗ Скачанное ядро не запускается на этом роутере ($(_fk_sbext_rc_hint "$rc")):"
+		case "$v" in
+			*"syntax error"*|*"not found"*)
+				echo "     Ядро не распознано как исполняемый файл — система пыталась прочитать его как скрипт."
+				echo "     Это признак сборки под другую архитектуру или обрезанного файла."
+				;;
+			*) printf '%s\n' "$v" | tail -n 3 | sed 's/^/     /' ;;
+		esac
+		rm -rf "$xd"
+		return 1
+	fi
+	case "$v" in
+		*-lite*) ;;
+		*) echo "   ✗ В архиве не облегчённая сборка"; rm -rf "$xd"; return 1 ;;
+	esac
+	if [ "$sz" -ge 20000000 ]; then bld=elf; else bld=compressed; fi
+	echo "   ✓ Ядро проверено: $(printf '%s\n' "$v" | head -n1), $sz байт, сборка $bld"
+	if [ -f "$dst" ]; then
+		cp -p "$dst" /tmp/sing-box.before-lite 2> /dev/null && echo "   · Копия прежнего ядра: /tmp/sing-box.before-lite"
+	fi
+	/etc/init.d/netshift stop > /dev/null 2>&1
+	if ! cp -f "$b" "$dst.new.$$" 2> /dev/null; then
+		echo "   ✗ Не удалось записать $dst.new.$$ — мало места на флеше"
+		rm -rf "$xd"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	chmod 0755 "$dst.new.$$" 2> /dev/null
+	if ! mv -f "$dst.new.$$" "$dst" 2> /dev/null; then
+		echo "   ✗ Не удалось заменить $dst"
+		rm -rf "$xd"
+		rm -f "$dst.new.$$"
+		return 1
+	fi
+	sync
+	rm -rf "$xd"
+	if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" != "$sz" ]; then
+		echo "   ✗ После записи размер не совпал — файл обрезан"
+		return 1
+	fi
+	ZM_SB_ARCH_BUILD="$bld"
+	echo "   ✓ Ядро записано в $dst целиком ($sz байт)"
+	return 0
 }
 
 do_fk_singbox() {
@@ -17320,30 +17742,61 @@ do_fk_singbox() {
 	_fk_say "$verb sing-box: $([ -n "$old" ] && [ "$same" = 0 ] && echo "$old ($(_fk_sb_name "$oldvar")) → ")$(_fk_sb_name "$want")"
 	free="$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')"
 	[ -n "$free" ] || free="$(df -k / 2>/dev/null | awk 'NR==2 {print $4}')"
-	have="$(ls -l /usr/bin/sing-box 2>/dev/null | awk '{print int($5 / 1024)}')"
-	tfree="$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+	have="$(ls -l /usr/bin/sing-box 2> /dev/null | awk '{print int($5 / 1024)}')"
+	tfree="$(df -k /tmp 2> /dev/null | awk 'NR==2 {print $4}')"
+	free="${free:-0}"
+	have="${have:-0}"
+	tfree="${tfree:-0}"
+	reclaim="$have"
+	if [ -f /rom/usr/bin/sing-box ]; then
+		reclaim=0
+		echo "   · sing-box лежит в образе (/rom) — при замене его место не освободится"
+	fi
+	room=$((free + reclaim))
 	case "$want" in
-		lite) need=12288; tneed=$((18432 + ${have:-0})) ;;
-		*) need=16384; tneed=12288 ;;
+		lite) need=49152; tneed=55296; soft=11264; tsoft=14336 ;;
+		*) need=16384; tneed=12288; soft=16384; tsoft=12288 ;;
 	esac
-	if [ -n "$free" ] && [ $((free + ${have:-0})) -lt "$need" ]; then
-		echo "ОШИБКА: мало места на флеше для этого sing-box: свободно $(((free + ${have:-0}) / 1024)) МБ, нужно около $((need / 1024)) МБ"
+	if [ "$want" = lite ] && [ "$room" -lt "$need" ]; then
+		if [ "$room" -ge "$soft" ] && [ "$tfree" -ge "$tsoft" ]; then
+			need="$soft"
+			tneed="$tsoft"
+			echo "   ! На флеше $((room / 1024)) МБ — обычная сборка (47 МБ) не влезет, ставим сжатую (10 МБ)"
+			uci -q set netshift.@settings[0].sing_box_lite_build=compressed 2> /dev/null || true
+			uci -q commit netshift 2> /dev/null || true
+		fi
+	fi
+	if [ "$room" -lt "$need" ]; then
+		echo "ОШИБКА: мало места на флеше для этого sing-box: свободно $((room / 1024)) МБ, нужно около $((need / 1024)) МБ"
 		return 1
 	fi
-	if [ -n "$tfree" ] && [ "$tfree" -lt "$tneed" ]; then
-		echo "ОШИБКА: мало оперативной памяти для загрузки: свободно $((tfree / 1024)) МБ, нужно около $((tneed / 1024)) МБ"
+	if [ "$tfree" -lt "$tneed" ]; then
+		echo "ОШИБКА: мало места в /tmp для распаковки: свободно $((tfree / 1024)) МБ, нужно около $((tneed / 1024)) МБ"
 		return 1
 	fi
-	echo "   ✓ Места хватает: флеш $(((free + ${have:-0}) / 1024)) МБ, /tmp $((tfree / 1024)) МБ${old:+. Если новый не встанет, останется прежний $old}"
+	echo "   ✓ Места хватает: флеш $((room / 1024)) МБ (освободится $((reclaim / 1024)) МБ), /tmp $((tfree / 1024)) МБ${old:+. Если новый не встанет, останется прежний $old}"
 	case "$want" in
 		lite)
 			_zm_net_prepare api.github.com github.com objects.githubusercontent.com || return 1
 			_fk_say "Скачиваем расширенный облегчённый sing-box с GitHub (github.com/$FK_SBL_REPO) — около 10–17 МБ"
+			_fk_sb_snapshot
 			_fk_sbext_run "$out" lite
 			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
+				if _fk_sb_install_from_archive; then
+					echo "{\"success\":true,\"build\":\"${ZM_SB_ARCH_BUILD:-elf}\"}" > "$out"
+					echo "   ✓ Ядро поставлено в обход движка — архив уже был на диске"
+				fi
+			fi
+			if [ "$(jsonfilter -i "$out" -e '@.success' 2>/dev/null)" != true ] || [ "$(_fk_sb_var)" != lite ]; then
+				_fk_sb_restore_snapshot
 				msg="$(jsonfilter -i "$out" -e '@.message' 2>/dev/null)"
 				echo "ОШИБКА: расширенный облегчённый sing-box не встал${msg:+: $msg}"
 				[ -n "$old" ] && [ "$(_fk_sb_ver)" = "$old" ] && echo "   ✓ Прежний sing-box $old на месте — Forkozz работает как раньше"
+				rm -f "$out"
+				return 1
+			fi
+			if ! _fk_sbext_verify; then
+				echo "ОШИБКА: ядро записано, но не запускается — Forkozz оставлен на прежнем sing-box"
 				rm -f "$out"
 				return 1
 			fi
@@ -18050,6 +18503,7 @@ zm_watch() {
 		_fk_mlkem_patch
 		_fk_serial_patch
 		_fk_listsvia_patch
+	_fk_plainlist_patch
 		_fk_subvia_patch
 		_fk_reality_patch
 		_fk_rsinit_patch
@@ -21048,37 +21502,306 @@ _zp_boot_set() {
 	status
 }
 
-_z2_keep_files() { printf '%s\n' /etc/config/zapret2 /opt/zapret2/ipset/zapret_hosts_user_exclude.txt /opt/zapret2/ipset/zapret_hosts_discord.txt /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh; }
-_z2_keep_save() {
-	local k="$ZM_STATE_DIR/z2.keep" f
-	rm -rf "$k"; mkdir -p "$k" || return 1
-	_z2_keep_files | while read -r f; do [ -f "$f" ] && cp -p "$f" "$k/$(echo "$f" | sed 's#/#%#g')"; done
-	return 0
-}
-_z2_keep_restore() {
-	local k="$ZM_STATE_DIR/z2.keep" f b
-	[ -d "$k" ] || return 0
-	_z2_keep_files | while read -r f; do
-		b="$k/$(echo "$f" | sed 's#/#%#g')"
-		[ -f "$b" ] || continue
-		mkdir -p "$(dirname "$f")"
-		cp -p "$b" "$f.zm-keep" && mv -f "$f.zm-keep" "$f"
-	done
-	rm -rf "$k"
-	echo "   · Ваши настройки Zapret2 сохранены без изменений"
-}
 _z2_fetch_missing() {
 	[ -s "$1" ] && return 0
 	_nochange_fetch "$@"
 }
 
+_z2_exclude_refresh() {
+	local f="/opt/zapret2/ipset/zapret_hosts_user_exclude.txt"
+	local tmp="$f.zm-new" bak="$f.zm-old"
+	local sz ln old n
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	if _nochange_in "$f"; then
+		echo "   · $(basename "$f"): помечен #nochange — оставляем ваш вариант, не заменяем" >&2
+		return 0
+	fi
+	echo "   → список исключений: качаем $(basename "$f")" >&2
+	if ! _zm_fetch "$EXCLUDE_URL" "$tmp" 60 || ! _zm_dl_sane "$tmp"; then
+		rm -f "$tmp"
+		echo "   ! список исключений не скачался — оставлен прежний файл" >&2
+		return 1
+	fi
+	sz="$(wc -c < "$tmp" | tr -d ' ')"
+	ln="$(grep -cve '^[[:space:]]*$' "$tmp" 2>/dev/null)"
+	if [ -f "$f" ]; then
+		old="$(wc -c < "$f" | tr -d ' ')"
+		n="$(grep -cve '^[[:space:]]*$' "$f" 2>/dev/null)"
+		cp -p "$f" "$bak" 2>/dev/null || true
+		echo "   · было: ${n:-0} строк, ${old:-0} байт — старая копия в $(basename "$bak")" >&2
+	else
+		echo "   · файла не было — создаём" >&2
+	fi
+	if mv -f "$tmp" "$f"; then
+		echo "   ✓ стало: ${ln:-0} строк, ${sz:-0} байт" >&2
+		return 0
+	fi
+	rm -f "$tmp"
+	echo "   ! не удалось записать $f" >&2
+	return 1
+}
+
+Z2_GH_REPO="alex0310/zapret2-openwrt"
+Z2_GH_API="https://api.github.com/repos/$Z2_GH_REPO/releases/latest"
+Z2_GH_HTML="https://github.com/$Z2_GH_REPO/releases/expanded_assets"
+Z2_GH_DL="https://github.com/$Z2_GH_REPO/releases/download"
+Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
+
+_z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
+_z2_branch() { _z2_rel | cut -d. -f1,2; }
+
+_z2_dur() {
+	local s="${1:-0}"
+	if [ "$s" -lt 60 ] 2>/dev/null; then printf '%s с' "$s"
+	else printf '%s мин %02d с' "$((s / 60))" "$((s % 60))"; fi
+}
+
+_z2_beat() {
+	local tmo="$1" step="$2" desc="$3" i=0 p rc=0 log="/tmp/z2-beat.$$"
+	shift 3
+	if [ -n "$step" ]; then printf '   → %s %s\n' "$step" "$desc"
+	else printf '   → %s\n' "$desc"; fi
+	: > "$log"
+	( "$@" ) >>"$log" 2>&1 &
+	p=$!
+	while kill -0 "$p" 2>/dev/null; do
+		sleep 1
+		i=$((i + 1))
+		if [ "$i" = 5 ] || [ $((i % 15)) = 0 ]; then printf '     ... %s с — ещё работаем\n' "$i"; fi
+		if [ "$i" -ge "$tmo" ]; then
+			printf '     ... %s с — дольше обычного, прерываю этот шаг\n' "$i"
+			kill -9 "$p" 2>/dev/null
+			rc=124
+			break
+		fi
+	done
+	if [ "$rc" != 124 ]; then
+		if wait "$p" 2>/dev/null; then rc=0; else rc=$?; fi
+	fi
+	cp "$log" "$Z2_STEP_LOG" 2>/dev/null || true
+	if [ "$rc" = 0 ]; then
+		printf '     ✓ готово за %s\n' "$(_z2_dur "$i")"
+	else
+		printf '     ✗ не получилось за %s\n' "$(_z2_dur "$i")"
+		if [ -s "$log" ]; then tail -n 6 "$log" | sed 's/^/       /'; fi
+	fi
+	rm -f "$log"
+	return "$rc"
+}
+
+_z2_svc() { /etc/init.d/zapret2 "$@" </dev/null; }
+
+_z2_wait_up() {
+	local n="${1:-20}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if _z2_run; then return 0; fi
+		sleep 1
+		i=$((i + 1))
+		if [ $((i % 5)) = 0 ]; then printf '     ... %s с — ждём запуска nfqws2\n' "$i"; fi
+	done
+	_z2_run
+}
+
+_z2_len() {
+	local n=""
+	if _zm_has curl; then
+		n="$(command curl -sSIL --connect-timeout 8 --max-time 25 "$1" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { v = $2 } END { if (v != "" && v != 0) print v }')"
+	fi
+	printf '%s' "$n"
+}
+_z2_sha_ok() {
+	local h
+	if [ -z "$2" ]; then return 0; fi
+	if ! command -v sha256sum >/dev/null 2>&1; then return 0; fi
+	h="$(sha256sum "$1" 2>/dev/null | awk '{ print $1 }')"
+	if [ "$h" = "$2" ]; then return 0; fi
+	return 1
+}
+
+_z2_dl() {
+	local url="$1" out="$2" want="$3" sha="$4" nm="$5" i=0 have=0 rc=0 prev=""
+	case "$want" in ''|0|*[!0-9]*) want="" ;; esac
+	if [ -z "$want" ] && _zm_has curl; then
+		printf '     · спрашиваем у сервера размер «%s»\n' "$nm"
+		want="$(_z2_len "$url")"
+		case "$want" in ''|0|*[!0-9]*) want="" ;; esac
+	fi
+	rm -f "$out"
+	if [ -n "$want" ]; then printf '   → %s — %s\n' "$nm" "$(_zm_size_txt "$want")"
+	else printf '   → %s — размер сервер не сообщил\n' "$nm"; fi
+	while [ "$i" -lt 12 ]; do
+		i=$((i + 1))
+		have=0
+		if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+		if [ -n "$want" ] && [ "$have" = "$want" ]; then break; fi
+		if [ -n "$want" ] && [ "$have" -gt "$want" ] 2>/dev/null; then rm -f "$out"; have=0; prev=""; fi
+		if [ -n "$want" ] && [ "$have" -gt 0 ] 2>/dev/null; then
+			printf '     · попытка %s/12 — уже есть %s из %s, докачиваем с места обрыва\n' \
+				"$i" "$(_zm_size_txt "$have")" "$(_zm_size_txt "$want")"
+		else
+			printf '     · попытка %s/12\n' "$i"
+		fi
+		rc=0
+		if _zm_has curl; then
+			if [ "$have" -gt 0 ] 2>/dev/null; then
+				command curl -fsSL --http1.1 -C - --connect-timeout 10 --max-time 120 --speed-limit 1024 --speed-time 30 -A "Mozilla/5.0" -o "$out" "$url" 2>/dev/null || rc=$?
+				if [ "$rc" = 33 ]; then rm -f "$out"; rc=0; fi
+			else
+				command curl -fsSL --http1.1 --connect-timeout 10 --max-time 120 --speed-limit 1024 --speed-time 30 -A "Mozilla/5.0" -o "$out" "$url" 2>/dev/null || rc=$?
+			fi
+			if [ "$rc" = 22 ]; then printf '     !! %s — файла нет на сервере (HTTP 404)\n' "$nm"; return 1; fi
+			if [ "$rc" = 28 ] || [ "$rc" = 18 ] || [ "$rc" = 56 ]; then
+				printf '     · сервер оборвал передачу — продолжаем с того же места\n'
+			fi
+		elif _zm_has wget; then
+			command wget -q -c -T 20 -U "Mozilla/5.0" -O "$out" "$url" 2>/dev/null || true
+		else
+			printf '     !! %s — на роутере нет ни curl, ни wget\n' "$nm"
+			return 1
+		fi
+		have=0
+		if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+		if [ -n "$want" ] && [ "$have" = "$want" ]; then break; fi
+		if [ -z "$want" ] && [ "$have" -gt 0 ] 2>/dev/null; then
+			if [ "$rc" = 0 ]; then break; fi
+			prev="$have"
+		fi
+		sleep 1
+	done
+	have=0
+	if [ -s "$out" ]; then have="$(wc -c < "$out" | tr -d ' ')"; fi
+	if [ -n "$want" ] && [ "$have" != "$want" ]; then
+		printf '     !! %s — скачалось %s из %s, за 12 попыток целиком не вышло\n' \
+			"$nm" "$(_zm_size_txt "$have")" "$(_zm_size_txt "$want")"
+		return 1
+	fi
+	if [ "$have" -le 0 ] 2>/dev/null; then printf '     !! %s — пришёл пустой файл\n' "$nm"; return 1; fi
+	if ! _z2_sha_ok "$out" "$sha"; then
+		printf '     !! %s — контрольная сумма не совпала, файл битый\n' "$nm"
+		return 1
+	fi
+	if [ -n "$sha" ]; then printf '   ✓ %s — %s, сумма совпала\n' "$nm" "$(_zm_size_txt "$have")"
+	else printf '   ✓ %s — %s\n' "$nm" "$(_zm_size_txt "$have")"; fi
+	return 0
+}
+
+_z2_gh_tag() {
+	local tag="" loc
+	if _zm_fetch "$Z2_GH_API" "$JOBS_DIR/z2.rel.json" 30 2>/dev/null; then
+		tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$JOBS_DIR/z2.rel.json" 2>/dev/null | head -n 1)"
+	fi
+	if [ -z "$tag" ] && _zm_has curl; then
+		loc="$(command curl -sSI --connect-timeout 8 --max-time 20 "https://github.com/$Z2_GH_REPO/releases/latest" 2>/dev/null | tr -d '\r' | sed -n 's/^[Ll]ocation:[[:space:]]*//p' | tail -n 1)"
+		tag="${loc##*/}"
+	fi
+	case "$tag" in v[0-9]*) printf '%s' "$tag"; return 0 ;; esac
+	return 1
+}
+
+_z2_gh_files() {
+	_zm_fetch "$Z2_GH_HTML/$1" "$JOBS_DIR/z2.rel.html" 30 2>/dev/null || return 1
+	sed -n 's#.*releases/download/[^"]*/\([^"/]*\.zip\)".*#\1#p' "$JOBS_DIR/z2.rel.html" 2>/dev/null | sort -u
+}
+
+_z2_gh_arch_cands() {
+	local a="$1"
+	printf '%s\n' "$a"
+	case "$a" in
+		aarch64_cortex-a73|aarch64_cortex-a57|aarch64_cortex-a55|aarch64_cortex-a35|aarch64_cortex-a65)
+			printf '%s\n' aarch64_cortex-a53 ;;
+		mipsel_24kc) printf '%s\n' '@none' ;;
+	esac
+	case "$a" in
+		aarch64_*) printf '%s\n' aarch64_generic ;;
+		arm_cortex-a9_neon|arm_cortex-a9_vfpv3-d16) printf '%s\n' arm_cortex-a9 ;;
+		arm_cortex-a7_vfpv4) printf '%s\n' arm_cortex-a7_neon-vfpv4 arm_cortex-a7 ;;
+	esac
+	return 0
+}
+
+_z2_gh_pick() {
+	local tag="$1" want="$2" ver files a f suf pre lst lbl fmt rel best="" bsuf="" barch="" pri bpri=""
+	ver="${tag#v}"
+	rel="$(_z2_rel)"
+	files="$(_z2_gh_files "$tag")" || return 1
+	[ -n "$files" ] || return 1
+	case "$PKG" in apk) fmt=apk ;; *) fmt=ipk ;; esac
+	for a in $(_z2_gh_arch_cands "$want"); do
+		case "$a" in
+			@none)
+				pre="zapret2-openwrt-$ver-"
+				lst="$(printf '%s\n' "$files" | grep "^$pre" | grep -Ev "^${pre}[A-Za-z]")"
+				lbl="$want" ;;
+			*)
+				pre="zapret2-openwrt-$ver-$a-"
+				lst="$(printf '%s\n' "$files" | grep "^$pre")"
+				lbl="$a" ;;
+		esac
+		for f in $lst; do
+			suf="${f#$pre}"
+			suf="${suf%.zip}"
+			case "$fmt" in
+				apk) case "$suf" in *-apk) ;; *) continue ;; esac ;;
+				*)   case "$suf" in *-apk) continue ;; esac ;;
+			esac
+			case "${suf%-apk}" in "$(_z2_branch)"|"$(_z2_branch)".*) ;; *) continue ;; esac
+			if [ -n "$rel" ] && _z2_newer "${suf%-apk}" "$rel"; then pri=0; else pri=1; fi
+			if [ -z "$best" ]; then
+				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"; continue
+			fi
+			if [ "$pri" -lt "$bpri" ] || { [ "$pri" = "$bpri" ] && _z2_newer "${bsuf%-apk}" "${suf%-apk}"; }; then
+				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"
+			fi
+		done
+		[ -n "$best" ] && break
+	done
+	[ -n "$best" ] || return 1
+	printf '%s %s\n' "$best" "$barch"
+}
+
+_z2_one_file() {
+	local d="$1" p="$2" e="$3" f
+	for f in "$d/$p"[-_]*."$e" "$d/$p"*."$e"; do
+		if [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
+	done
+	return 1
+}
+
+_z2_pkg_locked() { grep -qiE 'opkg[.]lock|could not lock|resource temporarily unavailable' "$Z2_STEP_LOG" 2>/dev/null; }
+
+_z2_install_pkg() {
+	local f="$1" nm="$2" rc=0 try=0
+	_zm_pkg_lock_wait 25
+	while : ; do
+		try=$((try + 1)); rc=0
+		_z2_beat 420 "" "Ставим $nm" $INSTALL "$f" || rc=$?
+		[ "$rc" = 0 ] && return 0
+		_z2_pkg_locked || break
+		if [ "$try" -lt 3 ]; then
+			echo "     · замок opkg занят другим процессом — ждём и повторяем ($((try + 1))/3)"
+			_zm_pkg_lock_wait 30
+			continue
+		fi
+		echo "     ! замок opkg занят и через 30 с — нажмите «Установить» ещё раз"
+		return "$rc"
+	done
+	echo "     · штатная установка не прошла — повторяем без проверки зависимостей"
+	_zm_pkg_lock_wait 10
+	rc=0
+	case "$f" in
+		*.apk) _z2_beat 420 "" "Ставим $nm с --force-broken-world" $INSTALL --force-broken-world "$f" || rc=$? ;;
+		*)     _z2_beat 420 "" "Ставим $nm с --force-depends" $INSTALL --force-depends "$f" || rc=$? ;;
+	esac
+	return "$rc"
+}
+
 _do_install_zapret2_core() {
-	local arch boot=1 upd=0
-	[ -f /etc/init.d/zapret2 ] && upd=1
+	local arch boot=1 t0
+	t0="$(date +%s)"
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
 	arch="$(_z2_arch)"
-	if ! _z2_arch_ok; then
-		echo "ОШИБКА: Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — ${arch:-архитектура не определена}"
+	if [ -z "$arch" ]; then
+		echo "ОШИБКА: не удалось определить архитектуру роутера (DISTRIB_ARCH в /etc/openwrt_release)"
 		return 1
 	fi
 	if [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
@@ -21087,89 +21810,154 @@ _do_install_zapret2_core() {
 	fi
 	_ensure_deps
 
-	local base_url raz
-	if [ "$PKG" = "apk" ]; then
-		base_url="https://packages.routerich.ru/25.12/mediatek/filogic/routerich/"; raz="apk"
+	local rel br tag pick file pkarch url tmp zdir main_f luci_f ext run
+	rel="$(_z2_rel)"; br="$(_z2_branch)"
+	if [ -z "$rel" ] || [ -z "$br" ]; then
+		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
+		return 1
+	fi
+
+	echo "==> Установка Zapret2 из GitHub — $Z2_GH_REPO"
+	echo "    OpenWrt $rel, архитектура ${arch:-неизвестна}, пакеты $PKG"
+	echo "    Дальше: поиск релиза → подбор файла → скачивание → установка → стратегия → запуск"
+
+	echo "==> Ищем последний релиз"
+	if ! tag="$(_z2_gh_tag)"; then
+		echo "ОШИБКА: не удалось узнать последний релиз — нет связи с github.com"
+		echo "        проверьте интернет на роутере и повторите"
+		return 1
+	fi
+	echo "   ✓ последняя версия Zapret2: ${tag#v}"
+
+	echo "==> Подбираем файл под этот роутер"
+	if ! pick="$(_z2_gh_pick "$tag" "$arch")"; then
+		echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		echo "        что есть в релизе: https://github.com/$Z2_GH_REPO/releases/tag/$tag"
+		return 1
+	fi
+	file="${pick%% *}"; pkarch="${pick##* }"
+	echo "   ✓ $file"
+	if [ "$pkarch" != "$arch" ]; then
+		echo "     · отдельной сборки для $arch нет — взята совместимая $pkarch"
+	fi
+
+	tmp="$JOBS_DIR/install_z2_tmp"
+	rm -rf "$tmp"; mkdir -p "$tmp" || { echo "ОШИБКА: не создать $tmp"; return 1; }
+	cd "$tmp" || return 1
+
+	echo "==> Скачиваем"
+	url="$Z2_GH_DL/$tag/$file"
+	if ! _z2_dl "$url" "$tmp/$file" "" "" "$file"; then
+		echo "ОШИБКА: архив не скачался"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+
+	echo "==> Распаковываем"
+	zdir="$tmp/pkg"
+	rm -rf "$zdir"; mkdir -p "$zdir"
+	if ! unzip -o -q "$tmp/$file" -d "$zdir" 2>/dev/null; then
+		echo "ОШИБКА: не удалось распаковать архив — проверьте, что установлен unzip"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	ls -1 "$zdir" | sed 's/^/     · /'
+
+	case "$PKG" in apk) ext=apk ;; *) ext=ipk ;; esac
+	main_f="$(_z2_one_file "$zdir" zapret2 "$ext")"
+	luci_f="$(_z2_one_file "$zdir" luci-app-zapret2 "$ext")"
+	if [ -z "$main_f" ]; then
+		echo "ОШИБКА: в архиве нет пакета zapret2 (искали *.$ext)"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+
+	_zm_arch_accept "$pkarch" >/dev/null 2>&1 || true
+
+	echo "==> Ставим zapret2"
+	if ! _z2_install_pkg "$main_f" "zapret2"; then
+		echo "ОШИБКА: пакет zapret2 не установился"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	if [ -x /opt/zapret2/nfq2/nfqws2 ] && [ -f /etc/init.d/zapret2 ]; then
+		echo "     ✓ файлы на месте: /opt/zapret2/nfq2/nfqws2, /etc/init.d/zapret2"
 	else
-		base_url="https://packages.routerich.ru/24.10/mediatek/filogic/routerich/"; raz="ipk"
+		echo "     !! пакет отчитался об установке, но /opt/zapret2/nfq2/nfqws2 или init-скрипта нет"
 	fi
 
-	local tmp="$JOBS_DIR/install_z2_tmp"; rm -rf "$tmp"; mkdir -p "$tmp"; cd "$tmp" || return 1
-
-	echo "==> Ищем актуальный пакет Zapret2 в $base_url"
-	ZM_FETCH_ANY=1
-	_zm_fetch "$base_url" index.html 15 || { ZM_FETCH_ANY=""; echo "ОШИБКА: не удалось получить список пакетов — $ZM_FETCH_ERR"; return 1; }
-	ZM_FETCH_ANY=""
-
-	local main_file luci_file
-	if [ "$PKG" = "apk" ]; then
-		main_file=$(_z2_idx_pick zapret2 apk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 apk < index.html)
+	echo "==> Ставим luci-app-zapret2"
+	if [ -n "$luci_f" ]; then
+		if ! _z2_install_pkg "$luci_f" "luci-app-zapret2"; then
+			echo "     ! панель не встала — Zapret2 работает, но своего экрана в LuCI не будет"
+		fi
 	else
-		main_file=$(_z2_idx_pick zapret2 ipk < index.html)
-		luci_file=$(_z2_idx_pick luci-app-zapret2 ipk < index.html)
-	fi
-	[ -z "$main_file" ] && { echo "ОШИБКА: пакет zapret2 не найден в репозитории"; return 1; }
-
-	echo "==> Скачиваем $main_file"
-	_zm_get "${base_url}${main_file}" "$main_file" "" 60 || { echo "ОШИБКА скачивания $main_file"; return 1; }
-	if [ -n "$luci_file" ]; then
-		echo "==> Скачиваем $luci_file"
-		_zm_get "${base_url}${luci_file}" "$luci_file" "" 60
+		echo "     ! в архиве нет luci-app-zapret2"
 	fi
 
-	[ "$upd" = 1 ] && _z2_keep_save
-
-	echo "==> Обновляем список пакетов"
-	$UPDATE
-
-	echo "==> Устанавливаем"
-	_zm_arch_accept aarch64_cortex-a53
-	$INSTALL ./*."$raz" || { _z2_keep_restore >/dev/null; echo "ОШИБКА установки"; return 1; }
-	_nochange_restore zapret2
-	[ "$upd" = 1 ] && _z2_keep_restore
-
-	echo "==> Добавляем домены в исключения"
-	mkdir -p /opt/zapret2/ipset
-	if [ "$upd" = 0 ]; then
-		_zm_fetch "$EXCLUDE_URL" /opt/zapret2/ipset/zapret_hosts_user_exclude.txt 60 || echo "!! Не удалось загрузить zapret_hosts_user_exclude.txt"
+	echo "==> Копируем стратегию"
+	mkdir -p /opt/zapret2/ipset /opt/zapret2/init.d/openwrt/custom.d 2>/dev/null || true
+	if _nochange_fetch /etc/config/zapret2 "$Z2_DEF_URL"; then
+		echo "   ✓ стратегия записана в /etc/config/zapret2"
 	else
-		_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_user_exclude.txt "$EXCLUDE_URL"
+		echo "   ! стратегию скачать не удалось — осталась та, что положил пакет"
 	fi
+	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_discord.txt "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" || true
+	_z2_exclude_refresh || true
+	_z2_fetch_missing /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/50-discord_media.sh" || true
 
-	echo "==> Настраиваем стратегии"
-	mkdir -p /opt/zapret2/init.d/openwrt/custom.d
-	_z2_fetch_missing /opt/zapret2/init.d/openwrt/custom.d/50-discord_media.sh \
-		"${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/50-discord_media.sh" \
-		|| echo "!! Не удалось загрузить 50-discord_media.sh"
-	if _nochange_in /etc/config/zapret2; then echo "   · Стратегия Zapret2 помечена #nochange — оставляем как есть"
-	elif [ "$upd" = 1 ]; then
-		_z2_fetch_missing /etc/config/zapret2 "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2" || echo "!! Не удалось загрузить zapret2"
+	if [ "$boot" = 0 ]; then
+		_z2_svc disable >/dev/null 2>&1
+		echo "   · автозапуск оставлен выключенным, как был"
 	else
-		_nochange_fetch /etc/config/zapret2 "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2" \
-			&& echo "   ✓ Стратегия Zapret2 загружена с GitHub" \
-			|| echo "!! Не удалось загрузить zapret2 — остался конфиг из пакета"
+		_z2_svc enable >/dev/null 2>&1 || true
 	fi
-	_z2_fetch_missing /opt/zapret2/ipset/zapret_hosts_discord.txt "${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" \
-		|| echo "!! Не удалось загрузить zapret_hosts_discord.txt"
 
-	_z2_blob_install
+	echo "==> Проверяем блобы под эту стратегию"
+	_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
 
 	echo "==> Запускаем Zapret2"
-	if [ "$boot" = 0 ]; then /etc/init.d/zapret2 disable >/dev/null 2>&1; echo "   · Автозапуск оставлен выключенным, как было"
-	else /etc/init.d/zapret2 enable >/dev/null 2>&1; fi
-	/etc/init.d/zapret2 restart >/dev/null 2>&1
-	if [ "$boot" != 0 ]; then
-		local zi=0
-		while [ "$zi" -lt 8 ]; do _z2_run && break; sleep 1; zi=$((zi + 1)); done
-		if _z2_run; then echo "   ✓ Zapret2 перезапущен"
-		else echo "!! Zapret2 не запустился — проверьте /etc/config/zapret2"; fi
+	if _z2_run; then
+		echo "   → Перезапускаем службу на новой стратегии"
+	else
+		echo "   → Запускаем службу"
+	fi
+	_z2_svc restart >/dev/null 2>&1 || true
+	run=0
+	_z2_wait_up 25 && run=1
+
+	if [ "$run" != 1 ]; then
+		echo "   ! не поднялся с первого раза — проверяем блобы ещё раз и пробуем снова"
+		_z2_blob_verify "$JOBS_DIR/z2_blobs.json"
+		echo "   → Ещё одна попытка запуска"
+		_z2_svc restart >/dev/null 2>&1 || true
+		_z2_wait_up 20 && run=1
 	fi
 
-	cd /; rm -rf "$tmp"
-	rm -f "$JOBS_DIR/z2.index.ts" 2>/dev/null
-	_z2_latest >/dev/null 2>&1 || true
-	echo "==> Готово, Zapret2 установлен"
+	if [ "$run" = 1 ]; then
+		echo "   ✓ Zapret2 запущен"
+	else
+		echo "   !! Zapret2 не запустился"
+		if command -v logread >/dev/null 2>&1; then
+			logread -e zapret2 2>/dev/null | tail -n 8 | sed 's/^/      /'
+		fi
+		echo "      откройте карточку «Блобы» и нажмите «Проверить» — не хватает файлов-заглушек;"
+		echo "      после догрузки нажмите «Перезапустить»"
+	fi
+
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+
+	cd /
+	rm -rf "$tmp"
+	if [ "$run" = 1 ]; then
+		echo "==> Готово, Zapret2 установлен и запущен за $(_z2_dur $(( $(date +%s) - t0 )))"
+		return 0
+	fi
+	echo "==> Zapret2 установлен за $(_z2_dur $(( $(date +%s) - t0 ))), но служба не запустилась"
+	echo "    установка сама догрузила всё, что нашла; если причиной были файлы-заглушки —"
+	echo "    откройте карточку «Блобы», нажмите «Проверить», затем «Перезапустить»"
+	return 1
 }
 
 do_remove_zapret2() {
@@ -21194,6 +21982,49 @@ do_remove_zapret2() {
 Z2_CONF=/etc/config/zapret2
 Z2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret2"
 
+# Zapret Manager: /opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh is described in
+# mod/fs2.sh, which is NOT loaded on the zapret.mod paths (config restore / upload).
+# Everything needed to take that script away has to live here, on its own.
+WS_NFT_FILE="${WS_NFT_FILE:-/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh}"
+
+_ws_nft_flush_rules() {
+	local tmp t c
+	command -v nft >/dev/null 2>&1 || return 0
+	tmp="$(mktemp /tmp/z2-wssize-flush.XXXXXX 2>/dev/null)" || return 0
+	for t in $(nft list tables 2>/dev/null | awk '$1 == "table" && $2 == "inet" { print $3 }'); do
+		for c in postnat flow_offload_zapret; do
+			nft -a list chain inet "$t" "$c" 2>/dev/null | awk -v T="$t" -v C="$c" \
+				'/comment "wssize-selective:/ && /# handle [0-9]+$/ { print "delete rule inet " T " " C " handle " $NF }'
+		done
+	done > "$tmp" 2>/dev/null
+	[ -s "$tmp" ] && nft -f "$tmp" >/dev/null 2>&1
+	rm -f "$tmp" 2>/dev/null
+	nft delete table inet z2_wssize_selective >/dev/null 2>&1
+	return 0
+}
+
+_ws_script_purge() {
+	local f="$WS_NFT_FILE"
+	_ws_nft_flush_rules
+	if [ -e "$f" ] || [ -e "$f.zm-old" ] || [ -e "$f.zm-new" ]; then
+		rm -f "$f" "$f.zm-old" "$f.zm-new" 2>/dev/null
+		[ -e "$f" ] || echo "   · $(basename "$f"): убран из custom.d (вместе с .zm-old)" >&2
+	fi
+	return 0
+}
+
+# install when the WS profile is there and enabled, otherwise clean up.
+# mod/fs2.sh is loaded -> use its full logic; it is not -> we can only clean.
+_z2_ws_reconcile() {
+	local conf="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	if command -v _ws_nft_sync >/dev/null 2>&1; then
+		_ws_nft_sync "$conf" >/dev/null 2>&1 || true
+		return 0
+	fi
+	grep -qE "^config strategy[ \t]+['\"]?GooglevideoWS['\"]?[ \t]*$" "$conf" 2>/dev/null || _ws_script_purge
+	return 0
+}
+
 _z2c_valid() {
 	local f="$1" d rc=0 q
 	grep -q "^config zapret2 'main'" "$f" 2>/dev/null || return 1
@@ -21210,8 +22041,6 @@ _z2c_valid() {
 
 _z2c_up() { _z2_run; }
 
-# Перезапуск Zapret2 с проверкой: мало поймать процесс сразу после старта — он может
-# умереть на разборе конфига. Ждём и требуем два подряд успешных опроса с интервалом.
 _z2c_apply() {
 	local i=0 ok=0
 	/etc/init.d/zapret2 restart >/dev/null 2>&1
@@ -21229,19 +22058,154 @@ _z2c_apply() {
 	return 1
 }
 
+# --- политика ip_id для zapret2 -----------------------------------------------
+# ip_id=zero на подменённых пакетах ломает сквозную нумерацию: ось не помнит ip_id
+# пакетов, которых не отправляла, и на нетронутых начинает счёт заново. Политика
+# seq:ip_id_conn держит линейный порядок через смесь оригинальных и сгенерированных
+# пакетов (zapret2 docs/manual.md, «Операции с диссетками»). Поэтому ноль в стратегиях
+# Flowseal заменяется на неё при каждой записи конфига.
+
+# seq:ip_id_conn знает только достаточно новый lua-движок desync. На старом
+# zapret2 такая строка валит запуск всей стратегии, поэтому сначала спрашиваем lua.
+# ZM_Z2_IPID=on|off — ручной обход проверки.
+_z2_ipid_ok() {
+	local d f
+	# Кэшируем только положительный ответ: lua может доехать позже, в том же запуске.
+	case "${ZM_Z2_IPID:-auto}" in
+		off) return 1 ;;
+		on) return 0 ;;
+	esac
+	[ "${_Z2_IPID_C:-}" = 1 ] && return 0
+	for d in /opt/zapret2/lua "$ZM_STATE_DIR/fs2/lua"; do
+		[ -d "$d" ] || continue
+		for f in "$d"/*.lua; do
+			[ -s "$f" ] || continue
+			if grep -q 'ip_id_conn' "$f" 2>/dev/null; then _Z2_IPID_C=1; return 0; fi
+		done
+	done
+	return 1
+}
+
+# $1 — исходный конфиг, $2 — куда положить исправленный.
+# 0 — замены были (счётчик в $_Z2_IPID_N), 1 — менять нечего или движок не знает политику.
+_z2_ipid_fix() {
+	local src="$1" dst="$2" n
+	_Z2_IPID_N=0
+	[ -s "$src" ] || return 1
+	_z2_ipid_ok || return 1
+	n="$(awk -v O="$dst" '
+		{ c += gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); print > O }
+		END { printf "%d", c + 0 }' "$src" 2>/dev/null)" || { rm -f "$dst"; return 1; }
+	case "$n" in ''|*[!0-9]*) rm -f "$dst"; return 1 ;; esac
+	[ "$n" -gt 0 ] && [ -s "$dst" ] || { rm -f "$dst"; return 1; }
+	_Z2_IPID_N="$n"
+	return 0
+}
+
+_ws_normalize() {
+	local src="$1" dst="$2" sect="${WS_SEC:-GooglevideoWS}" ws rc
+	[ -f "$src" ] || return 1
+	[ -n "$dst" ] || return 1
+	ws="$(awk -v S="$sect" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		function qc(s,   i, n) {
+			n = 0
+			for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == "\047") n++
+			return n
+		}
+		/^config strategy[ \t]/ { idx++; mine[idx] = (secname($0) == S); sc[idx] = 0; ml[idx] = 0; cur = idx; next }
+		/^config[ \t]/ { cur = 0 }
+		cur && /--name=GooglevideoWS/ { mine[cur] = 1; nm[cur] = 1 }
+		cur && /--ipcache-hostname=/ { ip[cur] = 1 }
+		cur && /--hostlist-domains=/ { dom[cur] = 1 }
+		cur && /^[ \t]*option[ \t]+script[ \t]/ { sc[cur] = 1; if (qc($0) % 2 == 1) ml[cur] = 1 }
+		END { for (i = 1; i <= idx; i++) if (mine[i]) printf "%d %d %d %d %d %d,", i, ip[i], dom[i], nm[i], sc[i], ml[i] }
+	' "$src" 2>/dev/null)"
+	[ -n "$ws" ] || return 1
+	awk -v WS="$ws" -v D="--hostlist-domains=googlevideo.com" '
+		BEGIN {
+			n = split(WS, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "") continue
+				split(a[i], b, " ")
+				insec[b[1]] = 1; hasip[b[1]] = b[2]; indom[b[1]] = b[3]
+				hasnm[b[1]] = b[4]; hassc[b[1]] = b[5]; multi[b[1]] = b[6]
+			}
+		}
+		/^config strategy[ \t]/ { idx++; inws = (idx in insec) ? 1 : 0; print; next }
+		/^config[ \t]/ { inws = 0 }
+		{
+			if (!inws) { print; next }
+			if ($0 ~ /^[ \t]*list[ \t]+filter_l7[ \t]/) { ch = 1; next }
+			if ($0 ~ /^[ \t]*list[ \t]+hostlist[ \t]/) {
+				if (indom[idx] == 1 || hassc[idx] == 1) { ch = 1; next }
+				print; next
+			}
+			if (ENVIRON["Z2_IPID_OK"] != "0" && $0 ~ /ip_id=zero/) { gsub(/ip_id=zero/, "ip_id=seq:ip_id_conn"); ch = 1 }
+			if (hasip[idx] != 1 && hasnm[idx] == 1 && $0 ~ /--name=[^ \t]/) {
+				sub(/--name=[^ \t]+/, "& --ipcache-hostname=1"); ch = 1
+			}
+			if ($0 ~ /^[ \t]*option[ \t]+script[ \t]/) {
+				addip = (hasip[idx] != 1 && hasnm[idx] != 1)
+				adddm = (indom[idx] != 1)
+				if (!addip && !adddm) { print; next }
+				ch = 1
+				if (multi[idx] == 1) {
+					print
+					if (addip) print "--ipcache-hostname=1"
+					if (adddm) print D
+					next
+				}
+				if (adddm) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n" D)
+				if (addip) sub(/script[ \t]+[\047"][^ \t\047"]*/, "&\n--ipcache-hostname=1")
+				print; next
+			}
+			print
+		}
+		END { exit(ch ? 0 : 2) }
+	' "$src" > "$dst" 2>/dev/null
+	rc=$?
+	[ "$rc" = 0 ] && [ -s "$dst" ] && return 0
+	rm -f "$dst"
+	return 1
+}
+
 _z2c_put() {
-	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false
+	local src="$1" prev="$ZM_STATE_DIR/zapret2.prev" run=false wsfix="" ipfix=""
 	mkdir -p "$ZM_STATE_DIR"
+	wsfix="$ZM_STATE_DIR/zapret2.ws"
+	ipfix="$ZM_STATE_DIR/zapret2.ipid"
+	# Политика ip_id применяется ко всему конфигу, до WS-нормализации: та должна
+	# видеть уже готовые строки, а не править их повторно.
+	if _z2_ipid_ok; then export Z2_IPID_OK=1; else export Z2_IPID_OK=0; fi
+	if _z2_ipid_fix "$src" "$ipfix"; then
+		src="$ipfix"
+		echo "   · политика ip_id: сквозная нумерация включена (ip_id=zero → ip_id=seq:ip_id_conn, строк: $_Z2_IPID_N)" >&2
+	elif grep -q 'ip_id=zero' "$src" 2>/dev/null; then
+		echo "   · политика ip_id: этот движок zapret2 не знает seq:ip_id_conn — ip_id=zero оставлен как есть, замена включится после обновления zapret2" >&2
+	fi
+	if _ws_normalize "$src" "$wsfix"; then
+		src="$wsfix"
+		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
+	fi
+	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
 	cp "$src" "$Z2_CONF.zm-new" && mv -f "$Z2_CONF.zm-new" "$Z2_CONF" || { rm -f "$Z2_CONF.zm-new"; echo '{"error":"не удалось записать /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$JOBS_DIR"; rm -f "$JOBS_DIR/z2_blobs.json"; _z2_blob_verify "$JOBS_DIR/z2_blobs.json" >"$JOBS_DIR/z2_blobs.log" 2>&1
+	# 50-wssize.sh has to be in place (or gone) BEFORE the restart, otherwise zapret2
+	# rebuilds its queue rules from the version left over by the previous config.
+	_z2_ws_reconcile "$Z2_CONF"
 	if [ "$run" = true ] && ! _z2c_apply; then
 		cat "$prev" > "$Z2_CONF"
+		_z2_ws_reconcile "$Z2_CONF"
 		_z2c_apply >/dev/null 2>&1
 		echo '{"error":"Zapret2 не запустился с новым файлом — вернул предыдущую версию"}'
 		return 1
 	fi
+	_z2_ws_reconcile "$Z2_CONF"
 	printf '{"ok":true,"running":%s,"blobs":%s}\n' "$run" "$(cat "$JOBS_DIR/z2_blobs.json" 2>/dev/null || echo '{}')"
 }
 
@@ -21272,7 +22236,12 @@ z2_conf_restore() {
 	rm -f "$tmp"
 	_zm_fetch "$Z2_DEF_URL" "$tmp" 60 || { rm -f "$tmp"; echo '{"error":"не удалось скачать стандартный конфиг с GitHub"}'; return 1; }
 	_z2c_valid "$tmp" || { rm -f "$tmp"; echo '{"error":"скачанный файл не похож на конфиг Zapret2"}'; return 1; }
+	# The standard config carries no GooglevideoWS section, so 50-wssize.sh must not
+	# survive "restore default strategy" / "restore file". Removed here explicitly:
+	# relying on section detection alone is what left the script behind.
+	_ws_script_purge >/dev/null || true
 	_z2c_put "$tmp"; rc=$?
+	[ "$rc" = 0 ] || echo "   · 50-wssize.sh уже убран — чтобы вернуть WS-профиль, примените стратегию Flowseal заново" >&2
 	rm -f "$tmp"
 	return $rc
 }
@@ -21548,11 +22517,6 @@ z2_blob_check_result() {
 	if [ -s "$JOBS_DIR/z2_blobs.json" ]; then cat "$JOBS_DIR/z2_blobs.json"; else echo '{"error":"результат проверки пока не готов"}'; fi
 }
 
-_z2_blob_install() {
-	[ -f "$Z2_CONF" ] || return 0
-	_z2_blob_verify ""
-	return 0
-}
 
 z2_blob_set() {
 	local in="$ZM_STATE_DIR/zapret2.blob.in" names="$ZM_STATE_DIR/zapret2.blob.names" cur="$ZM_STATE_DIR/zapret2.blob.cur" new="$ZM_STATE_DIR/zapret2.blob.new" rc=0
@@ -21585,9 +22549,6 @@ zapret2_action() {
 		install|update)
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
-			fi
-			if ! _z2_arch_ok; then
-				printf '{"error":"%s"}\n' "$(esc "Zapret2 работает только на 64-битных ARM-роутерах (aarch64), у этого роутера — $(_z2_arch)")"; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
@@ -23616,51 +24577,29 @@ FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/ma
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
 
-# Игровой фильтр — как -gf в конвертере F2N: disabled | tcp | udp | all.
-# Диапазон по умолчанию 1024-65535, ровно как в gamePortsOf().
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
 
-# ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP — в zapret1 это были переменные, которые
-# правили в строке запуска. Здесь то же самое выбирается в карточке: какой файл
-# из bin/ подставить вместо псевдонима.
-# По умолчанию: game → quic_initial_4pda_to, discord → quic_initial_www_google_com.
-# Сами псевдонимы ACTIVE_* в списке выбора не показываем: подставлять ACTIVE_* вместо ACTIVE_*
-# бессмысленно, а рядом с ними на роутере должны лежать настоящие файлы QUIC-инициализаторов.
 FS2_FAKE_GAME_DEF="quic_initial_4pda_to.bin"
 FS2_FAKE_DISC_DEF="quic_initial_www_google_com.bin"
 FS2_OVRG="${FS2_OVRG:-}"
 FS2_OVRD="${FS2_OVRD:-}"
 
-# Какая lua-функция из какого файла. Так же выбирает конвертер F2N: по имени
-# desync-функции, а не только по --lua-init. Иначе блок с quic_upgrade без
-# объявленного lua-init уедет на роутер без своего lua и молча не сработает.
 FS2_LUAMAP="quic_upgrade|quic-upgrade.lua
 wssize_compensate|wssize-compensate.lua
 wssize_first_retry|wssize-retry.lua
 wssize_retry|wssize-retry.lua"
 
-# YouTube WS — профиль GooglevideoWS из service.bat Flowseal 2.0.
-# Режимы те же, что у f2n (-ytws): disabled|ws-fake|ws-disorder|ws-disorder2.
-# В батнике на этом месте стоят заглушки %YoutubeWSOptions% и %YoutubeWSProfile%.
 FS2_YTWS_DEF="ws-disorder"
 FS2_YTWS_OPTS='--lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
-FS2_YTWS_BASE='--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
+FS2_YTWS_BASE='--name=GooglevideoWS --ipcache-hostname=1 --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello'
 
-# Файлы, которые уже лежат в пакете nfqws2 и подключаются им самим
-# (zapret2/init.d/openwrt/zapret2: LUAOPT=--lua-init=@.../{zapret-lib,zapret-antidpi,zapret-auto}.lua).
-# blobs.lua не переносим: его работу делают секции blob.
 
-# Роли списков: файл Flowseal -> роль -> секция uci и файл на роутере.
-# Списки доменов роутера — ровно те четыре, что заведены в Zapret2.
-# Других не создаём: имена секций и пути должны совпадать с панелью один в один.
 FS2_ROLES="user|list_hosts_user|zapret_hosts_user.txt
 user_exclude|list_hosts_user_exclude|zapret_hosts_user_exclude.txt
 youtube|list_hosts_youtube|zapret_hosts_youtube.txt
 discord|list_hosts_discord|zapret_hosts_discord.txt"
 
-# Эти lua-файлы не переносим: blobs.lua заменяется секциями blob, а
-# zapret-lib/zapret-antidpi уже лежат в пакете nfqws2 на роутере.
 FS2_LUASKIP=" blobs.lua zapret-lib.lua zapret-antidpi.lua "
 
 FS2_ALIST="general.bat
@@ -23688,10 +24627,6 @@ general (SIMPLE FAKE).bat
 general (SIMPLE FAKE ALT).bat
 general (SIMPLE FAKE ALT2).bat"
 
-# ---------------------------------------------------------------- разбор .bat
-# Выход — строки "блок<TAB>ключ<TAB>значение". Ключи:
-#   NAME PORT PROTO L7 HL HX IPX BLOB LUA LUACODE INLBLOB GAME SKIP NOTE SC
-#   WF (строка 0) — порты захвата из --wf-tcp-out/--wf-udp-out.
 FS2_AWK='
 function tokenize(s,   i, n, c, cur, q) {
 	n = 0; cur = ""; q = ""
@@ -23712,7 +24647,6 @@ function tokenize(s,   i, n, c, cur, q) {
 	return n
 }
 
-# имя файла из пути Flowseal: %LISTS%list-general.txt -> list-general.txt
 function base(v,   x) {
 	x = v
 	sub(/^%[A-Za-z]+%/, "", x)
@@ -23730,7 +24664,6 @@ function role(v,   f) {
 	return ""
 }
 
-# Блобы, встроенные в nfqws2: объявлять секцию не нужно.
 function builtin(f,   x) {
 	x = f
 	sub(/\.bin$/, "", x)
@@ -23739,8 +24672,6 @@ function builtin(f,   x) {
 	return 0
 }
 
-# Имя секции blob: как в пакете — имя секции = имя, на которое ссылается
-# стратегия (uci2config отдаёт --blob=$section:@$path).
 function blobsec(alias,   bare, file, s) {
 	bare = alias
 	sub(/^blob_/, "", bare)
@@ -23757,7 +24688,6 @@ function blobsec(alias,   bare, file, s) {
 	return s
 }
 
-# blob=alias -> blob=<секция>; live_tls получает fallback, как в flowseal.js.
 function rewrite(t,   out, pre, alias, key, val, sec) {
 	out = ""
 	while (match(t, /blob=[A-Za-z0-9_.]+/)) {
@@ -23788,7 +24718,6 @@ function rewrite(t,   out, pre, alias, key, val, sec) {
 	return out t
 }
 
-# Символ -> два hex-разряда (печатаемый ASCII).
 function ch2hex(s,   i, out) {
 	out = ""
 	for (i = 1; i <= length(s); i++) {
@@ -23800,7 +24729,6 @@ function ch2hex(s,   i, out) {
 	return out
 }
 
-# Инлайновый lua вида zero256=string.rep(string.char(0),256) -> hex-содержимое.
 function expr2hex(ex,   inner, pos, arg, cnt, unit, out, i, n) {
 	if (ex ~ /^string\.rep\(/) {
 		inner = substr(ex, 12)
@@ -23836,9 +24764,6 @@ function addord(map, list, n, v) {
 	return n
 }
 
-# --import=ИМЯ подставляет профиль-шаблон на место своего вызова.
-# st — с какого токена начинать: у шаблона всё, что стоит ДО --template=ИМЯ,
-# относится к общим аргументам запуска, а не к блоку.
 function expand(b, st,   k, t, nm) {
 	for (k = st; k <= cnt[b]; k++) {
 		t = tk[b, k]
@@ -23924,7 +24849,6 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 		if (v != "") print si "\tIPSET\t" v
 		return
 	}
-	# --blob=ИМЯ:0xДАННЫЕ — блоб, объявленный прямо в батнике
 	if (t ~ /^--blob=/) {
 		v = substr(t, 8)
 		if (index(v, ":")) {
@@ -23958,7 +24882,6 @@ function proc(t, si,   v, a, k, i, r, nm, val) {
 			sub(/^[^=]*=/, "", ex)
 			hx = expr2hex(ex)
 			if (hx != "") {
-				# имя -> настоящий блоб, как --blob=ИМЯ:0x...
 				if (nm != "") print si "\tINLBLOB\t" nm "\t0x" hx
 				return
 			}
@@ -24000,7 +24923,6 @@ BEGIN {
 	line = $0
 	gsub(/\r/, "", line)
 	sub(/[ \t]+$/, "", line)
-	# перенос строки в .bat — символ ^ в конце
 	if (line ~ /\^[ \t]*$/) {
 		pend = pend substr(line, 1, length(line) - 1) " "
 		next
@@ -24050,7 +24972,6 @@ END {
 		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
 		tk[nb, ++cnt[nb]] = tok[i]
 	}
-	# профили-шаблоны (--template=ИМЯ без --name)
 	for (i = 1; i <= nb; i++) {
 		hn = 0; tn = ""
 		toff = 1
@@ -24063,8 +24984,6 @@ END {
 		else if (hn) hasname[i] = 1
 	}
 
-	# Общие аргументы запуска: всё, что стоит до первого --template=ИМЯ.
-	# Именно здесь лежат --blob=ИМЯ:0x... и --lua-init, они действуют на весь запуск.
 	for (b = 1; b <= nb; b++) {
 		if (b in hasname) continue
 		for (k = 1; k <= cnt[b]; k++) {
@@ -24101,7 +25020,6 @@ END {
 		}
 	}
 
-	# что объявлено прямо в батнике: --blob=ИМЯ:0x... и --lua-init=ИМЯ=...
 	for (b = 1; b <= nb; b++) {
 		for (k = 1; k <= cnt[b]; k++) {
 			t = tk[b, k]
@@ -24148,21 +25066,17 @@ _fs2_enc() {
 	printf '%s' "$1" | sed 's/ /%20/g; s/(/%28/g; s/)/%29/g'
 }
 
-# Действие режима YouTube WS — ровно как в youtubeWSModes конвертера.
 _fs2_ytws_act() {
 	case "$1" in
 		ws-fake)
-			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero' ;;
+			printf '%s' '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
 		ws-disorder2)
-			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero' ;;
+			printf '%s' '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
 		*)
-			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero' ;;
+			printf '%s' '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
 	esac
 }
 
-# Подставляет заглушки в батнике и печатает путь к копии.
-# Пустая подстановка %YoutubeWSProfile% безопасна: предыдущий профиль уже закрыт
-# строкой --new, поэтому следующий --name начинает новый блок.
 _fs2_ytws_prep() {
 	local src="$1" dst="$ZM_STATE_DIR/fs2.pre.$$" opts="" prof=""
 	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
@@ -24180,7 +25094,6 @@ _fs2_ytws_prep() {
 	printf '%s' "$dst"
 }
 
-# Пустое значение = режим по умолчанию, как у Flowseal 2.0.
 _fs2_ytws_set() {
 	case "$1" in
 		disabled|ws-fake|ws-disorder|ws-disorder2) FS2_YTWS="$1" ;;
@@ -24188,17 +25101,277 @@ _fs2_ytws_set() {
 	esac
 }
 
-# ---------------------------------------------------------------- YouTube WS: мастер-выключатель
-# Флаг лежит вне /etc/config/zapret2 и вне $FS2_DIR/last: переживает замену
-# стратегии, восстановление штатного конфига и обновление панели.
-# Профиль при выключении не выбрасывается из конфига, а гаснет через
-# enabled='0' -- включить обратно можно, не переписывая стратегию заново.
 WS_OFF_FLAG="${WS_OFF_FLAG:-/opt/zapret-manager-luci/ws_off}"
 WS_SEC="GooglevideoWS"
 
+WS_NFT="/opt/zapret2/init.d/openwrt/custom.d/50-wssize.sh"
+
+_ws_nft_write() {
+	cat > "$1" <<'ZM_WSSIZE_EOF'
+
+z2_wssize_delete_commands()
+{
+    local chain
+    for chain in postnat flow_offload_zapret; do
+        nft -a list chain inet "$ZAPRET_NFT_TABLE" "$chain" 2>/dev/null |
+            awk -v t="$ZAPRET_NFT_TABLE" -v c="$chain" '
+                /comment "wssize-selective:/ && /# handle [0-9]+$/ {
+                    print "delete rule inet " t " " c " handle " $NF
+                }'
+    done
+    if nft list table inet z2_wssize_selective >/dev/null 2>&1; then
+        printf '%s\n' 'delete table inet z2_wssize_selective'
+    fi
+}
+
+zapret_custom_firewall_nft()
+{
+    local rules check_rc
+    [ "$NFQWS2_ENABLE" = 1 ] || return 0
+    if [ "$POSTNAT" != 1 ]; then
+        logger -t zapret2 'wssize-selective: POSTNAT required; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+        return
+    fi
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    cat >> "$rules" <<EOF
+table inet z2_wssize_selective {
+ chain after_queue {
+  type filter hook postrouting priority 102; policy accept;
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn counter ct mark set (ct mark & 0xfeffffff) | 0x02000000 comment "wssize-selective:syn-seen"
+  meta nfproto ipv4 meta mark & $DESYNC_MARK == 0 meta mark & $DESYNC_MARK_POSTNAT != 0 tcp dport 443 tcp flags & (syn | ack) == syn tcp window 1 tcp option window count 1 counter ct mark set ct mark | 0x01000000 comment "wssize-selective:syn-comp"
+ }
+}
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-comp"
+insert rule inet $ZAPRET_NFT_TABLE postnat meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 meta mark set meta mark | $DESYNC_MARK_POSTNAT ct mark set ct mark | $DESYNC_MARK counter queue flags bypass to $QNUM comment "wssize-selective:queue-legacy"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x01000000 != 0 counter return comment "wssize-selective:keep-comp"
+insert rule inet $ZAPRET_NFT_TABLE flow_offload_zapret meta nfproto ipv4 tcp dport 443 ct mark & 0x02000000 == 0 counter return comment "wssize-selective:keep-legacy"
+EOF
+    if [ "${Z2_WSSIZE_CHECK_ONLY:-0}" = 1 ]; then
+        nft --check --file "$rules"
+        check_rc=$?
+        rm -f "$rules"
+        return "$check_rc"
+    fi
+    if ! nft --check --file "$rules" || ! nft --file "$rules"; then
+        logger -t zapret2 'wssize-selective: install failed; using full TCP443 queue fallback'
+        nft_apply_nfqws_in_out tcp 443 keepalive "$NFQWS2_TCP_PKT_IN"
+    fi
+    rm -f "$rules"
+}
+
+zapret_custom_firewall_nft_flush()
+{
+    local rules
+    rules="$(mktemp /tmp/z2-wssize-nft.XXXXXX)" || return 1
+    z2_wssize_delete_commands > "$rules"
+    if [ -s "$rules" ]; then nft --file "$rules"; fi
+    rm -f "$rules"
+}
+
+ZM_WSSIZE_EOF
+}
+
+_ws_nft_install() {
+	local f="$WS_NFT" tmp="$WS_NFT.zm-new"
+	mkdir -p "$(dirname "$f")" 2>/dev/null || true
+	_ws_nft_write "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+	if _nochange_in "$f"; then
+		rm -f "$tmp"
+		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
+		return 0
+	fi
+	[ -f "$f" ] && cp -p "$f" "$f.zm-old" 2>/dev/null
+	mv -f "$tmp" "$f" || { rm -f "$tmp"; echo "   ! не удалось записать $f" >&2; return 1; }
+	chmod 644 "$f" 2>/dev/null
+	echo "   ✓ $(basename "$f"): скрипт для nftables на месте (в очередь идут только помеченные ws=1)" >&2
+	return 0
+}
+
+_ws_nft_remove() {
+	local f="$WS_NFT"
+	if [ -f "$f" ] && _nochange_in "$f"; then
+		echo "   · $(basename "$f"): помечен #nochange — оставлен ваш вариант" >&2
+		return 0
+	fi
+	_ws_script_purge
+	return 0
+}
+
+_ws_enabled() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	awk -v S="$WS_SEC" '
+		function secname(l,   n) {
+			n = l; sub(/^config strategy[ \t]+/, "", n); gsub(/[\047"]/, "", n); return n
+		}
+		/^config strategy[ \t]/ { inws = (secname($0) == S); next }
+		/^config[ \t]/ { inws = 0 }
+		inws && /^[ \t]*option[ \t]+enabled[ \t]/ { v = $3; gsub(/[\047"]/, "", v); if (v == "1") { print "1"; exit } }
+	' "$f" 2>/dev/null | grep -q 1
+}
+
+# --- WS стратегия GooglevideoWS -------------------------------------------------
+# Раньше секция ожидалась из внешнего файла: FS2_YTWS_BASE подставлялся вместо
+# плейсхолдеров %YoutubeWSProfile% / %YoutubeWSOptions%. Ни один файл Flowseal
+# (.bat в репозитории и в Flowseal_str.zip) и ни один штатный конфиг этих
+# плейсхолдеров не содержит, поэтому секция не создавалась никогда — ни один
+# WS-профиль не включался, а 50-wssize.sh не устанавливался. Теперь секция
+# пишется самим патчем ровно в том виде, который подтверждён Flowseal.
+
+_ws_lua_ready() {
+	local n hit
+	for n in wssize-retry.lua wssize-compensate.lua; do
+		hit=""
+		if command -v _fs2_lua_fetch >/dev/null 2>&1 && _fs2_lua_fetch "$n"; then
+			hit="$FS2_LUA_HIT"
+		elif [ -s "/opt/zapret2/lua/$n" ]; then
+			hit="/opt/zapret2/lua/$n"
+		elif [ -n "${FS2_LUA:-}" ] && [ -s "$FS2_LUA/$n" ]; then
+			hit="$FS2_LUA/$n"
+		fi
+		[ -n "$hit" ] || return 1
+		case "$n" in
+			wssize-retry.lua) WS_LUA_RETRY="$hit" ;;
+			wssize-compensate.lua) WS_LUA_COMP="$hit" ;;
+		esac
+	done
+	[ -n "$WS_LUA_RETRY" ] && [ -n "$WS_LUA_COMP" ]
+}
+
+_ws_script_lines() {
+	case "$1" in
+		ws-disorder2)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=seq:ip_id_conn' ;;
+		ws-fake)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--blob=gz:0x00000000' \
+				'--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=rnd:repeats=5' \
+				'--lua-desync=multidisorder:pos=1,midsld:ip_id=rnd' ;;
+		*)
+			printf '%s\n' \
+				'--name=GooglevideoWS' \
+				'--ipcache-hostname=1' \
+				'--hostlist-domains=googlevideo.com' \
+				'--payload=all' \
+				'--in-range=-s1' \
+				'--lua-desync=wssize_first_retry' \
+				'--lua-desync=wssize_compensate' \
+				'--in-range=x' \
+				'--lua-desync=wssize:wsize=1:scale=1' \
+				'--payload=tls_client_hello' \
+				'--lua-desync=multidisorder:pos=1,midsld-1:ip_id=seq:ip_id_conn' ;;
+	esac
+}
+
+# переписать секцию GooglevideoWS в каноническом виде (убрать старые блоки)
+_ws_section_write() {
+	local f="$1" v="$2" tmp script
+	[ -f "$f" ] || return 1
+	script="$(_ws_script_lines "$v")" || return 1
+	[ -n "$script" ] || return 1
+	tmp="$f.wsw.$$"
+	WSSEC="$script" WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		BEGIN {
+			n = split(ENVIRON["WSSEC"], L, "\n")
+			sec = "config strategy \047GooglevideoWS\047\n"
+			sec = sec "\toption enabled \0471\047\n"
+			sec = sec "\toption port \047443\047\n"
+			sec = sec "\tlist filter_l3 \047ipv4\047\n"
+			sec = sec "\tlist protocol \047tcp\047\n"
+			sec = sec "\toption script \047"
+			for (i = 1; i <= n; i++) sec = sec (i > 1 ? "\n" : "") L[i]
+			sec = sec "\047\n\n"
+			full = ""
+			if (ENVIRON["WSLR"] != "")
+				full = full "config luascript \047lua_wssize_retry\047\n\toption path \047" ENVIRON["WSLR"] "\047\n\toption enabled \0471\047\n\n"
+			if (ENVIRON["WSLC"] != "")
+				full = full "config luascript \047lua_wssize_compensate\047\n\toption path \047" ENVIRON["WSLC"] "\047\n\toption enabled \0471\047\n\n"
+			full = full sec
+		}
+		/^config / {
+			kill = 0; nm = q($0)
+			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			skip = kill
+			if (skip) next
+		}
+		skip { next }
+		!ins && /^config strategy / { printf "%s", full; ins = 1 }
+		{ print }
+		END { if (!ins) printf "%s%s", (NR ? "\n" : ""), full }
+	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	[ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	return 0
+}
+
+_ws_section_ensure() {
+	local f="$1" v="$2"
+	[ -f "$f" ] || return 1
+	if ! _ws_lua_ready; then
+		echo "   · WS-профиль пропущен: не удалось получить wssize-retry.lua / wssize-compensate.lua" >&2
+		return 0
+	fi
+	_ws_section_write "$f" "$v"
+}
+
+_ws_section_drop() {
+	local f="$1" tmp
+	[ -f "$f" ] || return 0
+	tmp="$f.wsd.$$"
+	WSLR="${WS_LUA_RETRY:-}" WSLC="${WS_LUA_COMP:-}" awk '
+		function q(s) { gsub(/\047/, "", s); gsub(/"/, "", s); return s }
+		/^config / {
+			kill = 0; nm = q($0)
+			if ($0 ~ /^config strategy /) { sub(/^config strategy /, "", nm); if (nm == "GooglevideoWS") kill = 1 }
+			else if ($0 ~ /^config luascript /) { sub(/^config luascript /, "", nm); if (nm == "lua_wssize_retry" || nm == "lua_wssize_compensate") kill = 1 }
+			skip = kill
+			if (skip) next
+		}
+		skip { next }
+		{ print }
+	' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+	[ -s "$tmp" ] && mv -f "$tmp" "$f" 2>/dev/null
+	rm -f "$tmp" 2>/dev/null
+	return 0
+}
+
+_ws_nft_sync() {
+	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
+	if [ -f "$f" ] && _ws_present "$f" && _ws_enabled "$f"; then
+		_ws_nft_install
+	else
+		_ws_nft_remove
+	fi
+}
+
 _ws_off() { [ -e "$WS_OFF_FLAG" ]; }
 
-# Есть ли секция профиля. Кавычки в конфиге бывают и одинарные, и двойные.
 _ws_present() {
 	local f="${1:-${Z2_CONF:-/etc/config/zapret2}}"
 	[ -f "$f" ] || return 1
@@ -24212,9 +25385,6 @@ _ws_present() {
 		END { exit(found ? 0 : 1) }' "$f" 2>/dev/null
 }
 
-# Ставит option enabled в секции профиля. Строку всегда пишем сразу после
-# заголовка, старые option enabled из секции выбрасываем: результат одинаков
-# при любом исходном форматировании, а правка выходит ровно в одну строку.
 _ws_set_enabled() {
 	local f="$1" v="$2" tmp mode
 	[ -f "$f" ] || return 1
@@ -24240,8 +25410,6 @@ _ws_set_enabled() {
 	return 0
 }
 
-# Виден ли профиль в запущенном nfqws2. Это подсказка: если служба стоит,
-# false ничего не значит и не должно считаться ошибкой.
 _ws_live() {
 	local p
 	p="$(pidof nfqws2 2>/dev/null)" || return 1
@@ -24266,7 +25434,6 @@ ws_toggle() {
 	mkdir -p "$ZM_STATE_DIR" "${WS_OFF_FLAG%/*}" 2>/dev/null
 	_ws_present "$conf" && have=1
 
-	# включать нечего: профиля нет, вернуть его можно только заменой
 	if [ "$on" = 1 ] && [ "$have" = 0 ]; then
 		printf '{"error":"%s","present":0}\n' "$(esc "в конфиге нет профиля $WS_SEC — замените стратегию Flowseal, чтобы он появился")"
 		return 1
@@ -24278,7 +25445,6 @@ ws_toggle() {
 		: > "$WS_OFF_FLAG"
 	fi
 
-	# конфиг правим только если секция есть
 	if [ "$have" = 1 ]; then
 		if ! cp "$conf" "$bak" 2>/dev/null; then
 			printf '{"error":"%s"}\n' "$(esc "не удалось сохранить копию $conf перед правкой")"
@@ -24289,7 +25455,6 @@ ws_toggle() {
 			printf '{"error":"%s"}\n' "$(esc "не удалось изменить $conf — вернул как было")"
 			return 1
 		fi
-		# та же проверка, что делает панель перед записью конфига
 		if command -v _z2c_valid >/dev/null 2>&1 && ! _z2c_valid "$conf"; then
 			cp "$bak" "$conf" 2>/dev/null
 			printf '{"error":"%s"}\n' "$(esc "собранный конфиг не прошёл проверку — вернул предыдущую версию")"
@@ -24297,7 +25462,8 @@ ws_toggle() {
 		fi
 	fi
 
-	# перезапуск и ожидание: только если служба реально работала
+	_ws_nft_sync "$conf" >/dev/null 2>&1 || true
+
 	pidof nfqws2 >/dev/null 2>&1 && was=1
 	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 restart >/dev/null 2>&1
 	if [ "$was" = 1 ]; then
@@ -24315,15 +25481,11 @@ ws_toggle() {
 	return 0
 }
 
-# ------------------------------------------- пользовательский список в Domain_TLS
 FS2_ULIST_SEC="Domain_TLS"
 FS2_ULIST_LIST="list_hosts_user"
-# исключающий список пользователя: в конфиге он живёт только в Domain_TLS.
-# Из остальных стратегий строка вырезается — в батнике Flowseal она стоит сразу в нескольких.
 FS2_ULEX_ROLE="user_exclude"
 FS2_ULEX_SEC="list_hosts_user_exclude"
 
-# 1 — в блоке Domain_TLS уже есть list hostlist 'list_hosts_user'
 _fs2_ulist_cur() {
 	local v
 	v="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v S="$FS2_ULIST_SEC" '
@@ -24333,11 +25495,8 @@ _fs2_ulist_cur() {
 	printf '%s' "${v:-0}"
 }
 
-# Текст конфига с добавленной или убранной строкой списка. $2 = on|off.
 _fs2_ulist_filter() {
 	awk -v M="$2" -v S="$FS2_ULIST_SEC" -v Q="'" '
-		# секция собирается целиком и правится один раз — так строка встаёт на место,
-		# а не после многострочного option script
 		function flush(   k, found, last) {
 			if (!ins) return
 			found = 0
@@ -24368,7 +25527,6 @@ _fs2_ulist_filter() {
 		END { flush() }' "$1"
 }
 
-# Переключатель в карточке: сразу пишет конфиг и перезапускает Zapret2.
 fs2_ulist() {
 	local on=0 mode=off tmp out rc
 	case "$1" in 1|on|true|yes) on=1; mode=on ;; esac
@@ -24402,7 +25560,6 @@ _fs2_parse() {
 	awk "$FS2_AWK" "$4" 2>/dev/null
 }
 
-# Разбор с подстановкой заглушек YouTube WS. Копию убираем сразу после awk.
 _fs2_parse_ytws() {
 	local src="$4" prep=""
 	if grep -q '%YoutubeWS' "$src" 2>/dev/null; then
@@ -24440,29 +25597,7 @@ _fs2_last_json() {
 		"$(esc "$p")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" "$(esc "$t")" "$(esc "$u")"
 }
 
-# Стоит ли сейчас ровно то, что записала последняя замена: имена секций сверяем с конфигом.
-# 1 — все блоки на месте и включены, 0 — конфиг поменяли в другом месте (или блоки удалили).
-_fs2_cur_live() {
-	local secs
-	secs="$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)"
-	[ -n "$secs" ] || return 1
-	[ -f "$Z2_CONF" ] || return 1
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v S="$secs" '
-		BEGIN { n = split(S, w, " ") }
-		function flush() { if (cur != "" && en) have[cur] = 1; cur = ""; en = 0 }
-		/^config strategy / { flush(); cur = $0; sub(/^config strategy /, "", cur); gsub(/\047/, "", cur); gsub(/"/, "", cur); en = 1; next }
-		/^config / { flush(); next }
-		/^[ \t]*option enabled[ \t]/ { if (cur != "") { q = $0; sub(/^[ \t]*option enabled[ \t]+/, "", q); gsub(/[\047" \t]/, "", q); en = (q == "1") } }
-		END {
-			flush()
-			if (n == 0) { print 0; exit }
-			for (i = 1; i <= n; i++) if (w[i] != "" && !(w[i] in have)) { print 0; exit }
-			print 1
-		}'
-}
 
-# Отпечаток блока стратегий — ровно того, что заменяет _fs2_put. Порты, блобы и списки
-# лежат в других секциях, поэтому их правка отпечаток не сдвигает, а подмена конфига — да.
 _fs2_region_fp() {
 	local sec h
 	[ -f "$Z2_CONF" ] || return 1
@@ -24471,14 +25606,12 @@ _fs2_region_fp() {
 		!ins { next }
 		/^config / && !/^config strategy / { ins = 0; next }
 		{ print }')"
-	# Пустой блок не хэшируем: у пустой строки тоже есть хэш, и он «совпал» бы сам с собой.
 	[ -n "$sec" ] || return 1
 	h="$(printf '%s' "$sec" | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else md5sum; fi } | awk '{ print $1 }')"
 	[ -n "$h" ] || return 1
 	printf '%s' "$h"
 }
 
-# Чем залит конфиг: пишем один раз после успешной записи, читаем при каждом открытии.
 _fs2_stamp_put() {
 	local origin="$1" name="$2" fp
 	fp="$(_fs2_region_fp)" || return 1
@@ -24487,12 +25620,6 @@ _fs2_stamp_put() {
 	printf '%s\n%s\n%s\n%s\n' "$origin" "$name" "$fp" "$(date +%s)" > "$FS2_DIR/applied" 2>/dev/null
 }
 
-# Что стоит на самом деле:
-#   flowseal — стоит именно установленный файл Flowseal (отпечаток совпал);
-#   default  — штатный конфиг Zapret2;
-#   changed  — после установки конфиг заменили или переписали мимо панели;
-#   none     — не знаем, ничего не утверждаем.
-# Имена секций у Flowseal и штатного конфига совпадают, поэтому решает содержимое, а не имена.
 _fs2_stamp_state() {
 	local origin fp now
 	[ -s "$FS2_DIR/applied" ] || { printf 'none'; return 0; }
@@ -24504,7 +25631,6 @@ _fs2_stamp_state() {
 	if [ "$fp" = "$now" ]; then printf '%s' "$origin"; else printf 'changed'; fi
 }
 
-# Порты захвата из живого конфига — для файла состояния, записанного прошлой версией.
 _fs2_conf_ports() {
 	local k="nfqws_ports_$1"
 	[ -f "$Z2_CONF" ] || return 0
@@ -24512,15 +25638,10 @@ _fs2_conf_ports() {
 		$1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
 }
 
-# Фрагмент JSON для fs2_list: какая стратегия Flowseal стоит сейчас. Пусто — замены через карточку не было.
-# Фрагмент JSON для fs2_list: что стоит сейчас. Пусто — данных нет.
-# Решает отпечаток, а не last: last переживает переустановку конфига и врёт после неё.
 _fs2_cur_json() {
 	local p n g m y gm d t u c pt pu st fp at
 	st="$(_fs2_stamp_state)"
 	if [ "$st" = none ]; then
-		# Штампа нет — панель обновили поверх старой установки. Доказать нечего,
-		# но последний установленный файл знаем: показываем его как «ставилось ранее».
 		[ -s "$FS2_DIR/last" ] || return 0
 		m="$(sed -n 2p "$FS2_DIR/last" 2>/dev/null)"
 		[ -n "$m" ] || return 0
@@ -24531,8 +25652,6 @@ _fs2_cur_json() {
 	fp="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 	at="$(sed -n 4p "$FS2_DIR/applied" 2>/dev/null)"
 	if [ "$st" != flowseal ]; then
-		# Штатный конфиг или правка мимо панели: параметров Flowseal тут нет,
-		# но порты захвата видно из живого конфига — показываем их.
 		printf '"cur":{"origin":"%s","name":"","was":"%s","path":"","gf":"","ytws":"","game":"","discord":"","gf_tcp":"","gf_udp":"","ports_tcp":"%s","ports_udp":"%s","blocks":0,"live":false,"fp":"%s","at":%s},' \
 			"$st" "$(esc "$(sed -n 2p "$FS2_DIR/applied" 2>/dev/null)")" \
 			"$(esc "$(_fs2_conf_ports tcp)")" "$(esc "$(_fs2_conf_ports udp)")" "$fp" "${at:-0}"
@@ -24549,13 +25668,10 @@ _fs2_cur_json() {
 	t="$(sed -n 7p "$FS2_DIR/last" 2>/dev/null)"
 	u="$(sed -n 8p "$FS2_DIR/last" 2>/dev/null)"
 	c="$(sed -n 9p "$FS2_DIR/last" 2>/dev/null)"
-	# файл от версии без списка секций — состояние неизвестно, ничего не утверждаем
 	[ -n "$(sed -n 11p "$FS2_DIR/last" 2>/dev/null)" ] || return 0
 	pt="$(sed -n 12p "$FS2_DIR/last" 2>/dev/null)"
 	pu="$(sed -n 13p "$FS2_DIR/last" 2>/dev/null)"
 	[ -n "$pt" ] && [ -n "$pu" ] || { pt="$(_fs2_conf_ports tcp)"; pu="$(_fs2_conf_ports udp)"; }
-	# Отпечаток совпал — значит в конфиге лежит именно этот файл. Сверка имён секций
-	# тут ничего не доказывает: у штатного конфига Zapret2 они те же самые.
 	printf '"cur":{"origin":"flowseal","path":"%s","name":"%s","was":"%s","gf":"%s","ytws":"%s","game":"%s","discord":"%s","gf_tcp":"%s","gf_udp":"%s","ports_tcp":"%s","ports_udp":"%s","blocks":%s,"live":true,"fp":"%s","at":%s},' \
 		"$(esc "$p")" "$(esc "$n")" "$(esc "$n")" "$(esc "$g")" "$(esc "$y")" "$(esc "$gm")" "$(esc "$d")" \
 		"$(esc "$t")" "$(esc "$u")" "$(esc "$pt")" "$(esc "$pu")" "${c:-0}" "$fp" "${at:-0}"
@@ -24570,7 +25686,6 @@ _fs2_cur() {
 		END { if (n != "") print n, e }' | awk '$2 == "1" { print $1; exit }'
 }
 
-# ---------------------------------------------------------------- списки
 _fs2_list_map() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
 		/^config list / { n = $0; sub(/^config list /, "", n); gsub(/\047/, "", n); gsub(/"/, "", n); nm = n; next }
@@ -24600,15 +25715,8 @@ _fs2_add_list() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Секция есть?
 _fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
 
-# Заводит секцию списка с указанным путём, если её ещё нет.
-_fs2_ensure_list_sec() {
-	local sec="$1" f="$2"
-	_fs2_sec_exists "$sec" || _fs2_add_list "$sec" "$f" || return 1
-	printf '%s' "$sec"
-}
 
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
@@ -24641,8 +25749,6 @@ _fs2_list_file() {
 		rm -f "$f.zmdl" 2>/dev/null
 		[ -f "$f" ] || : > "$f" 2>/dev/null
 	}
-	# У Flowseal часть доменов лежит во втором файле (*-user.txt).
-	# На роутере список один, поэтому дописываем недостающее.
 	if [ -n "$ex" ] && [ -s "$f" ]; then
 		t="$f.zmex"
 		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
@@ -24656,10 +25762,6 @@ _fs2_list_file() {
 	return 0
 }
 
-# ---------------------------------------------------------------- порты
-# Ровно как в F2N: порты берутся из --wf-tcp-out/--wf-udp-out, метка
-# %GameFilter*% либо разворачивается в диапазон, либо вырезается.
-# Слияния с прежним конфигом нет — иначе в фильтре остаются чужие порты.
 _fs2_ports_calc() {
 	printf '%s\n' "$1" | awk -F'\t' -v P="$2" '
 		function add(s,   i, n, a, b, p) {
@@ -24709,10 +25811,7 @@ _fs2_ports_write() {
 	return 0
 }
 
-# ---------------------------------------------------------------- блобы
-_fs2_hex() { od -An -v -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
 
-# Таблица имён из lua/blobs.lua самого Flowseal (кэш на неделю).
 _fs2_blobmap() {
 	local f="$FS2_DIR/blobs.lua" now age
 	FS2_BLMAPF=""
@@ -24747,8 +25846,6 @@ _fs2_blobmap() {
 	return 0
 }
 
-# Данные блоба, объявленные в батнике (--blob=ИМЯ:0x...), раскладываем в файл:
-# uci-инициализатор умеет только --blob=секция:@путь.
 _fs2_inline_blob() {
 	local name="${1%.bin}" val="$2" f h esc
 	case "$name" in ''|*/*) return 1 ;; esac
@@ -24760,7 +25857,6 @@ _fs2_inline_blob() {
 			h="$(printf '%s' "$val" | sed 's/^0[xX]//')"
 			case "$h" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
 			[ $(( ${#h} % 2 )) -eq 0 ] || h="${h}0"
-			# hex -> восьмеричные escape-последовательности -> байты
 			esc="$(printf '%s' "$h" | awk -v H="0123456789abcdef" '
 				{
 					for (i = 1; i < length($0); i += 2) {
@@ -24779,7 +25875,6 @@ _fs2_inline_blob() {
 	return 0
 }
 
-# Путь к файлу блоба: пакет -> наш кэш -> скачивание из Flowseal bin/.
 _fs2_blob_path() {
 	local b="$1" f u
 	f="$FS2_FAKE/$b"
@@ -24814,7 +25909,6 @@ _fs2_blob_path() {
 
 _fs2_has_blob() { grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null; }
 
-# "<включён> <путь>" для секции blob
 _fs2_blob_meta() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
@@ -24824,8 +25918,6 @@ _fs2_blob_meta() {
 		END { print en + 0, (p == "" ? "-" : p) }'
 }
 
-# Приводит секцию к рабочему виду: есть путь, файл на месте, enabled=1.
-# Печатает: added | enabled | repointed | skip
 _fs2_blob_ensure() {
 	local sec="$1" p="$2" meta en cur
 	if ! _fs2_has_blob "$sec"; then
@@ -24873,9 +25965,7 @@ _fs2_del_sec() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Убираем только свои секции: те, чей path ведёт в наш каталог.
 _fs2_prune() {
-	# mode = "prefix" — считать $2 началом пути файла, а не каталогом
 	local kind="$1" dir="$2" keep="$3" mode="$4" sec tmp="$ZM_STATE_DIR/fs2.pr.$$"
 	[ "$mode" = "prefix" ] || dir="$dir/"
 	tr -d '\r' < "$Z2_CONF" | awk -v K="$kind" -v D="$dir" -v L="$keep" '
@@ -24897,8 +25987,6 @@ _fs2_prune() {
 	return 0
 }
 
-# ---------------------------------------------------------------- lua
-# --lua-init=@файл. Скачиваем в свой кэш; файлы из пакета не трогаем.
 _fs2_lua_fetch() {
 	local name="$1" f u
 	case "$name" in ''|*/*) return 1 ;; esac
@@ -24948,15 +26036,11 @@ _fs2_add_luascript() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-# Имена функций, которые объявляет lua-файл: по ним выкидываем вызовы,
-# если файл не удалось достать.
 _fs2_lua_fns() {
 	grep -oE '^[[:space:]]*function[[:space:]]+[A-Za-z0-9_]+' "$1" 2>/dev/null |
 		awk '{ print $2 }' | sort -u
 }
 
-# ------------------------------------------------------------- журнал
-# Живой журнал операции: строки пишутся по ходу, панель их дочитывает.
 _fs2_job_reset() {
 	mkdir -p "$FS2_DIR" 2>/dev/null || return 0
 	: > "$FS2_DIR/job.log"
@@ -24991,8 +26075,6 @@ fs2_job() {
 		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
 }
 
-# ------------------------------------------------------------- список bin
-# Что вообще можно подставить вместо ACTIVE_GAME_UDP / ACTIVE_DISCORD_UDP.
 FS2_BINS="quic_initial_4pda_to.bin
 quic_initial_5ka_ru.bin
 quic_initial_lemana_pro.bin
@@ -25035,7 +26117,6 @@ fs2_bins() {
 		fi
 	fi
 	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
-	# псевдонимы ACTIVE_* — заглушки из батника, а не фейки: в списке выбора их быть не должно
 	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
 		"$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
 	while IFS= read -r n; do
@@ -25047,10 +26128,6 @@ fs2_bins() {
 	printf ']}\n'
 }
 
-# ------------------------------------------------------------- проверка
-# Разбор конфига: blob / luascript / какие функции desync реально используются.
-# Секции списков, которые заводили прошлые версии модуля. На роутере
-# списков ровно четыре, поэтому лишние убираем вместе с их файлами.
 _fs2_drop_legacy() {
 	local secs
 	secs="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
@@ -25108,7 +26185,6 @@ _fs2_scan() {
 		}'
 }
 
-# Проверка «как Журнал проверки»: каждая строка — в job.log, панель их показывает.
 fs2_check() {
 	local scan="$ZM_STATE_DIR/fs2.chk.$$" need=0 on=0 have=0 probs=0 lneed=0 lon=0 srv=0
 	local kind a b c d f bin lst nm
@@ -25116,7 +26192,6 @@ fs2_check() {
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	_fs2_log 12 "==> Проверка блобов и lua Zapret2"
 	_fs2_scan > "$scan"
-	# поля скана: kind name path enabled used
 	while IFS="$FS2_TAB" read -r kind a b c d; do
 		[ "$kind" = "blob" ] || continue
 		[ "$d" = 1 ] || continue
@@ -25135,7 +26210,6 @@ fs2_check() {
 			_fs2_log 40 "   !! $bin — не найден по пути $b"
 		fi
 	done < "$scan"
-	# lua: что нужно по функциям desync
 	while IFS="$FS2_TAB" read -r kind a b c d; do
 		[ "$kind" = "fn" ] || continue
 		nm="$(printf '%s\n' "$FS2_LUAMAP" | awk -F'|' -v F="$a" '$1 == F { print $2; exit }')"
@@ -25167,13 +26241,12 @@ fs2_check() {
 		[ "$srv" = 1 ] || _fs2_log 97 "   ! при этом Zapret2 не запущен — включите службу"
 		_fs2_job_done "{\"ok\":true,\"problems\":0,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	else
-		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Заменить», чтобы починить"
+		_fs2_log 96 "==> Есть проблемы: не хватает файлов или выключено — $probs. Нажмите «Применить стратегию», чтобы починить"
 		_fs2_job_done "{\"ok\":true,\"problems\":$probs,\"blobs\":$need,\"blobs_on\":$on,\"lua\":$lneed,\"lua_on\":$lon,\"strategies\":${nm:-0},\"running\":$srv}"
 	fi
 	fs2_job
 }
 
-# enabled + путь у секции luascript
 _fs2_blob_meta_lua() {
 	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
@@ -25183,7 +26256,6 @@ _fs2_blob_meta_lua() {
 		END { print (p == "" ? "-" : p) }'
 }
 
-# ------------------------------------------------------------- служебное
 fs2_list() {
 	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
 	mkdir -p "$FS2_BAT" || return 1
@@ -25245,7 +26317,6 @@ _fs2_get() {
 	return 1
 }
 
-# Таблицы ролей списков для вывода
 _fs2_roles_json() {
 	local rmf="$1" out="" r sec
 	for r in user user_exclude youtube discord; do
@@ -25359,7 +26430,12 @@ _fs2_put() {
 		{ if (started && !done) { printf "%s", ins; done = 1 } print }
 		END { if (!done) printf "\n%s", ins }' > "$tmp" ||
 		{ rm -f "$tmp"; printf '{"error":"%s"}\n' "$(esc "не удалось собрать конфиг")"; return 1; }
-	# YouTube WS выключен мастер-флагом: профиль остаётся, но гаснет
+	# WS-профиль пишется здесь, до проверки и записи конфига.
+	if [ "${FS2_YTWS:-}" = disabled ]; then
+		_ws_section_drop "$tmp"
+	else
+		_ws_section_ensure "$tmp" "${FS2_YTWS:-$FS2_YTWS_DEF}"
+	fi
 	_ws_off && _ws_set_enabled "$tmp" 0
 	_z2c_valid "$tmp" || {
 		rm -f "$tmp"
@@ -25375,7 +26451,6 @@ _fs2_put() {
 	return 0
 }
 
-# Ошибка в операции: пишем в журнал и закрываем его, иначе панель ждёт вечно.
 _fs2_err() {
 	local m="$1" j
 	j="$(printf '{"error":"%s"}' "$(esc "$m")")"
@@ -25400,12 +26475,9 @@ fs2_replace() {
 	_fs2_ports_ok "$gft" || gft="$FS2_GF_PORTS"
 	_fs2_ports_ok "$gfu" || gfu="$FS2_GF_PORTS"
 	FS2_GF="$gf"; FS2_GF_TCP="$gft"; FS2_GF_UDP="$gfu"
-	# пусто — значит выбран фейк по умолчанию, а не псевдоним ACTIVE_*
 	case "$ovg" in ''|*[!A-Za-z0-9._-]*) ovg="$FS2_FAKE_GAME_DEF" ;; esac
 	case "$ovd" in ''|*[!A-Za-z0-9._-]*) ovd="$FS2_FAKE_DISC_DEF" ;; esac
 	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
-	# переключатель «Пользовательский список» приходит вместе с заменой: до нажатия
-	# «Заменить» конфиг не трогаем вообще — ни чтением стратегий, ни записью настроек.
 	mkdir -p "$FS2_DIR" 2>/dev/null
 	case "$ul" in 0|1) printf '%s\n' "$ul" > "$FS2_DIR/ulist" ;; esac
 
@@ -25429,7 +26501,6 @@ fs2_replace() {
 	: > "$need"; : > "$role_map"; : > "$drop"; : > "$dmap"; : > "$dxmap"; : > "$imap"
 	missing_bl=""; missing_lua=""
 
-	# 1) блобы, объявленные в батнике hex'ом (--blob=ИМЯ:0x...)
 	printf '%s\n' "$out" | awk -F'\t' '$2 == "INLBLOB" { print $3 "\t" $4 }' |
 		while IFS="$FS2_TAB" read -r bl sec; do
 			[ -n "$bl" ] || continue
@@ -25437,7 +26508,6 @@ fs2_replace() {
 		done
 	_fs2_log 22 "   ✓ блобы из батника разложены в файлы"
 
-	# 2) отбираем блоки, для которых есть аргументы
 	printf '%s\n' "$out" | awk -F'\t' '
 		function slug(s,  r) {
 			r = s
@@ -25468,7 +26538,6 @@ fs2_replace() {
 		return 1
 	}
 
-	# 3) списки доменов по ролям
 	while IFS= read -r role; do
 		[ -n "$role" ] || continue
 		sec="$(_fs2_ensure_list "$role")" || {
@@ -25483,8 +26552,6 @@ $(printf '%s\n' "$out" | awk -F'\t' '$2 == "HL" || $2 == "HX" || $2 == "IPX" { p
 E
 	_fs2_log 30 "   ✓ списки доменов и IP подготовлены"
 
-	# 3b) Домены, записанные прямо в стратегии (--hostlist-domains),
-	# дописываем в подходящий из четырёх списков и ссылаемся на него.
 	_dom_role() {
 		case "$1" in
 			*discord*) printf 'discord' ;;
@@ -25527,11 +26594,8 @@ E
 	domn="$(wc -l < "$dmap" 2>/dev/null)"
 	_fs2_log 34 "   ✓ домены по спискам: ${domn:-0}"
 
-	# 3c) ipset-all.txt в набор списков не входит. Блоки, которые держались
-	# только на нём, пропускаются на шаге 6 — иначе они накрыли бы весь порт.
 	ipf="$FS2_IPSET/ipset-all.txt"
 
-	# 4) блобы: файл ищем, секцию доводим до рабочего вида
 
 	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
@@ -25555,7 +26619,6 @@ E
 	done
 	_fs2_log 52 "   ✓ блобы: новых $badded, включено $benabled, скачано $bdl, уже было $bskip"
 
-	# 5) lua: по --lua-init и по именам desync-функций
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
 	: > "$lp"
 	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
@@ -25577,7 +26640,6 @@ E
 	done
 	_fs2_log 58 "   ✓ lua: подключено файлов $ladded"
 
-	# 6) тело конфига
 	body="$ZM_STATE_DIR/fs2.body.$$"
 	ipsf="$ZM_STATE_DIR/fs2.ips.$$"
 	gmf="$ZM_STATE_DIR/fs2.game.$$"
@@ -25610,8 +26672,6 @@ E
 			if (k == "PORT") port[i] = v
 			else if (k == "PROTO") proto[i] = proto[i] (proto[i] == "" ? "" : ",") v
 			else if (k == "L7") l7[i] = l7[i] (l7[i] == "" ? "" : ",") v
-			# list_hostlist 'list_hosts_user' — только в блоке Domain_TLS: в батнике Flowseal он стоит
-			# сразу в нескольких блоках (Domain_Quic и т.д.), и оттуда его надо вырезать.
 			else if (k == "HL") { if (v in role && !(role[v] == UL && tolower(sec[i]) != tolower(XS))) hl[i] = hl[i] role[v] "\n" }
 			else if (k == "HX") { if (v in role) { hx[i] = hx[i] role[v] "\n"; if (role[v] == XR) seenx = 1 } }
 			else if (k == "IPX") { if (v in role) ipx[i] = ipx[i] role[v] "\n" }
@@ -25632,8 +26692,6 @@ E
 			for (o = 1; o <= m; o++) {
 				i = ord[o]
 				if (sc[i] == "" || ds[i] == 0) continue
-				# игровой фильтр ставим по портам, а не по ipset-all: списка IP на роутере нет,
-				# без этого блока в конфиге не появлялось ни одной игровой стратегии
 				if (needip[i]) {
 					if (i in game) print sec[i] >> GAMEF
 					else { print sec[i] >> IPF; continue }
@@ -25650,13 +26708,11 @@ E
 					t = split(l7[i], a, ",")
 					for (x = 1; x <= t; x++) if (a[x] != "") printf "\tlist filter_l7 %s%s%s\n", Q, a[x], Q
 				}
-				# один и тот же список не должен попасть в блок дважды
 				split("", uu)
 				t = split(hl[i], a, "\n")
 				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) { uu[a[x]] = 1; printf "\tlist hostlist %s%s%s\n", Q, a[x], Q }
 				split("", uu)
 				t = split(hx[i], a, "\n")
-				# исключающий список пользователя — только в Domain_TLS, в остальных блоках его нет
 				for (x = 1; x <= t; x++) if (a[x] != "" && !(a[x] in uu)) {
 					if (a[x] == XR && sec[i] != XS) continue
 					uu[a[x]] = 1; printf "\tlist hostlist_exclude %s%s%s\n", Q, a[x], Q
@@ -25672,16 +26728,13 @@ E
 			}
 		}' > "$body"
 
-	# видно, куда встал исключающий список: в других стратегиях его нет
 	if grep -q "list hostlist_exclude '$FS2_ULEX_SEC'" "$body" 2>/dev/null; then
 		_fs2_log 62 "   ✓ hostlist_exclude $FS2_ULEX_SEC — только в $FS2_ULIST_SEC"
 	fi
 
-	# 7) порты, запись, проверка, уборка
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
-	# Порты — результат разбора, а не шаг: показываем их только в блоке итога.
 
 	if [ ! -s "$body" ]; then
 		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
@@ -25689,9 +26742,6 @@ E
 		return 1
 	fi
 
-	# переключатель «Пользовательский список» помним между установками:
-	# 1 — добавить list_hosts_user в Domain_TLS, 0 или файла нет — убрать.
-	# по умолчанию список ВЫКЛЮЧЕН, даже если он есть в файле стратегии Flowseal
 	ulw="$(cat "$FS2_DIR/ulist" 2>/dev/null)"
 	ulm=off
 	if [ "$ulw" = 1 ]; then ulm=on; fi
@@ -25718,8 +26768,6 @@ E
 		_fs2_job_done '{"error":"конфиг не прошёл проверку — файл не тронут"}'
 		return 1
 	fi
-	# Доказательство установки: отпечаток блока стратегий, записанного этим вызовом.
-	# Без него карточка не отличит Flowseal от штатного конфига — имена секций общие.
 	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
 	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 
@@ -25740,8 +26788,6 @@ E
 
 	_fs2_prune blob "$FS2_BLOB" "$need"
 	_fs2_prune luascript "$FS2_LUA" "$lp"
-	# Списки доменов из --hostlist-domains тоже не должны копиться:
-	# секция ищется по тому же хешу, но при смене набора старые остаются висеть.
 	dkeep="$ZM_STATE_DIR/fs2.dkeep.$$"
 	{ cut -f2 "$dmap" 2>/dev/null; cut -f2 "$dxmap" 2>/dev/null; } | grep -v '^$' > "$dkeep"
 	[ "$(wc -l < "$dkeep")" -gt 0 ] && {
@@ -25751,7 +26797,6 @@ E
 	rm -f "$dkeep"
 	_fs2_log 88 "   ✓ неиспользуемые секции убраны"
 
-	# контроль: каждый нужный блоб включён, файл читается
 	bad=0
 	while IFS= read -r vsec; do
 		[ -n "$vsec" ] || continue
@@ -25772,8 +26817,6 @@ E
 		_fs2_log 92 "   ! проблемных блобов или lua: $bad"
 	fi
 
-	# Перезапуск — последнее действие. Сообщаем о нём, когда всё остальное уже доделано:
-	# иначе шаги после него читаются как «работа, которая ещё идёт».
 	if [ "$FS2_RUN" = true ]; then
 		_fs2_log 92 "   ✓ Zapret2 перезапущен и проверен: служба работает"
 	else
@@ -25792,8 +26835,6 @@ E
 	secs="$(cut -f2 "$map" 2>/dev/null | awk 'NF' | tr '\n' ' ')"
 	[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
 	mkdir -p "$FS2_DIR"
-	# состояние для карточки: «сейчас используется» берётся отсюда, повторно стратегию не разбираем.
-	# 9-я строка — сколько блоков встало, 11-я — их секции: по ним и сверяемся с конфигом.
 	printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
 		"$path" "$(_fs2_short "$path")" "$gf" "$FS2_YTWS" \
 		"$ovg" "$ovd" "$gft" "$gfu" "${n:-0}" "$(date +%s)" "$secs" "$tcp" "$udp" > "$FS2_DIR/last"
@@ -25808,7 +26849,6 @@ E
 	_fs2_job_done "$res_json"
 }
 
-# Штатный конфиг целиком — файл из репозитория Zapret-Manager.
 fs2_default() {
 	local url="$FS2_DEF_URL" tmp="$ZM_STATE_DIR/fs2.def.$$" n out rc res_json
 	_fs2_job_reset
@@ -25843,7 +26883,6 @@ fs2_default() {
 	n="$(grep -c '^config strategy ' "$tmp" 2>/dev/null)"
 	rm -f "$tmp"
 	rm -f "$FS2_DIR/last"
-	# Штатный конфиг тоже помечаем: иначе карточка не отличит его от Flowseal.
 	_fs2_stamp_put default ""
 	_fs2_log 95 "Готово: стратегий $n"
 	res_json="$(printf '{"ok":true,"installed":%s,"ports_tcp":"%s","ports_udp":"%s","running":%s}' \
@@ -31517,9 +32556,69 @@ _stl_plug_unstick() {
 
 _stl_plug_run() { _stl_plug_unstick; ( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 600 steer plugin "$@" ); }
 
+# 2.5.0 перестала молча ставить плагин поверх несовместимой net1: ядро отказывает
+# с plugin.lib_abi_breaks / lib_abi_mismatch / lib_abi_no_update и советует
+# `steer plugin migrate`. Без --json код ошибки не печатается, поэтому ловим и текст.
+_stl_plug_abi() {
+	case "$1" in '') return 1 ;; esac
+	printf '%s' "$1" | grep -qiE 'lib_abi_breaks|lib_abi_mismatch|lib_abi_no_update' && return 0
+	printf '%s' "$1" | grep -q 'steer plugin migrate' && return 0
+	printf '%s' "$1" | grep -qi 'несовместим' && return 0
+	return 1
+}
+
+_stl_plug_fix() {
+	_stl_say "Плагины Steer несовместимы с ядром — выравниваем набор по правилам (steer plugin migrate)" >&2
+	_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
+	return 0
+}
+
+# Сразу после установки ядра и на первом старте службы `steer plugin` отвечает
+# «busy: менеджер плагинов занят другим запросом»: ядро ещё держит замок плагинов
+# (разбор конфига, построение индекса). Это не отказ: через несколько секунд тот же
+# запрос проходит — поэтому ждём и повторяем, а не валим установку подписки целиком.
+STL_PLUG_BUSY_WAIT="${STL_PLUG_BUSY_WAIT:-120}"
+
+_stl_plug_busy() {
+	case "$1" in '') return 1 ;; esac
+	printf '%s' "$1" | grep -qiE 'plugin: *busy|менеджер плагинов|занят другим запросом|plugin manager|Resource temporarily unavailable'
+}
+
+# Команда менеджера плагинов с ожиданием занятого замка.
+# $1 — подкоманда (ensure|install|list), $2 — плагин ("" для list), $3 — файл вывода.
+# Код возврата — от последней попытки, вывод всегда в файле: строки про busy не дублируются.
+_stl_plug_drive() {
+	local cmd="$1" m="$2" f="$3" rc=0 out spent=0 step=2
+	while :; do
+		: > "$f"
+		if [ -n "$m" ]; then
+			_stl_plug_run "$cmd" "$m" >"$f" 2>&1 && rc=0 || rc=$?
+		else
+			_stl_plug_run "$cmd" >"$f" 2>&1 && rc=0 || rc=$?
+		fi
+		if [ "$rc" = 0 ]; then return 0; fi
+		out="$(cat "$f" 2>/dev/null)"
+		if _stl_plug_abi "$out"; then return "$rc"; fi
+		if ! _stl_plug_busy "$out"; then return "$rc"; fi
+		if [ "$spent" -ge "$STL_PLUG_BUSY_WAIT" ]; then return "$rc"; fi
+		# про busy сообщаем один раз на плагин, и не мешаем этим тихому опросу list
+		if [ -z "${_STL_PB_SAID:-}" ] && [ "$cmd" != list ]; then
+			_STL_PB_SAID=1
+			_stl_say "Менеджер плагинов steer занят — ядро ещё завершает установку, ждём и повторяем" >&2
+		fi
+		sleep "$step"
+		spent=$((spent + step))
+		if [ "$step" -lt 10 ]; then step=$((step * 2)); fi
+	done
+}
+
 _stl_plug_known() {
-	local l
-	l="$(_stl_plug_run list 2>/dev/null)" || return 1
+	local l f
+	f="$STL_TMP/plk.$$"
+	mkdir -p "$STL_TMP" 2>/dev/null || :
+	if ! _stl_plug_drive list "" "$f"; then rm -f "$f"; return 1; fi
+	l="$(cat "$f" 2>/dev/null)"
+	rm -f "$f"
 	[ -n "$l" ] || return 1
 	printf '%s\n' "$l" | ZM_PK="$1" awk '
 		{
@@ -31576,12 +32675,17 @@ _stl_net1_mark() {
 }
 
 _stl_plug_ensure() {
-	local m rc=0
+	local m f rc=0
 	_stl_plug_unstick
 	_stl_arch_fix
+	mkdir -p "$STL_TMP" 2>/dev/null || :
+	f="$STL_TMP/ple.$$"
 	for m; do
-		( STEER_PLUGIN_ARCH="$(_stl_parch)"; export STEER_PLUGIN_ARCH; _stl_t 300 steer plugin ensure "$m" ) >&2 || rc=1
+		_STL_PB_SAID=""
+		_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+		if [ -s "$f" ]; then cat "$f" >&2; fi
 	done
+	rm -f "$f"
 	return $rc
 }
 
@@ -31606,14 +32710,56 @@ _stl_net1_note() {
 }
 
 _stl_plug_add() {
-	local m
+	local m f rc out extra=""
 	_stl_arch_fix
+	mkdir -p "$STL_TMP" 2>/dev/null || :
+	f="$STL_TMP/plug.$$"
+	# что не встало в прошлый раз из-за занятого менеджера — добираем сейчас
+	if [ -s "$STL_PLUG_RETRY" ]; then
+		extra="$(awk '!s[$0]++' "$STL_PLUG_RETRY" 2>/dev/null | tr '\n' ' ')"
+	fi
+	set -- $extra "$@"
 	for m; do
-		_stl_mod_x "$m" && continue
+		if _stl_mod_x "$m"; then continue; fi
+		_STL_PB_SAID=""
 		_stl_say "Ставим плагин ядра steer: $m"
-		_stl_plug_run ensure "$m" >&2 || _stl_mod_x "$m" || _stl_plug_run install "$m" >&2
-		_stl_mod_x "$m" || { echo "ОШИБКА: плагин $m ядра steer не установился"; return 1; }
+		rc=0
+		_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+		if [ "$rc" != 0 ]; then
+			out="$(cat "$f" 2>/dev/null)"
+			if _stl_plug_abi "$out"; then
+				_stl_plug_fix
+				_stl_plug_drive ensure "$m" "$f" && rc=0 || rc=$?
+			fi
+		fi
+		if [ "$rc" != 0 ] && ! _stl_mod_x "$m"; then
+			_stl_plug_drive install "$m" "$f" && rc=0 || rc=$?
+		fi
+		out="$(cat "$f" 2>/dev/null)"
+		if _stl_mod_x "$m"; then
+			if [ "$rc" = 0 ] && [ -s "$f" ]; then cat "$f" >&2; fi
+			rm -f "$f"
+			continue
+		fi
+		rm -f "$f"
+		if _stl_plug_busy "$out"; then
+			printf '%s\n' "$m" >> "$STL_PLUG_RETRY" 2>/dev/null || :
+			_stl_say "Плагин $m: менеджер плагинов так и занят — доставлю его сам при следующей установке Steer"
+		else
+			if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/   /' >&2; fi
+			echo "ОШИБКА: плагин $m ядра steer не установился"
+		fi
+		return 1
 	done
+	rm -f "$f"
+	# убираем из списка на повтор то, что уже стоит
+	if [ -s "$STL_PLUG_RETRY" ]; then
+		: > "$STL_PLUG_RETRY.$$"
+		for m in $(awk '!s[$0]++' "$STL_PLUG_RETRY" 2>/dev/null); do
+			if ! _stl_mod_x "$m"; then printf '%s\n' "$m" >> "$STL_PLUG_RETRY.$$"; fi
+		done
+		if [ -s "$STL_PLUG_RETRY.$$" ]; then mv -f "$STL_PLUG_RETRY.$$" "$STL_PLUG_RETRY"; else rm -f "$STL_PLUG_RETRY" "$STL_PLUG_RETRY.$$"; fi
+	fi
 	return 0
 }
 
@@ -31783,6 +32929,9 @@ stl_engine_install() {
 	if [ -n "$p21" ] && [ -z "$seedspec" ] && { [ -s "$STL_SPEC" ] || [ -s "$STL_YAML" ]; }; then
 		_stl_say "Ставим плагины ядра steer по правилам"
 		_stl_plug_run migrate 2>&1 | _zm_pkg_fmt >&2
+		# migrate доводит net1 до версии из индекса — обновляем отметку, иначе
+		# панель будет считать старую версию актуальной и звать обновлять снова.
+		_stl_mod_x "$STL_LIB_MODS" && _stl_net1_mark "$ver" "$(_stl_plug_ver "$STL_LIB_MODS")"
 	fi
 	[ -n "$plug" ] && { _stl_plug_add $plug || rc=1; }
 	_st_nopq_want && _st_nopq_patch >/dev/null 2>&1
@@ -32121,9 +33270,6 @@ _stl_spec() {
 		: > "$STL_TMP/drop.$$"
 		rules="$(printf '%s' "$rules" | awk -v o="$outs" -v D="$STL_TMP/drop.$$" '
 		{
-			# Режем по литералу "},{" через index(): в busybox awk (OpenWrt) третий
-			# аргумент split() — регулярка, и "},{" там не компилируется
-			# («bad regex»), из-за чего список правил выходил пустым.
 			n = 0; s = $0; sep = "},{"
 			while ((k = index(s, sep)) > 0) { p[++n] = substr(s, 1, k - 1); s = substr(s, k + 3) }
 			p[++n] = s
@@ -32135,8 +33281,6 @@ _stl_spec() {
 				}
 				r = r (r == "" ? "" : "},{") p[i]
 			}
-			# Склейка после split("},{") теряет краевые скобки: восстанавливаем их,
-			# иначе при отбросе хвостовых правил JSON ломается (нет закрывающей "фигурной").
 			if (r != "") {
 				if (substr(r, 1, 1) != "{") r = "{" r
 				if (substr(r, length(r), 1) != "}") r = r "}"
@@ -32556,7 +33700,7 @@ do_steer_excl() {
 	local rc nd np
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
-	nd="$(cat "$ST_DIR/user/exclude.lst" 2>/dev/null | grep -c .)"; np="$(cat "$ST_DIR/user/exclude.pfx" 2>/dev/null | grep -c .)"
+	nd="$(grep -c . "$ST_DIR/user/exclude.lst" 2>/dev/null)"; np="$(grep -c . "$ST_DIR/user/exclude.pfx" 2>/dev/null)"
 	_rb_say "Исключения: доменов $nd, IP и подсетей $np$([ -s "$ST_TCH_XSETS" ] && echo ", готовых списков $(grep -c . "$ST_TCH_XSETS")")"
 	if _st_owns "steer-spec" && _st_work; then
 		if _st_use_vpn; then _st_spec_quick; else _st_spec_quick_warp; fi
@@ -33002,9 +34146,6 @@ _st_warp_ports() {
 		t="$(date -r "$f" +%s 2>/dev/null || echo 0)"
 		chk="$f.chk"
 		if [ $(( $(date +%s) - t )) -lt "$ST_WARP_PORTS_TTL" ]; then
-			# Порты, которые были открыты 12 часов назад, могли закрыть: возраст файла
-			# ничего не говорит о том, что живы UDP-порты. Проверяем кеш дешёвым
-			# рукопожатием, но не чаще раза в 10 минут — иначе лишняя задержка.
 			if [ -z "$3" ] || { [ -f "$chk" ] && [ -z "$(find "$chk" -mmin +10 2>/dev/null)" ]; }; then
 				cat "$f"; return 0
 			fi
@@ -33851,7 +34992,6 @@ _st_tch_build() {
 			G["ai"] = "ИИ и нейросети"; G["media"] = "Видео, музыка и кино"; G["social"] = "Соцсети и мессенджеры"; G["gaming"] = "Игры"
 			G["tech"] = "Технологии и разработка"; G["infra"] = "Хостинги и CDN"; G["regional"] = "Регионы и блокировки"; G["other"] = "Разное"
 			split("ai media social gaming tech infra regional other", ord, " ")
-			# одноимённые со встроенными сервисами списки — тоже отдельными плитками, с пометкой «(Tachyon)»
 			EN["twitter"] = "x"
 			SEP["meta"] = "Meta целиком"; SEP["russia_inside"] = "Россия внутри (сводный)"
 			NM["ru_blocked"] = "Заблокированные в РФ"
@@ -34042,7 +35182,7 @@ $(_rb_svc_row "$id")
 ZM_ROW
 	sets="$(echo $sets | tr ',' ' ')"; pkd="$(echo $pkd | tr ',' ' ')"; pkp="$(echo $pkp | tr ',' ' ')"
 	plus=" $(_st_tch_plus_of "$id") "
-	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(cat "$ST_CUSTOM.lst" 2>/dev/null | grep -c .), подсетей $(cat "$ST_CUSTOM.pfx" 2>/dev/null | grep -c .)" >&2
+	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(grep -c . "$ST_CUSTOM.lst" 2>/dev/null), подсетей $(grep -c . "$ST_CUSTOM.pfx" 2>/dev/null)" >&2
 	else
 		[ -n "$(echo $sets)" ] && say="списки $(echo $sets | sed 's/ /, /g')"
 		[ -n "$(echo $pkd $pkp)" ] && say="$say${say:+ + }$(echo $pkd $pkp | sed 's/ /, /g')"
@@ -35856,8 +36996,10 @@ _st_dom_norm() {
 _st_srs_dump() {
 	local j="$2.json.$$"
 	if command -v steer >/dev/null 2>&1; then
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" >/dev/null 2>&1 && return 0
-		steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1 && { rm -f "$2.meta.$$"; return 0; }
+		if steer srs-read "$1" --out "$2" --prefixes-out "$3" --meta-out "$2.meta.$$" >/dev/null 2>&1; then
+			rm -f "$2.meta.$$"
+			return 0
+		fi
 		rm -f "$2.meta.$$"
 	fi
 	command -v sing-box >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 || return 1
@@ -36394,14 +37536,24 @@ _st_nodes_kv() { local t; t="$(_st_nodes)" && cut -f1,5 "$t"; }
 _st_key_hidden() { [ -n "$1" ] && _st_nodes_kv | ZM_W="$1" awk -F'\t' '$2 == ENVIRON["ZM_W"]' | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | grep -q .; }
 
 _st_order_head() {
-	local t hid x all g gi="" of
+	local t hid x all g gi="" of kv
 	[ $# -gt 0 ] || set -- "$ST_SUB_ORDER"
-	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="$(_st_nodes)" || return 0
+	[ "$(_st_pick)" = ping ] && [ -s "$1" ] && t="${_ST_OH_T:-$(_st_nodes)}" || return 0
 	all="$(grep -c . "$t")"
-	hid="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
-	x="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	kv="$(cut -f1,5 "$t" 2>/dev/null)"
+	if [ -n "${_ST_OH_HID_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		hid="$_ST_OH_HID"
+	else
+		hid="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+	fi
+	x="$(printf '%s\n' "$kv" | _zm_excl_hits "$ST_SUB_NOAUTO_MK" "$ST_SUB_NOAUTO" | tr '\n' ' ')"
+	[ -n "$kv" ] || { hid=""; x=""; }
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
-	x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	if [ -n "${_ST_OH_STUB_SET:-}" ] && [ "$t" = "${_ST_OH_T:-}" ]; then
+		x="$_ST_OH_STUB"
+	else
+		x="$(_st_stub_ids "$t" | tr '\n' ' ')"
+	fi
 	[ "$(echo $hid $x | tr ' ' '\n' | grep . | sort -u | wc -l)" -lt "$all" ] && hid="$hid $x"
 	g="$(_st_grp_cur)"; [ -n "$g" ] && gi=" $(_st_grp_ids "$g" "$t" | tr '\n' ' ') "
 	of="$(printf '%s\t' "$@")"
@@ -36479,7 +37631,6 @@ _st_grp_ids() {
 					if (lk[i] == "" || lk[i] != x || gs[i] || ar[i]) continue
 					if (mp != "" && pa[i] != "" && mp != pa[i]) continue
 					if (ms != "" && sa[i] != "" && ms != sa[i]) continue
-					# При равенстве берём сервер с собственным именем, а не строку с именем группы
 					cnt++; sc = ((mp != "" && mp == pa[i]) * 2 + (ms != "" && ms == sa[i])) * 2 + !gn[i]
 					if (sc > bs) { bs = sc; best = i }
 				}
@@ -36515,7 +37666,6 @@ _st_happ_miss() {
 				if (w[i] in K) hit = 1
 				split(w[i], q, "|"); if (q[2] !~ /^(127\.|localhost$|0\.0\.0\.0$|::1?$|\[::1\]$)/) real = 1
 			}
-			# Заглушка провайдера на 127.0.0.1 («Торренты запрещены», «Подключитесь через Happ») — не сервер
 			if (real && !hit) { S[$1] = 1; printf "%s\"%s\"", (c++ ? "," : ""), j($1) }
 		}' "$ST_SUB_GRPS.all"
 }
@@ -36572,7 +37722,6 @@ _st_grps_json() {
 			for (i = 1; i <= n; i++) if (index(p[i], k "=") == 1) return pdec(substr(p[i], length(k) + 2))
 			return ""
 		}
-		# Состав группы (при повторе имени побеждает последняя строка, как и раньше)
 		function ids_of(gname,    nm, j, z, x, mp, ms, best, bs, cnt, sc, i, out) {
 			if (gname in CACHE) return CACHE[gname]
 			nm = split(GW[gname], W, " ")
@@ -36958,36 +38107,8 @@ _st_sub_via_err() {
 	else printf '%s' "VPN не поднят или маршрут занят"; fi
 }
 
-_st_sub_via_note() {
-	local line
-	[ -n "$1" ] || return 0
-	mkdir -p "$ST_VDIR" 2>/dev/null
-	line="$(printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ //; s/ $//')"
-	[ -n "$line" ] || return 0
-	{
-		printf '%s\n' "$(date +%s)"
-		printf '%s\n' "$line"
-	} > "$ST_SUB_VIA_ERR" 2>/dev/null
-	chmod 600 "$ST_SUB_VIA_ERR" 2>/dev/null
-	return 0
-}
-
 _st_sub_via_clear() { rm -f "$ST_SUB_VIA_ERR" 2>/dev/null; return 0; }
 
-_st_sub_via_why() {
-	local t r n
-	ST_VIA_WHY=""; ST_VIA_AGE=""
-	[ -s "$ST_SUB_VIA_ERR" ] || return 1
-	t="$(sed -n '1p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(sed -n '2p' "$ST_SUB_VIA_ERR" 2>/dev/null)"
-	r="$(printf '%s' "$r" | tr -d '\r')"
-	case "$t" in ''|*[!0-9]*) return 1 ;; esac
-	[ -n "$r" ] || return 1
-	n=$(( $(date +%s) - t ))
-	[ "$n" -ge 0 ] || n=0
-	ST_VIA_WHY="$r"; ST_VIA_AGE="$n"
-	return 0
-}
 
 _st_sub_host_ips() {
 	local h="$1" srv o ips a res=""
@@ -37018,7 +38139,6 @@ _st_sub_route_clean() {
 	while ip rule del pref "$ST_SUB_RT_PREF" >/dev/null 2>&1; do :; done
 	ip route flush table "$ST_SUB_RT" >/dev/null 2>&1
 	ST_SUB_RESOLVE=""
-	ST_SUB_RT_ALL=""
 	return 0
 }
 
@@ -37068,7 +38188,6 @@ _st_sub_route_on() {
 	done
 	[ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && echo 2 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null
 	ST_SUB_RESOLVE="$rst"
-	ST_SUB_RT_ALL=1
 	return 0
 }
 
@@ -37078,27 +38197,6 @@ _st_sub_happ_prep() {
 	mkdir -p "$JOBS_DIR"; : > "$JOBS_DIR/jq.try"; _zm_pkg_add jq >/dev/null 2>&1
 }
 
-_st_sub_get_via() {
-	local c dv rc=1 u="$1"
-	ST_SUB_VPN_WHY=""; ST_SUB_RT_WHY=""
-	c="$(_zm_bin curl)" || { _st_sub_via_note "в системе нет curl — качать нечем"; echo "   · Через VPN подписку качать нечем (нет curl) — список не обновлён"; return 1; }
-	_st_sub_vpn_dev || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! $(_st_sub_via_err) — подписку не обновили, остаётся прежний список"; return 1; }
-	dv="$ST_SUB_VPN_DEV"
-	_st_sub_route_on "$dv" "$u" || { _st_sub_via_note "$(_st_sub_via_err)"; echo "   ! Не удалось направить запрос подписки в VPN ($(_st_sub_via_err)) — список не обновлён"; return 1; }
-	echo "   · Подписку качаем через VPN ($dv, раздел ${ST_SEC:-main})"
-	if [ -f "$ST_SUB_URL.happ" ]; then
-		_st_sub_happ_prep
-		_st_sub_curl "$c" "$dv" "$@" happ && rc=0
-		[ "$rc" = 0 ] || echo "   · Как для Happ через VPN не вышло${STL_SUB_ERR:+ ($STL_SUB_ERR)} — пробуем обычным клиентом, тоже через VPN"
-	fi
-	if [ "$rc" != 0 ]; then _st_sub_curl "$c" "$dv" "$@" && rc=0; fi
-	_st_sub_route_off
-	if [ "$rc" != 0 ]; then
-		_st_sub_via_note "через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)}"
-		echo "   ! Через VPN подписка не скачалась${STL_SUB_ERR:+ ($STL_SUB_ERR)} — напрямую не качаем, прежний список остаётся"
-	fi
-	return $rc
-}
 
 _st_sub_get() {
 	local c
@@ -37841,7 +38939,7 @@ _st_nodes_json() {
 }
 
 steer_sub_status() {
-	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh
+	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
 	_st_vpn_ok && ext=true
 	vexit="$(_st_exit)"
 	if [ -s "$ST_SUB" ]; then
@@ -37857,8 +38955,12 @@ steer_sub_status() {
 		mt="$(date -r "$ST_SUB" +%s 2>/dev/null)"
 		if [ "$ext" = true ] && t="$(_st_nodes)"; then
 			list="$(_st_nodes_json "$t")"
-			hidden="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ',' | sed 's/,$//')"
-			stubs="$(_st_stub_ids "$t" | tr '\n' ',' | sed 's/,$//')"
+			hid_sp="$(cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | tr '\n' ' ')"
+			st_sp="$(_st_stub_ids "$t" | tr '\n' ' ')"
+			_ST_OH_HID="$hid_sp"; _ST_OH_HID_SET=1
+			_ST_OH_STUB="$st_sp"; _ST_OH_STUB_SET=1
+			hidden="$(printf '%s' "$hid_sp" | sed 's/ *$//; s/ /,/g')"
+			stubs="$(printf '%s' "$st_sp" | sed 's/ *$//; s/ /,/g')"
 			grps="$(_st_grps_json "$t")"
 			miss="$(_st_happ_miss "$t")"
 		fi
@@ -37868,6 +38970,7 @@ steer_sub_status() {
 		[ -f "$ST_SUB_GRPS.nojq" ] && ! command -v jq >/dev/null 2>&1 && nojq=true
 	fi
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
+	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
 	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
 		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
@@ -37927,18 +39030,22 @@ _st_tcp_one() {
 }
 
 steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov
+	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
 	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	for i in $(printf '%s' "$1" | tr ',' ' '); do
+	ids="$(printf '%s' "$1" | tr ',' ' ')"
+	printf '%s\n' $ids > "$dir/ids"
+	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
+	for i in $ids; do
 		case "$i" in ''|*[!0-9]*) continue ;; esac
-		set -- $(awk -F'\t' -v g="$i" '$1 == g { print $2, $4; exit }' "$t")
-		p="$(_stl_mod_of "$1")"; f="$2"
+		pr=""; f=""
+		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
+		p="$(_stl_mod_of "$pr")"
 		hp=""
-		[ -n "$1" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
+		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
 		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
 		echo "$hp" > "$dir/$i.k"
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
@@ -38317,7 +39424,19 @@ _st_ping_sort() {
 		END {
 			c = 0
 			for (i = 1; i <= NR; i++) if (m[i] > 0) a[++c] = i
-			for (i = 2; i <= c; i++) { x = a[i]; j = i - 1; while (j > 0 && m[a[j]] > m[x]) { a[j + 1] = a[j]; j-- } a[j + 1] = x }
+			for (w = 1; w < c; w *= 2) {
+				for (lo = 1; lo <= c; lo += 2 * w) {
+					mid = lo + w - 1; if (mid > c) mid = c
+					hi = lo + 2 * w - 1; if (hi > c) hi = c
+					i = lo; j = mid + 1; k = 0
+					while (i <= mid && j <= hi) {
+						if (m[a[j]] < m[a[i]]) { t[++k] = a[j]; j++ } else { t[++k] = a[i]; i++ }
+					}
+					while (i <= mid) t[++k] = a[i++]
+					while (j <= hi) t[++k] = a[j++]
+					for (x = 1; x <= k; x++) a[lo + x - 1] = t[x]
+				}
+			}
 			cur = ENVIRON["ZM_CUR"]; h = 0
 			if (c && cur != "") for (i = 1; i <= c; i++) if (n[a[i]] == cur && m[a[i]] <= m[a[1]] + tol) { h = a[i]; break }
 			if (h) print n[h]
@@ -42248,7 +43367,7 @@ _ab_ip_load() {
 		echo "	chain input_bad { type filter hook input priority filter - 5; policy accept; ip saddr @keep4 return; ip saddr @bad4 counter drop; }"
 		echo "	chain output_bad { type filter hook output priority filter - 5; policy accept; ip daddr @keep4 return; ip daddr @bad4 counter drop; }"
 		echo "}"
-		cat $src | awk '!s[$0]++' | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
+		awk '!s[$0]++' "$src" | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
 	} > "$f"
 	if nft -f "$f" >/dev/null 2>"$f.err"; then
 		rm -f "$f" "$f.err"
@@ -53920,6 +55039,11 @@ return view.extend({
 		var wfixCard = E('div', { 'class': 'zm-card' }), wfixBusy = false;
 		var subCard = E('div', { 'class': 'zm-card' });
 		var subData = null, subLoading = false, subInput = '', lat = {}, probing = false, probeDone = 0, probeTotal = 0;
+		var subFlushT = 0;
+		function subFlush() {
+			if (subFlushT) return;
+			subFlushT = setTimeout(function() { subFlushT = 0; renderSub(); }, 150);
+		}
 		var tab = 'svc';
 		try { tab = localStorage.getItem('zm.steer.tab') || 'svc'; } catch (e) {}
 		if (tab === 'sub' || tab === 'warp') tab = 'conn';
@@ -56488,7 +57612,7 @@ return view.extend({
 					else if (tcp > 0 && r) lat[i] = { ok: false, blocked: true, tcp: tcp, why: r.why || '' };
 					else if (tcp > 0) lat[i] = { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' + (res && res.error ? ': ' + res.error : '') };
 					else lat[i] = r ? { ok: false, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why } : { ok: false, why: (res && res.error) || '' };
-				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; renderSub(); });
+				}).catch(function() { if (g === secGen) lat[i] = tcp > 0 ? { ok: true, ms: tcp, tcpOnly: true, why: 'только TCP' } : { ok: false }; }).then(function() { if (g !== secGen) return; probeDone++; subFlush(); });
 			}
 			function nextChunk() {
 				if (!chunks.length || g !== secGen) return Promise.resolve();
@@ -56505,7 +57629,7 @@ return view.extend({
 					});
 				}).catch(function() { if (g === secGen) part.forEach(function(i) { lat[i] = { ok: false }; probeDone++; }); }).then(function() {
 					if (g !== secGen) return;
-					renderSub();
+					subFlush();
 					return nextChunk();
 				});
 			}
@@ -57425,16 +58549,8 @@ return view.extend({
 		panes.byp.appendChild(exclCard);
 		panes.byp.appendChild(xsetCard);
 		var flowEl = E('div', {}), FLOW_TXT = { hw: 'аппаратный', sw: 'программный' };
-		function flowApply() {
-			zm.toast('Применяем поправку для Steer', 'warning');
-			return zm.systemToggleSteerOffloadFix('on').then(function(r) {
-				if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); return; }
-				zm.toast(r.steer_offload_fix ? 'Поправка для Steer применена' : 'Поправка для Steer отключена', 'info');
-				flowCheck(false);
-			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
-		}
 		function startSequence() {
-			var steps = [ function() { return flowCheck(true); } ];
+			var steps = [ function() { return flowCheck(); } ];
 			if (!data.blocker) {
 				steps.push(loadCustom);
 				steps.push(loadExcl);
@@ -57450,25 +58566,15 @@ return view.extend({
 				setTimeout(go, 30000);
 			})();
 		}
-		function flowCheck(ask) {
+				function flowCheck() {
 			if (!data.installed || data.blocker) { flowEl.innerHTML = ''; return null; }
 			return qcall(function() { return zm.systemStatus(); }).then(function(s) {
 				flowEl.innerHTML = '';
 				if (!s || s.error || !s.steer_installed || !FLOW_TXT[s.flow_mode] || s.steer_offload_fix || s.steer_offload_off || s.fw4_tpl === false) return;
-				if (!document.body.classList.contains('zmw-body')) flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [
-					E('span', {}, 'Включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '), а поправка для Steer не применена — трафик секций Steer по кабелю может не идти.' + (data.torrent && data.torrent !== 'allow' ? ' Пока поправка не применена, режим «' + (data.torrent === 'block' ? 'Не пускать' : 'Напрямую') + '» для торрентов может не сработать.' : '')),
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': flowApply }, 'Применить поправку')
-				]));
-				if (!ask) return;
-				return zm.warnOnce('ask_steer_flow', function() { return zm.dialog({
-					title: 'Поправка для Steer не применена',
-					intro: 'На роутере включён Flow Offloading (' + FLOW_TXT[s.flow_mode] + '): установленные соединения ускоряются мимо правил роутера.',
-					blocks: [
-						{ type: 'note', kind: 'warn', text: 'Без поправки трафик секций Steer (VPN, WARP, туннели) по кабелю может перестать идти — сайты не откроются, хотя по Wi‑Fi всё будет работать.' },
-						{ type: 'note', text: 'Поправка не ускоряет только соединения Steer, остальной трафик ускоряется как раньше. Включить и отключить её можно и в разделе «Система».' }
-					],
-					okText: 'Применить поправку', cancelText: 'Оставить как есть'
-				}).then(function(v) { if (v) flowApply(); return true; }); });
+				if (document.body.classList.contains('zmw-body')) return;
+				var lines = [ 'Steer: трафик проходит через Steer не полностью.' ];
+				if (data.torrent && data.torrent !== 'allow') lines.push(E('br'), 'Торренты: режим применяется к трафику не полностью.');
+				flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [ E('span', {}, lines) ]));
 			}).catch(function() {});
 		}
 		[ zm.rebootSlot(), mainCard, hostsWarn, flowEl, logEl, dnsCard, secCard, tabBar, panes.conn, panes.svc, panes.dev, panes.byp, panes.set ].forEach(function(n) { wrap.appendChild(n); });
@@ -62844,12 +63950,14 @@ function z2StratCard(view) {
 			var search = E('input', { 'type': 'search', 'class': 'zm-z2-search', 'placeholder': 'Поиск по названию', 'input': function() { query = search.value.trim().toLowerCase(); draw(); } });
 			var saveB = E('button', { 'class': 'cbi-button cbi-button-action zm-z2-save', 'click': function() { save(); } }, 'Сохранить и применить');
 			var resetB = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { return load(false); }); } }, 'Отменить изменения');
+			var defB = E('button', { 'class': 'cbi-button', 'click': function() { restoreDefault(); } }, 'Восстановить стратегию по умолчанию');
 			function isDirty() { return JSON.stringify(items) !== JSON.stringify(orig); }
 			function say(t, bad) { note.textContent = t || ''; note.style.color = bad ? '#b00020' : ''; }
 			function sync() {
 				saveB.disabled = busy || settling || !isDirty();
         saveB.classList.toggle('zm-z2-dirty', !saveB.disabled);
 				resetB.disabled = busy || settling || !isDirty();
+				defB.disabled = busy || settling;
 				search.disabled = busy || settling;
 				count.textContent = 'Включено ' + items.filter(function(x) { return x.on; }).length + ' из ' + items.length;
 			}
@@ -63008,6 +64116,8 @@ function z2StratCard(view) {
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
+					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+					if (view.z2Fs2Load) view.z2Fs2Load(true);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63053,6 +64163,8 @@ function z2StratCard(view) {
 					load(true);
 					if (view.z2EditorLoad) view.z2EditorLoad();
 					if (view.z2BlobLoad) view.z2BlobLoad();
+					if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+					if (view.z2Fs2Load) view.z2Fs2Load(true);
 					return true;
 				}, function() { fail(); return false; });
 			}
@@ -63060,13 +64172,43 @@ function z2StratCard(view) {
 				if (!isDirty()) return fn();
 				return zm.ask('В списке есть несохранённые изменения. Отбросить их?').then(function(ok) { if (ok) return fn(); });
 			}
+			// Восстановление стандартной стратегии: то же, что «Восстановить файл» в редакторе конфига.
+			function restoreDefault() {
+				var base = 'Скачать стандартный конфиг Zapret2 с GitHub, заменить /etc/config/zapret2 и перезапустить Zapret2? Порядок и состав стратегий станут как после установки.';
+				var pre = isDirty() ? 'Несохранённые изменения списка будут потеряны. ' : '';
+				busy = true; draw();
+				zm.z2ConfGet().then(function(res) {
+					busy = false; draw();
+					var cc = (res && !res.error) ? String(res.content || '') : '';
+					if (/#nochange/.test(cc)) pre += 'В конфиге есть маркер #nochange (стратегия помечена как «не трогать») — он будет потерян. ';
+					return zm.ask(pre + base);
+				}, function() { busy = false; draw(); return zm.ask(pre + base); }).then(function(ok) {
+					if (ok !== true) return;
+					busy = true; draw();
+					zm.toast('Скачиваем стандартный конфиг…', 'info');
+					return zm.z2ConfRestore().then(function(res) {
+						busy = false;
+						if (res.error) { say(res.error, true); draw(); zm.toast('Ошибка: ' + res.error, 'error'); return; }
+						var msg = res.running ? 'Стратегия восстановлена по умолчанию, Zapret2 перезапущен' : 'Стратегия восстановлена по умолчанию. Zapret2 остановлен — запустите его кнопкой выше';
+						say(msg, !res.running);
+						draw();
+						zm.toast(msg, res.running ? 'info' : 'warning', res.running ? 4000 : 12000);
+						zm.changed({ svc: 'zapret2' });
+						if (view.z2EditorLoad) view.z2EditorLoad();
+						if (view.z2BlobLoad) view.z2BlobLoad();
+						if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+						if (view.z2Fs2Load) view.z2Fs2Load(true);
+						load(true);
+					}, function() { fail(); });
+				});
+			}
 			var node = E('div', { 'class': 'zm-card zm-z2-editor zm-z2-strat' }, [
 				E('div', { 'class': 'zm-z2-head' }, [ E('h3', {}, 'Стратегии Zapret2'), count ]),
 				E('p', { 'class': 'zm-hint' }, 'Перетащите стратегию за ⋮⋮ или за любое место строки. Стрелки ▲ ▼ — для точной подстройки. Поиск отключает перетаскивание.'),
 				E('div', { 'class': 'zm-z2-tools' }, [ search ]),
 				sumLine,
 				list,
-				E('div', { 'class': 'zm-actions' }, [ saveB, resetB ]),
+				E('div', { 'class': 'zm-actions' }, [ saveB, resetB, defB ]),
 				note
 			]);
 			view.z2StratLoad = function() { if (!isDirty() && !drag && !settling) load(true); };
@@ -63080,30 +64222,33 @@ function z2StratCard(view) {
 			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
 			var base = '';
-			var SEL = { 'class': 'cbi-input-select', 'style': 'flex:1 1 auto; min-width:0; width:auto; max-width:100%' };
-			var SEL2 = { 'class': 'cbi-input-select', 'style': 'flex:0 1 15em; min-width:9em; width:auto' };
-			var INP = { 'class': 'cbi-input-text', 'style': 'width:9.5em; font-family:monospace', 'inputmode': 'numeric' };
+			// отпечаток последнего прочитанного конфига: по нему видно, что конфиг сменили снаружи
+			var confSig = '';
+			// Ширину задаёт сетка .zm-fs2-form: свои flex/width тут только мешают.
+			var SEL = { 'class': 'cbi-input-select', 'style': 'width:100%; max-width:100%; min-width:0' };
+			var INP = { 'class': 'cbi-input-text', 'style': 'width:100%; min-width:0; font-family:monospace', 'inputmode': 'numeric' };
 			var fileSel = E('select', SEL);
 			var gfSel = E('select', SEL);
 			var gfTcp = E('input', INP);
 			var gfUdp = E('input', INP);
-			var gameSel = E('select', SEL2);
-			var discSel = E('select', SEL2);
+			var gameSel = E('select', SEL);
+			var discSel = E('select', SEL);
 			var ytSel = E('select', SEL);
-			var tcpWrap = E('span', { 'class': 'zm-hint' }, 'TCP');
-			var udpWrap = E('span', { 'class': 'zm-hint' }, 'UDP');
+			var tcpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'TCP');
+			var udpWrap = E('span', { 'class': 'zm-fs2-tag' }, 'UDP');
 			// Панель «что стоит сейчас»: имя набора и его характеристики из последней замены.
-			// Стратегии при смене полей не читаем — разбор только по кнопке «Заменить».
+			// Стратегии при смене полей не читаем — разбор только по кнопке «Применить стратегию».
 			var curBox = E('div', { 'class': 'zm-fs2-cur', 'style': 'display:none' });
 			var ulBox = E('div', {});
-			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Заменить');
+			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Применить стратегию');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
+			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
 			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
-				'ws-disorder': 'включён: disorder (как в Flowseal)',
-				'ws-disorder2': 'включён: disorder 2',
-				'ws-fake': 'включён: fake',
+				'ws-disorder': 'disorder',
+				'ws-disorder2': 'disorder 2',
+				'ws-fake': 'fake (на роутере может не работать)',
 				'disabled': 'выключен'
 			};
 			var GF = { 'disabled': 'выключен', 'tcp': 'TCP', 'udp': 'UDP', 'all': 'TCP и UDP' };
@@ -63176,11 +64321,31 @@ function z2StratCard(view) {
 					gameSel.value, discSel.value, ytSel.value, ulOn ? 1 : 0].join('\u0001');
 			}
 
+			// Сравнение только с собственным снимком обманывало: после перечитывания снимок
+			// равен полям, и кнопка гасла, даже если в конфиге уже другая стратегия.
+			// Применение меняет конфиг всегда, когда в роутере сейчас не набор Flowseal
+			// (штатный конфиг, правка руками, чужая стратегия) или когда выбран другой файл.
+			function configOther() {
+				var org = String(cur.origin || '');
+				if (!org) return false;
+				if (org !== 'flowseal') return true;
+				return !!(cur.path && fileSel.value && cur.path !== fileSel.value);
+			}
+
 			function refreshB() {
-				var hot = !busy && !!fileSel.value && (!base || snap() !== base);
+				var diff = !!(base && snap() !== base), other = configOther();
+				var hot = !busy && !!fileSel.value && (!base || diff || other);
 				applyB.disabled = !hot;
 				applyB.classList.toggle('zm-fs2-hot', hot);
-				applyB.title = hot ? 'Применить выбранное' : 'Ничего не изменено';
+				applyB.title = !hot ? 'Ничего не изменено — в конфиге уже этот набор'
+					: (other && !diff) ? 'Применить как есть: в конфиге сейчас другая стратегия'
+					: 'Применить выбранное';
+				// Пояснение под кнопкой: поля не трогали, а кнопка живая — почему.
+				var why = !busy && !!fileSel.value && other && !diff;
+				whyEl.style.display = why ? '' : 'none';
+				if (why) whyEl.textContent = cur.origin === 'flowseal'
+					? 'Выбран другой файл — применение заменит текущий набор.'
+					: 'В конфиге сейчас не набор Flowseal — «Применить стратегию» перезапишет его выбранным файлом. Поля менять не нужно.';
 			}
 
 			function lock(on) {
@@ -63202,12 +64367,32 @@ function z2StratCard(view) {
 				refreshB();
 			}
 
+			// Длинное имя файла браузер обрезает в селекте без многоточия — дублируем значение
+			// в подсказку, чтобы его можно было прочитать целиком, не раздвигая карточку.
+			function tipSel(sel) {
+				function upd() {
+					var o = sel.options[sel.selectedIndex];
+					sel.title = o ? o.textContent : '';
+				}
+				sel.addEventListener('change', upd);
+				sel.zmTip = upd;
+				upd();
+			}
+			function tips() {
+				[fileSel, gfSel, gameSel, discSel, ytSel].forEach(function(s) { if (s.zmTip) s.zmTip(); });
+			}
+			[fileSel, gfSel, gameSel, discSel, ytSel].forEach(tipSel);
+			function fsRow(label, node) {
+				return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, label), node ]);
+			}
+
 			function setVal(sel, v) {
 				var i, want = String(v || '').replace(/\.bin$/, '');
 				if (!want) return false;
 				for (i = 0; i < sel.options.length; i++) {
 					if (String(sel.options[i].value).replace(/\.bin$/, '') === want) {
 						sel.value = sel.options[i].value;
+						if (sel.zmTip) sel.zmTip();
 						return true;
 					}
 				}
@@ -63223,6 +64408,7 @@ function z2StratCard(view) {
 					sel.appendChild(o);
 				});
 				if (pick) setVal(sel, pick);
+				if (sel.zmTip) sel.zmTip();
 			}
 			// Что стоит сейчас: имя набора и его характеристики. Если применять было нечего — панели нет.
 			function curFace(n) { return String(n || "").replace(/\.bin$/, ""); }
@@ -63300,8 +64486,9 @@ function z2StratCard(view) {
 				}).catch(function() {});
 			}
 
-			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Заменить».
-			function loadFiles() {
+			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
+			function loadFiles(keepPick) {
+				var pick = keepPick ? String(fileSel.value || '') : '';
 				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
 				return zm.fs2List().then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
@@ -63314,19 +64501,31 @@ function z2StratCard(view) {
 						o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
 						fileSel.appendChild(o);
 					});
-					if (last.path && files.some(function(f) { return f.path === last.path; })) fileSel.value = last.path;
+					// Что показать в списке. Конфиг сменили снаружи (восстановление по умолчанию,
+					// сохранение в редакторе, перезапуск) — показываем файл, который лежит в конфиге.
+					// Свой конфиг не трогали — оставляем выбор пользователя как есть.
+					var sig = [c.origin || '', c.path || '', c.fp || '', c.blocks || ''].join('|');
+					var moved = !!confSig && sig !== confSig;
+					confSig = sig;
+					var has = function(x) { return !!x && files.some(function(f) { return f.path === x; }); };
+					var want = (moved && has(c.path)) ? c.path : '';
+					if (!want && has(pick)) want = pick;
+					if (!want && has(last.path)) want = last.path;
+					if (!want && has(c.path)) want = c.path;
+					if (want) fileSel.value = want;
 					if (last.gf) gfSel.value = last.gf;
 					if (last.ytws) ytSel.value = last.ytws;
 					if (last.gf_tcp) gfTcp.value = last.gf_tcp;
 					if (last.gf_udp) gfUdp.value = last.gf_udp;
 					if (last.game) setVal(gameSel, last.game);
 					if (last.discord) setVal(discSel, last.discord);
+					tips();
 					ulOn = String(res.ulist) === '1';
 					cur = {
 						name: c.name || '', live: !!c.live, first: res.now || '',
 						origin: c.origin || '', fp: c.fp || '', at: c.at || 0, was: c.was || '',
 						gf: c.gf || '', gf_tcp: c.gf_tcp || '', gf_udp: c.gf_udp || '',
-						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || ''
+						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '', path: c.path || ''
 					};
 					drawCur();
 					say('');
@@ -63336,7 +64535,7 @@ function z2StratCard(view) {
 				}).catch(function(e) { say(why(e), true); });
 			}
 
-			// первые ~секунду после «Заменить» может прилететь ещё результат прошлой операции:
+			// первые ~секунду после «Применить стратегию» может прилететь ещё результат прошлой операции:
 			// его не показываем и не даём ему остановить опрос.
 			function drawJob(j) {
 				if (!j || !j.ok) return;
@@ -63380,18 +64579,29 @@ function z2StratCard(view) {
 				appendLog(lines);
 				cur = {
 					name: nm, live: true, origin: 'flowseal', fp: res.fp || '', at: 0, was: nm, first: '',
+					path: fileSel.value || '',
 					gf: res.gf || gfSel.value, gf_tcp: res.gf_tcp || gfTcp.value, gf_udp: res.gf_udp || gfUdp.value,
 					game: gameSel.value, discord: discSel.value, ytws: res.ytws || ytSel.value,
 					ports_tcp: res.ports_tcp || '', ports_udp: res.ports_udp || '',
 					blocks: res.installed != null ? res.installed : ''
 				};
 				drawCur();
+				// Кнопка и подсказка под ней считаются по cur. lock(false) выше сработал до того,
+				// как cur стал новым, — пересчитываем ещё раз, иначе «Выбран другой файл» и живая
+				// кнопка висят от прошлого набора, хотя стратегия уже применена.
+				refreshB();
+				// Перечитываем список с роутера: он подтвердит, какой файл реально лёг в конфиг,
+				// поставит метку «установлена» и подтянет отпечаток с временем.
+				loadFiles(true);
 				zm.toast(res.running === false
 					? 'Стратегия применена. Zapret2 остановлен — включите его кнопкой выше'
 					: 'Стратегия применена, Zapret2 перезапущен', res.running === false ? 'warning' : 'info');
 				zm.changed({ svc: 'zapret2' });
+				// Конфиг сменили: обновляем список стратегий, блобы, сводку на главной и редактор.
 				if (view.z2StratLoad) view.z2StratLoad();
 				if (view.z2BlobLoad) view.z2BlobLoad();
+				if (view.z2EditorLoad) view.z2EditorLoad();
+				if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
 			}
 
 			function apply() {
@@ -63457,33 +64667,35 @@ function z2StratCard(view) {
 			lock(false);
 			loadBins().then(function() { return loadFiles(); });
 			// обновление по явному действию: переоткрытие панели. При смене полей ничего не читаем.
-			view.z2Fs2Load = function() { if (!busy) loadFiles(); };
+			// Обновление по внешнему событию (сменили конфиг, перезапустили Zapret2):
+			// выбор в списке файлов не сбрасываем, частые вызовы гасим.
+			var fs2SyncAt = 0;
+			view.z2Fs2Load = function(force) {
+				if (busy) return;
+				if (!force && Date.now() - fs2SyncAt < 2000) return;
+				fs2SyncAt = Date.now();
+				loadFiles(true);
+			};
 
 			return E('div', { 'class': 'zm-card zm-z2-fs2' }, [
 				E('h3', {}, 'Стратегии Flowseal'),
 				E('p', { 'class': 'zm-hint' },
 					'Стратегия из Flowseal/zapret-discord-youtube встаёт вместо всех текущих блоков Zapret2. ' +
-					'Сначала выставьте, что нужно, и нажмите «Заменить» — файл читается и применяется только в этот момент. ' +
+					'Сначала выставьте, что нужно, и нажмите «Применить стратегию» — файл читается и применяется только в этот момент. ' +
 					'Порты захвата, списки, домены, ipset, блобы и lua подставляются из файла и доскачиваются сами.'),
 				curBox,
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Стратегия'), fileSel ]),
-				E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, 'Игровой фильтр'), gfSel ]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Порты игры'),
-					tcpWrap, gfTcp, udpWrap, gfUdp
-				]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Фейк game'),
-					gameSel,
-					E('span', { 'class': 'zm-label', 'style': 'margin-left:10px' }, 'Фейк discord'),
-					discSel
-				]),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'YouTube WS'),
-					ytSel
+				// Все поля в одном блоке: подписи одной колонкой, поля одной ширины.
+				E('div', { 'class': 'zm-fs2-form' }, [
+					fsRow('Стратегия', fileSel),
+					fsRow('Игровой фильтр', gfSel),
+					fsRow('Порты игры', E('div', { 'class': 'zm-fs2-ports' }, [ tcpWrap, gfTcp, udpWrap, gfUdp ])),
+					fsRow('Фейк game', gameSel),
+					fsRow('Фейк discord', discSel),
+					fsRow('YouTube WS', ytSel)
 				]),
 				ulBox,
 				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
+				whyEl,
 				note,
 				logEl
 			]);
@@ -63674,6 +64886,7 @@ function z2StratCard(view) {
 
 		function z2ConfCard(view) {
 			var busy = false, btn = {};
+			var loadedText = '';   // что лежит в textarea по последнему чтению с диска
 			var ta = E('textarea', { 'class': 'zm-config-editor zm-z2-ta', 'spellcheck': 'false' });
 			var note = E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 0' });
 			var bar = zm.editorBar(ta, {
@@ -63694,6 +64907,8 @@ function z2StratCard(view) {
 					busy = false; sync();
 					if (res.error) { say(res.error, true); zm.toast(res.error, 'error'); return; }
 					bar.reset(res.content || '');
+					loadedText = String(res.content || '');
+					staleEl.style.display = 'none';
 					if (view.z2BlobShowLog) zm.logTail('z2_blobs').then(function(r) { var t = [].concat(r.lines || []).join('\n'); if (t) view.z2BlobShowLog(t); }, function() {});
 					var cc = res.content || '';
 					say('Загружено из /etc/config/zapret2: стратегий ' + (cc.match(/^config strategy /gm) || []).length + ', блобов ' + (cc.match(/^config blob /gm) || []).length + ', строк ' + cc.split('\n').length + '.');
@@ -63717,6 +64932,8 @@ function z2StratCard(view) {
           zm.changed({ svc: 'zapret2' });
           if (view.z2StratLoad) view.z2StratLoad();
           if (view.z2BlobLoad) view.z2BlobLoad();
+          if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
+          if (view.z2Fs2Load) view.z2Fs2Load(true);
           return true;
         }, function() { fail(); return false; });
       }
@@ -63749,6 +64966,10 @@ function z2StratCard(view) {
 				a.click();
 				setTimeout(function() { URL.revokeObjectURL(url); if (a.parentNode) a.parentNode.removeChild(a); }, 1000);
 			}
+			var staleEl = E('div', { 'class': 'zm-z2-stale', 'style': 'display:none' }, [
+				E('span', {}, 'Файл на диске изменился — открытый текст устарел.'),
+				E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { load(false); } }, 'Перечитать')
+			]);
 			var fileIn = E('input', { 'type': 'file', 'style': 'display:none', 'change': onFile });
 			btn.reload = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { return load(false); }); } }, 'Перечитать файл');
 			btn.upload = E('button', { 'class': 'cbi-button', 'click': function() { guard(function() { fileIn.click(); }); } }, 'Загрузить файл');
@@ -63758,12 +64979,113 @@ function z2StratCard(view) {
 				E('h3', {}, 'Редактор конфига Zapret2'),
 				E('p', { 'class': 'zm-hint' }, 'Файл /etc/config/zapret2 целиком. «Сохранить и применить» записывает файл и перезапускает Zapret2.'),
 				E('div', { 'class': 'zm-actions' }, [ btn.reload, btn.upload, btn.save, btn.restore ]),
-				ta, bar, note, fileIn
+				staleEl, ta, bar, note, fileIn
 			]);
 			load(true);
-			view.z2EditorLoad = function() { if (!bar.dirty()) load(true); };
+			// Файл всегда актуален: любое изменение конфига и перезапуск Zapret2 заставляют
+			// редактор перечитать диск. Несохранённые правки не затираем — вместо этого
+			// показываем полосу «файл изменился» с кнопкой «Перечитать».
+			view.z2EditorLoad = function(force) {
+				if (busy) return;
+				if (force || !bar.dirty()) { load(true); return; }
+				zm.z2ConfGet().then(function(res) {
+					if (!res || res.error) return;
+					if (String(res.content || '') !== loadedText) staleEl.style.display = '';
+				}, function() {});
+			};
 			return panel;
 		}
+
+		// Сводка «что применено» для карточки Zapret2 — как в карточке Zapret:
+		// стратегия из конфига и включённые блоки. Один запрос при открытии вкладки,
+		// дальше кэш: карточка перерисовывается на каждый переключатель и статус.
+		var z2InfoCache = { at: 0, data: null }, z2InfoBox = null;
+
+		function z2InfoLoad() {
+			if (z2InfoCache.data && Date.now() - z2InfoCache.at < 6000) return Promise.resolve(z2InfoCache.data);
+			function ask(fn) {
+				try {
+					return fn().then(function(r) { return (r && !r.error) ? r : null; }, function() { return null; });
+				} catch (e) { return Promise.resolve(null); }
+			}
+			return Promise.all([ ask(zm.fs2List), ask(zm.z2StratGet) ]).then(function(r) {
+				var o = { cur: (r[0] && r[0].cur) || {}, items: (r[1] && r[1].items) || [] };
+				z2InfoCache = { at: Date.now(), data: o };
+				return o;
+			}, function() { return { cur: {}, items: [] }; });
+		}
+
+		function z2InfoFill(box, o) {
+			box.innerHTML = '';
+			var cur = o.cur || {}, list = o.items || [], on = [], rows = [], i, v;
+			var face = function(x) { return String(x || '').replace(/\.bin$/, ''); };
+			var chip = function(cls, text, title) {
+				return E('span', { 'class': 'zm-badge ' + cls, 'title': title || '' }, [ E('span', { 'class': 'zm-dot' }), text ]);
+			};
+			var part = function(text, title) { return E('span', { 'class': 'zm-zc-part', 'title': title || '' }, text); };
+			// Подписи в одной колонке, значения в другой: строки не разъезжаются по ширине,
+			// длинные наборы плашек переносятся, а не обрезаются по краю карточки.
+			var row = function(label, vals) {
+				return E('div', { 'class': 'zm-zc-row zm-z2-irow' }, [ E('span', { 'class': 'zm-zc-label' }, label),
+					E('div', { 'class': 'zm-zc-vals' }, vals) ]);
+			};
+			for (i = 0; i < list.length; i++) if (list[i].on) on.push(face(list[i].name));
+			// Стратегию называем только если в конфиге лежит набор Flowseal. Штатный конфиг
+			// Zapret2 и правленый вручную на главной карточке стратегией не подписываем.
+			var org = String(cur.origin || ''), name = face(cur.name || cur.was);
+			if (org === 'flowseal' && name) {
+				rows.push(row('Стратегия', [ E('b', {}, name),
+					chip('zm-ok', 'применена', 'Конфиг совпадает с набором, записанным при применении') ]));
+			}
+			// Включённые блоки — секции config strategy с option enabled '1'
+			if (list.length) {
+				v = [];
+				if (!on.length) v.push(chip('zm-off', 'блоки не включены', 'Все секции config strategy выключены — Zapret2 не обрабатывает трафик'));
+				else {
+					v.push(chip('zm-ok', 'блоков ' + on.length, 'Включено секций config strategy: ' + on.length + ' из ' + list.length));
+					for (i = 0; i < on.length && i < 8; i++) v.push(part(on[i]));
+					if (on.length > 8) v.push(part('+' + (on.length - 8), on.slice(8).join(' ')));
+				}
+				rows.push(row('Включено', v));
+			}
+			// Параметры применённого набора: порты, игровой фильтр, фейки, YouTube
+			v = [];
+			if (cur.ports_tcp) v.push(part('TCP ' + cur.ports_tcp));
+			if (cur.ports_udp) v.push(part('UDP ' + cur.ports_udp));
+			if (cur.gf && cur.gf !== 'disabled') {
+				var gt = String(cur.gf_tcp || '—'), gu = String(cur.gf_udp || '—');
+				v.push(part('игровой фильтр ' + (gt === gu ? gt : 'TCP ' + gt + ' · UDP ' + gu)));
+			}
+			if (cur.game) v.push(part('фейк game ' + face(cur.game)));
+			if (cur.discord) v.push(part('фейк discord ' + face(cur.discord)));
+			if (cur.ytws && cur.ytws !== 'disabled') v.push(part('YouTube ' + String(cur.ytws).replace(/^ws-/, '')));
+			if (v.length) rows.push(row('Параметры', v));
+			for (i = 0; i < rows.length; i++) box.appendChild(rows[i]);
+			box.style.display = rows.length ? '' : 'none';
+		}
+
+
+		function z2InfoRefresh(delay) {
+			z2InfoCache = { at: 0, data: null };
+			if (!z2InfoBox) return;
+			var box = z2InfoBox;
+			setTimeout(function() {
+				z2InfoLoad().then(function(o) { z2InfoFill(box, o); }, function() {});
+			}, delay || 0);
+		}
+		view.z2InfoRefresh = z2InfoRefresh;
+
+		// Одна точка обновления: сводка на главной карточке, панель «Сейчас в конфиге»
+		// в «Стратегиях Flowseal», список стратегий, блобы и редактор конфига.
+		view.z2RefreshAll = function(delay) {
+			z2InfoRefresh(delay);
+			setTimeout(function() {
+				if (view.z2Fs2Load) view.z2Fs2Load();
+				if (view.z2StratLoad) view.z2StratLoad();
+				if (view.z2BlobLoad) view.z2BlobLoad();
+				if (view.z2EditorLoad) view.z2EditorLoad();
+			}, (delay || 0) + 200);
+		};
 
 		function renderCards(d) {
 			cards.innerHTML = '';
@@ -63811,28 +65133,36 @@ function z2StratCard(view) {
 			var z2Block = d.zapret2 !== 'installed' && d.zapret === 'installed' && !d.expert;
 
 			if (z2Block) {
-				cards.appendChild(zm.blockCard(E('div', { 'class': 'zm-card' }), 'Zapret2', 'Только для 64-битных ARM-роутеров (aarch64). Несовместим с основным Zapret.', 'Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret.'));
+				cards.appendChild(zm.blockCard(E('div', { 'class': 'zm-card' }), 'Zapret2', '', 'Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret.'));
 				return;
 			}
-			var z2Card = E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Zapret2'),
-				E('div', { 'class': 'zm-row' }, [
-					E('span', { 'class': 'zm-label' }, 'Статус'),
-					d.zapret2 === 'installed'
-						? zm.badge(d.zapret2_running === true, 'запущен', 'остановлен')
-						: zm.badge(false, '', 'не установлен')
-				]),
-				E('div', { 'class': 'zm-row zm-z2-ver' }, [
-					E('span', { 'class': 'zm-label' }, 'Версия'),
-					E('span', {}, [
-						String(d.zapret2_ver || '—'),
-						(d.zapret2 === 'installed' && d.zapret2_upd) ? E('span', { 'class': 'zm-badge zm-warn', 'style': 'margin-left:8px', 'title': 'В репозитории есть версия новее' }, [ E('span', { 'class': 'zm-dot' }), 'есть ' + String(d.zapret2_latest || 'новее') ]) : ''
+			var z2Rows = [
+				E('div', { 'class': 'zm-zc-row' }, [
+					E('span', { 'class': 'zm-zc-label' }, 'Статус'),
+					E('div', { 'class': 'zm-zc-vals' }, [
+						d.zapret2 === 'installed'
+							? zm.badge(d.zapret2_running === true, 'запущен', 'остановлен')
+							: zm.badge(false, '', 'не установлен')
 					])
-				]),
-				E('p', { 'class': 'zm-hint' }, 'Только для 64-битных ARM-роутеров (aarch64). Несовместим с основным Zapret.'),
-				E('div', { 'class': 'zm-actions' }, z2Actions)
-			]);
-			if (d.zapret2 !== 'installed') z2Card.removeChild(z2Card.querySelector('.zm-z2-ver'));
+				])
+			];
+			if (d.zapret2 === 'installed') {
+				z2Rows.push(E('div', { 'class': 'zm-zc-row' }, [
+					E('span', { 'class': 'zm-zc-label' }, 'Версия'),
+					E('div', { 'class': 'zm-zc-vals' }, [
+						E('span', { 'class': 'zm-z2-ver-v' }, String(d.zapret2_ver || '—')),
+						d.zapret2_upd
+							? E('span', { 'class': 'zm-badge zm-warn', 'title': 'В репозитории есть версия новее' },
+								[ E('span', { 'class': 'zm-dot' }), 'есть ' + String(d.zapret2_latest || 'новее') ])
+							: ''
+					])
+				]));
+			}
+			var z2Card = E('div', { 'class': 'zm-card zm-zc zm-z2-main' },
+				[ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret2') ]) ]
+					.concat(z2Rows)
+					.concat([ E('div', { 'class': 'zm-actions' }, z2Actions) ]));
+
 			if (d.zapret2 === 'installed') {
 				var vsOn = d.vpnskip === true;
 				if (typeof d.zapret2_boot === 'boolean') {
@@ -63865,6 +65195,12 @@ function z2StratCard(view) {
 							renderCards(res);
 						}).catch(function() { view.vsBusy = false; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
 					}, !!(view.busy2 || view.vsBusy)));
+				// Что применено сейчас: строки заполняются, когда роутер ответит
+				z2InfoCache = { at: 0, data: null };   // после перерисовки сводка читается заново
+				z2Card.appendChild(E('hr', { 'class': 'zm-z2-sep' }));
+				z2InfoBox = E('div', { 'class': 'zm-z2-info', 'style': 'display:none' });
+				z2Card.appendChild(z2InfoBox);
+				(function(box) { z2InfoLoad().then(function(o) { z2InfoFill(box, o); }, function() {}); })(z2InfoBox);
 			}
 
 			var z2Container = E('div', {});
@@ -63921,6 +65257,7 @@ function z2StratCard(view) {
 				if (d && !d.error) view.renderCards(d);
 				zm.toast(ok ? OK[action] || 'Готово' : (want ? 'Zapret2 не запустился' : 'Zapret2 не остановился — попробуйте ещё раз'), ok ? 'info' : 'error');
 				zm.changed({ svc: 'zapret2' });
+				if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
 			};
 			view.busy2 = true;
 			zm.zapret2Action(action).then(function(res) {
@@ -63945,7 +65282,7 @@ function z2StratCard(view) {
 					if (ok && (action === 'install' || action === 'remove')) {
 						view.bannerEl.innerHTML = '';
 						view.bannerEl.appendChild(action === 'install'
-							? zm.refreshBanner('В меню LuCI добавлен пункт Zapret2 — выйдите и зайдите заново, чтобы он открывался.')
+							? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
 							: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
 					}
 				});
@@ -64018,8 +65355,24 @@ html.zm-theme-dark .zm-card {
 .zm-zc-vals { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
 .zm-zc-acts { margin: 0 !important; justify-content: flex-end; }
 .zm-zc-part { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; max-width: 100%; padding: 4px 10px; border-radius: 9px; border: 1px solid rgba(127,127,127,.25); background: rgba(127,127,127,.07); font-weight: 600; overflow-wrap: anywhere; }
+
+/* Главная карточка Zapret2: та же сетка, что у карточки Zapret — подписи в одну колонку. */
+.zm-z2-main .zm-zc-head { margin-bottom: 2px; }
+.zm-z2-main .zm-zc-head h3 { margin: 0 !important; }
+.zm-z2-main .zm-zc-row { grid-template-columns: 108px minmax(0, 1fr); margin-top: 9px; }
+.zm-z2-main .zm-actions { margin: 14px 0 0 !important; row-gap: 8px; }
+.zm-z2-main .zm-z2-ver-v { font-weight: 600; }
+.zm-z2-main .zm-z2-sep { height: 1px; margin: 14px 0 0; border: 0; background: rgba(127,127,127,.22); }
+.zm-z2-main .zm-z2-info .zm-zc-row { margin-top: 11px; }
+.zm-z2-main .zm-z2-info .zm-zc-part { font-size: 12.5px; }
+/* «Файл на диске изменился» в редакторе конфига */
+.zm-z2-stale { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 12px; border-radius: 9px; border: 1px solid rgba(196,138,0,.38); background: rgba(226,168,0,.10); font-size: 12.5px; }
+.zm-z2-stale .cbi-button { margin: 0 !important; }
+/* Пояснение, почему «Применить стратегию» активна без правок полей */
+.zm-fs2-why { max-width: 62em; opacity: .85; }
 .zm-zc-part small { font-weight: 400; font-size: 12px; opacity: .7; }
 @media (max-width: 760px) { .zm-zc-row { grid-template-columns: 1fr; gap: 6px; } .zm-zc-label { padding-top: 0; } }
+@media (max-width: 760px) { .zm-z2-main .zm-zc-row { grid-template-columns: minmax(0, 1fr); gap: 5px; } .zm-z2-main .zm-z2-info .zm-zc-row { margin-top: 13px; } }
 .zm-row > span:last-child { overflow-wrap: anywhere; }
 .zm-row.zm-chk { flex-wrap: nowrap; align-items: baseline; }
 .zm-row.zm-chk > .zm-chk-h { flex: 0 0 104px; min-width: 0; }
@@ -64085,6 +65438,37 @@ html.zm-theme-dark .zm-tile.zm-tile-off { color: #ff7b72; }
 html.zm-theme-dark .zm-refresh-banner { color: #e3b341; }
 
 .zm-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+/* Форма Flowseal: подпись слева, поле справа, у всех строк одни и те же колонки.
+   Раньше строки были flex-ом: подпись подпирала поле, селект уезжал за край
+   карточки, длинное значение обрезалось, а страница уезжала в горизонтальную прокрутку. */
+.zm-fs2-form { display: flex; flex-direction: column; gap: 10px; margin: 14px 0 0; }
+.zm-fs2-form > .zm-row { display: grid; grid-template-columns: 8.6em minmax(0, 1fr); align-items: center; gap: 4px 12px; margin: 0; font-size: 13px; }
+.zm-fs2-form > .zm-row > .zm-label { min-width: 0; line-height: 1.35; }
+.zm-fs2-form select, .zm-fs2-form input { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; margin: 0; }
+.zm-fs2-form select { text-overflow: ellipsis; }
+/* Общая сетка на всю форму: колонку подписи задаёт самая длинная подпись, поэтому
+   все подписи стоят столбиком и все поля начинаются с одного x. Где display:contents
+   не понимают, остаётся сетка в каждой строке с колонкой подписи 8.6em. */
+@supports (display: contents) {
+	.zm-fs2-form { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 10px 12px; }
+	.zm-fs2-form > .zm-row { display: contents; }
+}
+
+/* Порты игры: TCP и UDP делят строку поровну, значения видны целиком */
+.zm-fs2-ports { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
+.zm-fs2-ports > .zm-fs2-tag { font-size: 12px; opacity: .6; white-space: nowrap; }
+
+/* Средняя ширина: две пары «подпись + поле» уже не влезают — TCP и UDP друг под другом */
+@media (max-width: 740px) {
+	.zm-fs2-ports { grid-template-columns: auto minmax(0, 1fr); }
+}
+
+/* Узкая панель: подпись встаёт над полем, сетка возвращается к построчной */
+@media (max-width: 560px) {
+	.zm-fs2-form { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+	.zm-fs2-form > .zm-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; margin-bottom: 7px; }
+}
+
 .zm-fs2-list { margin: 10px 0 0; max-height: 22em; overflow: auto; border: 1px solid rgba(128,128,128,.25); border-radius: 6px; }
 .zm-fs2-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .zm-fs2-table th { text-align: left; font-weight: 600; padding: 5px 8px; opacity: .7; border-bottom: 1px solid rgba(128,128,128,.25); }
@@ -68255,14 +69639,15 @@ var CREDITS = [
 	{ g: 'block', product: 'zapret, zapret2', author: 'bol-van', url: 'https://github.com/bol-van' },
 	{ g: 'block', product: 'zapret-openwrt', author: 'remittor', url: 'https://github.com/remittor/zapret-openwrt' },
 	{ g: 'block', product: 'Zapret2, сервер удалённого доступа', author: 'routerich', url: 'https://github.com/routerich' },
+	{ g: 'block', product: 'zapret2-openwrt (сборки пакетов)', author: 'alex0310', url: 'https://github.com/alex0310/zapret2-openwrt' },
 	{ g: 'block', product: 'стратегии Flowseal', author: 'Flowseal', url: 'https://github.com/Flowseal/zapret-discord-youtube' },
 	{ g: 'block', product: 'ByeDPI', author: 'hufrea', url: 'https://github.com/hufrea/byedpi' },
 	{ g: 'block', product: 'ByeDPI-OpenWrt', author: 'DPITrickster', url: 'https://github.com/DPITrickster/ByeDPI-OpenWrt' },
 	{ g: 'block', product: 'zapret4rocket (список РКН)', author: 'IndeecFOX', url: 'https://github.com/IndeecFOX/zapret4rocket' },
 	{ g: 'block', product: 'dpi-checkers', author: 'hyperion-cs', url: 'https://github.com/hyperion-cs/dpi-checkers' },
-	{ g: 'block', product: 'список доменов для теста YouTube', author: 'romanvht', url: 'https://github.com/romanvht' },
 	{ g: 'vpn', product: 'sTGWS, Steer, каталог списков', author: 'xyzmean', url: 'https://github.com/xyzmean' },
-	{ g: 'vpn', product: 'NetShift (основа Forkozz)', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
+	{ g: 'vpn', product: 'сборки Steer (репозиторий релизов)', author: 'splify2', url: 'https://github.com/splify2/releases' },
+	{ g: 'vpn', product: 'NetShift / Forkozz', author: 'yandexru45', url: 'https://github.com/yandexru45/netshift' },
 	{ g: 'vpn', product: 'sing-box', author: 'SagerNet', url: 'https://github.com/SagerNet/sing-box' },
 	{ g: 'vpn', product: 'sing-box-extended-lite', author: 'yandexru45', url: 'https://github.com/yandexru45/sing-box-extended-lite' },
 	{ g: 'vpn', product: 'Mixomo, GeoHideDNS', author: 'Internet-Helper', url: 'https://github.com/Internet-Helper' },
@@ -68278,8 +69663,6 @@ var CREDITS = [
 	{ g: 'vpn', product: 'TailSocks (клиент для Android)', author: 'bropines', url: 'https://github.com/bropines/tailsocks' },
 	{ g: 'vpn', product: 'awg-openwrt (пакеты AmneziaWG)', author: 'Slava-Shchipunov', url: 'https://github.com/Slava-Shchipunov/awg-openwrt' },
 	{ g: 'vpn', product: 'awg-openwrt (сборки)', author: '2Grey', url: 'https://github.com/2Grey/awg-openwrt' },
-	{ g: 'vpn', product: 'warpscout (разведка WARP)', author: 'vernette', url: 'https://github.com/vernette/warpscout' },
-	{ g: 'vpn', product: 'base-relay (реле регистрации WARP)', author: 'nellimonix', url: 'https://github.com/nellimonix/base-relay' },
 	{ g: 'vpn', product: 'генератор WARP для Mixomo', author: 'santa-atmo.ru', url: 'https://santa-atmo.ru' },
 	{ g: 'tg', product: 'tg-ws-proxy (список доменов Cloudflare)', author: 'Flowseal', url: 'https://github.com/Flowseal/tg-ws-proxy' },
 	{ g: 'tg', product: 'tg-ws-proxy-go (MTProto)', author: 'spatiumstas', url: 'https://github.com/spatiumstas/tg-ws-proxy-go' },
@@ -68308,12 +69691,10 @@ var CREDITS = [
 	{ g: 'dns', product: 'b4geoip-forkop (сборка для sing-box)', author: 'Greeg0ry', url: 'https://github.com/Greeg0ry/b4geoip-forkop' },
 	{ g: 'dns', product: 'Tachyon Lists (каталог списков для Steer и Forkozz)', author: 'Dushnilin', url: 'https://github.com/Dushnilin/tachyon-lists' },
 	{ g: 'dns', product: 'sing-box-supercell-ruleset', author: 'ushan0v', url: 'https://github.com/ushan0v/sing-box-supercell-ruleset' },
-	{ g: 'other', product: 'IP Geolocation by DB-IP (страны и регионы на карте)', author: 'DB-IP', url: 'https://db-ip.com' },
 	{ g: 'other', product: 'ttyd (терминал)', author: 'tsl0922', url: 'https://github.com/tsl0922/ttyd' },
 	{ g: 'other', product: 'hls.js (радио в формате HLS)', author: 'video-dev', url: 'https://github.com/video-dev/hls.js' },
 	{ g: 'other', product: 'шрифты тем оформления (Google Fonts)', author: 'Google', url: 'https://fonts.google.com' },
 	{ g: 'other', product: 'флаги стран (country-flag-emoji-polyfill)', author: 'TalkJS', url: 'https://github.com/talkjs/country-flag-emoji-polyfill' },
-	{ g: 'other', product: 'тема «Контраст» (палитра Hi-Contrast из luci-theme-footstrap)', author: 'VizzleTF', url: 'https://github.com/VizzleTF/luci-theme-footstrap' }
 ];
 var CREDIT_GROUPS = [
 	[ 'zm', 'Zapret Manager' ], [ 'block', 'Обход блокировок' ], [ 'vpn', 'VPN, прокси и туннели' ],
