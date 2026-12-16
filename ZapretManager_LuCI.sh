@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.115
+# Version: 5.118
 ZM_VERSION_EOF
 set -e
 
@@ -678,6 +678,37 @@ log_tail() {
 	printf '{"lines":"%s"}\n' "$(esc_ml "$(tail -n 300 "$log" | grep -v '^__DONE__')")"
 }
 
+# --- Долгие операции, которые запускаются из панели --------------------------
+# rpcd ждёт ответ на каждый вызов ограниченное время. Если операция длиннее
+# (загрузка с GitHub, полная пересборка конфига, перезапуск Zapret2 с проверкой
+# подъёма), панель получает пустой ответ и показывает
+# «ubus zapret-manager.<метод>: нет данных», хотя работа на роутере идёт дальше.
+# Поэтому такие методы не работают внутри вызова, а запускают фоновую задачу и
+# отдают её имя с меткой _zmjob. Итог панель забирает опросом job_status +
+# log_tail: последняя JSON-строка журнала и есть ответ метода.
+_zmj_spawn() {
+	local name="$1" ar=false
+	[ -n "$1" ] || { echo '{"error":"не задано имя задачи"}'; return 1; }
+	shift
+	case "$name" in *[!A-Za-z0-9_.-]*) echo '{"error":"неверное имя задачи"}'; return 1 ;; esac
+	mkdir -p "$JOBS_DIR" 2>/dev/null
+	if command -v _job_running >/dev/null 2>&1 && _job_running "$name"; then ar=true; fi
+	# Вывод job_start нельзя забирать через $(...): фоновый потомок наследует
+	# канал ответа rpcd, и вызов будет ждать конца операции — ровно то, от чего
+	# мы уходим. Поэтому ответ job_start глушим и запускаем задачу напрямую.
+	job_start "$name" "$@" </dev/null >/dev/null 2>&1
+	printf '{"_zmjob":"%s","started":true,"already_running":%s}\n' "$name" "$ar"
+}
+
+# то же, но текст приходит на stdin вызова (конфиг, блок, список блобов)
+_zmj_send() {
+	local name="$1" fn="$2"
+	[ -n "$name" ] && [ -n "$fn" ] || { echo '{"error":"не задана задача"}'; return 1; }
+	shift 2
+	_zm_in
+	_zmj_spawn "$name" "$fn" "$@" "${ZM_IN%.}"
+}
+
 _confz() {
 	if [ "$PKG" = "apk" ]; then echo "/etc/apk/repositories.d/distfeeds.list"
 	else echo "/etc/opkg/distfeeds.conf"; fi
@@ -1104,6 +1135,7 @@ _pend_cancel() { _zmL remote && _pend_cancel "$@"; }
 zapret_pending() { _zmL zapret && zapret_pending "$@"; }
 do_install_zapret() { _zmL zapret && do_install_zapret "$@"; }
 do_install_zapret2() { _zmL zapret && do_install_zapret2 "$@"; }
+do_update_zapret2() { _zmL zapret && do_update_zapret2 "$@"; }
 do_install_zapret_full() { _zmL zapret && do_install_zapret_full "$@"; }
 do_remove_zapret() { _zmL zapret && do_remove_zapret "$@"; }
 zapret_action() { _zmL zapret && zapret_action "$@"; }
@@ -1120,6 +1152,7 @@ z2_strat_set() { _zmL zapret && z2_strat_set "$@"; }
 z2_strat_block_get() { _zmL zapret && z2_strat_block_get "$@"; }
 z2_strat_block_set() { _zmL zapret && z2_strat_block_set "$@"; }
 fs2_list() { _zmE zapret fs2 && fs2_list "$@"; }
+fs2_list_refresh() { _zmE zapret fs2 && fs2_list_refresh "$@"; }
 fs2_preview() { _zmE zapret fs2 && fs2_preview "$@"; }
 fs2_replace() { _zmE zapret fs2 && fs2_replace "$@"; }
 fs2_default() { _zmE zapret fs2 && fs2_default "$@"; }
@@ -2567,23 +2600,113 @@ _zo_rkn_count() {
 	echo "${n:-0}"
 }
 
+# PID живых демонов Zapret2. Шаблон привязан к началу командной строки:
+# иначе под остановку попадали чужие процессы, у которых путь к /opt/zapret2
+# оказался в аргументах (curl -o /opt/zapret2/ipset/... при обновлении списков),
+# и панель считала Zapret2 работающим при скачивании.
+# PID живых демонов Zapret2 — только сам nfqws2 (и демоны из custom.d).
+# Раньше под шаблон попадали служебные вызовы init-скрипта
+# (/bin/sh /opt/zapret2/init.d/openwrt/zapret2 stop, uci2config, patch-apply)
+# и чужие процессы, у которых путь /opt/zapret2 оказался в аргументах. Из-за
+# этого панель считала Zapret2 работающим, когда демонов уже нет, а _z2_stop
+# добивал своим же kill тот запуск, который сам и инициировал: nfqws2 не
+# поднимался, _z2c_apply уходил в перезапуски по кругу — и панель висела.
+_z2_pids() {
+	local p c st seen=" " res=""
+	for p in $(pidof nfqws2 2>/dev/null) $(pgrep -x nfqws2 2>/dev/null) \
+		$(pgrep -f '^/opt/zapret2/(nfq2/)?nfqws2( |$)' 2>/dev/null) \
+		$(pgrep -f '^/[^ ]*/(sh|ash|dash) /opt/zapret2/init.d/openwrt/custom.d/' 2>/dev/null); do
+		case "$p" in ''|*[!0-9]*) continue ;; esac
+		case "$seen" in *" $p "*) continue ;; esac
+		seen="$seen$p "
+		[ "$p" = "$$" ] && continue
+		[ "$p" = "$PPID" ] && continue
+		# зомби ядро ещё показывают в pidof, но это уже мёртвый процесс:
+		# ждать его бессмысленно, иначе остановка «не завершается» навсегда
+		st=""
+		[ -r "/proc/$p/stat" ] && st="$(awk '{ print $3 }' "/proc/$p/stat" 2>/dev/null)"
+		[ "$st" = Z ] && continue
+		c=""
+		[ -r "/proc/$p/cmdline" ] && c="$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline")"
+		# служебные команды init-скрипта демонами не являются — их убивать нельзя
+		case "$c" in
+			*" stop"*|*"stop_fw"*|*"stop_daemons"*|*" revert"*|*" patch-"*|*"/zapret2 status"*) continue ;;
+		esac
+		res="$res $p"
+	done
+	[ -n "${res# }" ] || return 0
+	printf '%s\n' "${res# }" | tr ' ' '\n'
+	return 0
+}
+
+# Работает ли Zapret2. Считаем только по живым процессам: /etc/init.d/zapret2
+# status отвечает кодом 0 и тогда, когда procd помнит службу, но экземпляров у
+# неё нет («active with no instances» в rc.common), — из-за этого панель
+# показывала Zapret2 работающим уже после остановки, а кнопка «Остановить»
+# оставалась на месте.
 _z2_run() {
 	[ -f /etc/init.d/zapret2 ] || return 1
-	[ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 status >/dev/null 2>&1 && return 0
-	if command -v ubus >/dev/null 2>&1; then
-		ubus call service list '{"name":"zapret2"}' 2>/dev/null | grep -q '"running":[[:space:]]*true' && return 0
-	fi
-	if command -v pgrep >/dev/null 2>&1; then
-		pgrep -f "/opt/zapret[2]/" >/dev/null 2>&1 && return 0
-		pgrep -x nfqws2 >/dev/null 2>&1 && return 0
-	else
-		local _p
-		for _p in /proc/[0-9]*/cmdline; do
-			tr '\0' ' ' < "$_p" 2>/dev/null | grep -qE '(/opt/zapret2/|(^|/)nfqws2( |$))' && return 0
-		done
-	fi
+	# быстрый путь без лишних процессов: status дёргается на каждой загрузке
+	# панели и во всех опросах, а pidof отвечает сразу
 	pidof nfqws2 >/dev/null 2>&1 && return 0
+	[ -n "$(_z2_pids)" ]
+}
+
+# Остановить Zapret2 и убедиться, что демоны и правила действительно ушли.
+# В upstream-скрипте stop_service() демонов не убивает — это делает procd
+# (procd_kill → ubus call service delete). Если службы у procd уже нет (запуск
+# мимо init, перезапуск procd, потерянная запись), stop() выходит с кодом 0,
+# не тронув никого: nfqws2 продолжает работать и трафик остаётся обойдённым.
+# Поэтому после штатной остановки добиваем сами — как в do_remove_zapret2.
+# Путь к настоящему init-скрипту zapret2. У пакета /etc/init.d/zapret2 — обёртка
+# rc.common, и команд stop_fw / stop_daemons у неё нет: именно они снимают
+# правила nftables. Из-за этого после остановки таблица zapret2 оставалась
+# висеть, следующий запуск не поднимался, а панель уходила в перезапуски.
+_z2_inner() {
+	local f
+	for f in /opt/zapret2/init.d/openwrt/zapret2 /etc/init.d/zapret2; do
+		[ -x "$f" ] && { printf '%s\n' "$f"; return 0; }
+	done
 	return 1
+}
+
+_z2_stop() {
+	local i p inner pids
+	[ -f /etc/init.d/zapret2 ] || return 0
+	inner="$(_z2_inner)"
+	# 1. штатная остановка: сама снимает демонов и правила, если procd помнит службу
+	_zm_run 30 /etc/init.d/zapret2 stop >/dev/null 2>&1
+	i=0
+	while [ "$i" -lt 6 ]; do
+		[ -z "$(_z2_pids)" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	# 2. procd мог потерять службу — тогда штатный stop не делает ничего и демоны
+	#    остаются висеть. Добиваем только сами демоны (см. _z2_pids), не трогая
+	#    служебные вызовы. ubus call service delete здесь не нужен: он снимал
+	#    запись службы, и следующий start её уже не регистрировал.
+	pids="$(_z2_pids)"
+	if [ -n "$pids" ]; then
+		echo "   · служба не остановилась штатно — завершаем демоны сами" >&2
+		[ -n "$inner" ] && "$inner" stop_daemons >/dev/null 2>&1
+		for p in $pids; do kill -TERM "$p" 2>/dev/null; done
+		i=0
+		while [ "$i" -lt 4 ]; do
+			[ -z "$(_z2_pids)" ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		for p in $(_z2_pids); do kill -KILL "$p" 2>/dev/null; done
+		sleep 1
+	fi
+	# 3. правила снимаем у настоящего скрипта: у обёртки такой команды нет
+	[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
+	nft delete table inet zapret2 >/dev/null 2>&1
+	p="$(_z2_pids)"
+	[ -z "$p" ] || { echo "!! nfqws2 не завершился (PID:$p)" >&2; return 1; }
+	echo "   ✓ nfqws2 остановлен, правила сняты" >&2
+	return 0
 }
 status() {
 	local zr="not_installed" zr_running="false" zr_ver=""
@@ -2709,6 +2832,11 @@ _z2_latest_cache() { [ -s "$ZM_STATE_DIR/z2.latest" ] && sed -n '1p' "$ZM_STATE_
 
 _z2_latest() {
 	local c="$ZM_STATE_DIR/z2.latest" v
+	# _z2_gh_tag и Z2_GH_* определены в модуле zapret, а не в бэкенде. Каждый вызов из
+	# панели идёт отдельным процессом, модуль там не загружен — вызов молча падал
+	# («_z2_gh_tag: not found»), кэш оставался пустым, и проверка обновлений Zapret2
+	# всегда отвечала «версия свежая». Грузим модуль перед обращением.
+	command -v _z2_gh_tag >/dev/null 2>&1 || _zmL zapret >/dev/null 2>&1
 	v="$(_z2_gh_tag 2>/dev/null)"
 	v="${v#v}"
 	if [ -n "$v" ]; then
@@ -7087,6 +7215,130 @@ _awg_kmod_manual_rm() {
 	rm -f "/lib/modules/$(uname -r)/amneziawg.ko" "$AWG_KMOD_MANUAL"
 }
 
+# --- Пакеты, которые приехали вместе с AmneziaWG ------------------------------
+# amneziawg-tools и kmod-amneziawg панель ставит сама и записывает в список
+# удаляемых, а зависимости (чаще всего wireguard-tools, который в OpenWrt тянет
+# за собой kmod-wireguard) opkg/apk подтягивает молча — их никто не запоминал, и
+# при удалении AmneziaWG они оставались в системе.
+# Теперь всё, что появилось за время установки, пишем в awg.deps, а при удалении
+# убираем — но только если пакет больше никому на роутере не нужен.
+AWG_DEPS="$ZM_STATE_DIR/awg.deps"
+# пакеты, которые ставились вместе с AmneziaWG до этого исправления
+AWG_DEPS_LEGACY="wireguard-tools kmod-wireguard luci-proto-wireguard"
+# системные пакеты, которые чистка не трогает никогда, даже если они «новые»
+AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util)$'
+
+_awg_pkg_list() {
+	if [ -f /lib/apk/db/installed ]; then sed -n 's/^P://p' /lib/apk/db/installed
+	elif [ -f /usr/lib/opkg/status ]; then sed -n 's/^Package: //p' /usr/lib/opkg/status
+	else opkg list-installed 2>/dev/null | cut -d' ' -f1; fi > "$1" 2>/dev/null
+}
+
+_awg_deps_before() {
+	[ -n "$1" ] || return 0
+	rm -f "$1"
+	_awg_pkg_list "$1"
+	[ -s "$1" ] || rm -f "$1"
+}
+
+_awg_deps_track() {
+	local before="$1" now="$AWG_DEPS.now" new="$AWG_DEPS.new"
+	[ -s "$before" ] || return 0
+	_awg_pkg_list "$now"
+	[ -s "$now" ] || { rm -f "$now" "$before"; return 0; }
+	mkdir -p "$ZM_STATE_DIR" 2>/dev/null
+	grep -vxF -f "$before" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u > "$new"
+	if [ -s "$new" ]; then
+		touch "$AWG_DEPS" 2>/dev/null
+		{ cat "$AWG_DEPS" 2>/dev/null; grep -vxF -f "$AWG_DEPS" "$new" 2>/dev/null; } | awk 'NF && !s[$0]++' > "$AWG_DEPS.zm" &&
+			mv -f "$AWG_DEPS.zm" "$AWG_DEPS"
+	fi
+	rm -f "$now" "$new" "$before"
+}
+
+_awg_dep_users() {   # кто из установленных пакетов зависит от $1
+	local p="$1"
+	[ -n "$p" ] || return 0
+	if [ -f /lib/apk/db/installed ]; then
+		awk -v p="$p" '
+			/^P:/ { if (hit) print name; name = substr($0, 3); hit = 0; next }
+			/^D:/ { n = split(substr($0, 3), a, " "); for (i = 1; i <= n; i++) { x = a[i]; sub(/[=<>~].*$/, "", x); if (x == p) hit = 1 } }
+			END { if (hit) print name }' /lib/apk/db/installed 2>/dev/null
+	elif [ -f /usr/lib/opkg/status ]; then
+		awk -v p="$p" '
+			/^Package: / { if (hit) print name; name = substr($0, 10); hit = 0; next }
+			/^Depends: / { d = substr($0, 10); gsub(/[[:space:]]*\([^)]*\)/, "", d); gsub(/,/, " ", d); n = split(d, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) hit = 1 }
+			END { if (hit) print name }' /usr/lib/opkg/status 2>/dev/null
+	else
+		opkg whatdepends "$p" 2>/dev/null | awk 'NR > 1 { print $1 }'
+	fi
+}
+
+_awg_dep_keep() {   # 0 — удалять нельзя (причина в AWG_DEP_WHY), 1 — можно
+	local p="$1" x u=""
+	AWG_DEP_WHY=""
+	[ -n "$p" ] || return 0
+	if echo "$p" | grep -qE "$AWG_DEPS_PROTECT"; then
+		AWG_DEP_WHY="это системный пакет — его не трогаем"
+		return 0
+	fi
+	for x in $(_awg_dep_users "$p"); do
+		case " $AWG_REMOVING " in *" $x "*) continue ;; esac
+		u="$u $x"
+	done
+	if [ -n "$u" ]; then AWG_DEP_WHY="от него зависит$u"; return 0; fi
+	case "$p" in
+		kmod-wireguard|wireguard-tools|luci-proto-wireguard)
+			if uci -q show network 2>/dev/null | grep -q "\.proto='wireguard'"; then
+				AWG_DEP_WHY="на роутере есть WireGuard-интерфейс"
+				return 0
+			fi
+			if [ -s /etc/config/wireguard ]; then
+				AWG_DEP_WHY="на роутере есть /etc/config/wireguard"
+				return 0
+			fi ;;
+	esac
+	return 1
+}
+
+_awg_deps_purge() {   # убрать зависимости AmneziaWG, которые больше никому не нужны
+	local p list="" any=0 pass=0 gone rc=0 failed=""
+	for p in $(cat "$AWG_DEPS" 2>/dev/null) $AWG_DEPS_LEGACY; do
+		case " luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg $list " in *" $p "*) continue ;; esac
+		list="$list $p"
+		_pkg_is_installed "$p" && any=1
+	done
+	[ "$any" = 1 ] || { rm -f "$AWG_DEPS" "$AWG_DEPS.now" "$AWG_DEPS.new" "$AWG_DEPS.zm"; return 0; }
+	AWG_REMOVING=" luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg "
+	# Пакет удаляем, только если на роутере нет установленных пакетов, которые от
+	# него зависят. Проверка идёт по факту, поэтому проходов несколько: ушёл
+	# luci-proto-wireguard — на следующем проходе освобождается wireguard-tools,
+	# за ним kmod-wireguard. Если сняли только часть (например, нет пакета,
+	# который держал зависимость), цикл просто останавливается.
+	while [ "$pass" -lt 8 ]; do
+		pass=$((pass + 1)); gone=0
+		for p in $list; do
+			_pkg_is_installed "$p" || continue
+			case " $failed " in *" $p "*) continue ;; esac
+			_awg_dep_keep "$p" && continue
+			if _zm_pkg_purge "$p"; then gone=$((gone + 1)); else rc=1; failed="$failed $p"; fi
+		done
+		[ "$gone" = 0 ] && break
+	done
+	if [ -d /sys/module/wireguard ] && ! _pkg_is_installed kmod-wireguard; then
+		rmmod wireguard >/dev/null 2>&1
+	fi
+	: > "$AWG_DEPS.zm"
+	for p in $list; do
+		_pkg_is_installed "$p" || continue
+		_awg_dep_keep "$p"
+		echo "   · пакет $p оставлен — ${AWG_DEP_WHY:-нужен роутеру}" >&2
+		echo "$p" >> "$AWG_DEPS.zm"
+	done
+	if [ -s "$AWG_DEPS.zm" ]; then mv -f "$AWG_DEPS.zm" "$AWG_DEPS"; else rm -f "$AWG_DEPS.zm" "$AWG_DEPS"; fi
+	return $rc
+}
+
 ST_WARP_API="https://api.cloudflareclient.com/v0a2158/reg https://api.cloudflareclient.com/v0a1922/reg"
 
 _st_warp_zone() {
@@ -9800,6 +10052,11 @@ case "$cmd" in
 	system_info)             system_info ;;
 	job_status)               job_status "$1" ;;
 	log_tail)                  log_tail "$1" ;;
+	_zmj_send)                 _zmj_send "$@" ;;
+	# без этой строки всё, что плагин запускает через _zmj_spawn (список стратегий
+	# Flowseal, разбор .bat, проверка, пользовательский список, сброс конфига),
+	# упиралось в «неизвестная команда» — панель показывала пустой список.
+	_zmj_spawn)                _zmj_spawn "$@" ;;
 	zapret_action)              zapret_action "$1" ;;
 	zapret2_action)              zapret2_action "$1" ;;
 	z2_conf_get)                                    z2_conf_get ;;
@@ -9813,6 +10070,7 @@ case "$cmd" in
 	z2_strat_block_get)                              z2_strat_block_get "$1" ;;
 	z2_strat_block_set)                              z2_strat_block_set "$1" "$2" ;;
 	fs2_list)                                      fs2_list ;;
+	fs2_list_refresh)                              fs2_list_refresh ;;
 	fs2_preview)                                   fs2_preview "$1" "$2" "$3" "$4" "$5" "$6" "$7" ;;
 	fs2_replace)                                   fs2_replace "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" ;;
 	fs2_default)                                   fs2_default ;;
@@ -12764,7 +13022,7 @@ $BK_DIR/$i.meta
 _bk_auto_why() {
 	case "$1" in
 		do_install_zapret_full) echo "перед установкой Zapret" ;; do_install_zapret) echo "перед обновлением Zapret" ;;
-		do_remove_zapret) echo "перед удалением Zapret" ;; do_install_zapret2) echo "перед установкой Zapret2" ;; do_remove_zapret2) echo "перед удалением Zapret2" ;;
+		do_remove_zapret) echo "перед удалением Zapret" ;; do_install_zapret2) echo "перед установкой Zapret2" ;; do_update_zapret2) echo "перед обновлением Zapret2" ;; do_remove_zapret2) echo "перед удалением Zapret2" ;;
 		do_bytetube_install) echo "перед установкой ByeTube" ;; do_bytetube_purge|do_bytetube_uninstall) echo "перед удалением ByeTube" ;;
 		do_steer_install) echo "перед установкой Steer" ;; do_steer_remove) echo "перед удалением Steer" ;;
 		do_fk_install) [ "$2" = install ] && echo "перед установкой Forkozz" || echo "перед обновлением Forkozz" ;; do_fk_remove) echo "перед удалением Forkozz" ;;
@@ -13863,7 +14121,9 @@ _zm_job_label() {
 	case "$1" in
 		steer) echo "Steer" ;; steer_lists) echo "обновление списков Steer" ;; awg) echo "AmneziaWG" ;; forkop) echo "Forkozz" ;; term) echo "Терминал" ;; tsc) echo "Tailscale" ;; backup) echo "резервная копия" ;;
 		mixomo*) echo "Mixomo" ;; bytetube*) echo "ByeTube" ;;
-		install_zapret2|remove_zapret2) echo "Zapret2" ;; install_zapret|remove_zapret) echo "Zapret" ;;
+		install_zapret2|update_zapret2|remove_zapret2) echo "Zapret2" ;;
+		zapret2_start) echo "запуск Zapret2" ;; zapret2_stop) echo "остановка Zapret2" ;; zapret2_restart) echo "перезапуск Zapret2" ;;
+		install_zapret|remove_zapret) echo "Zapret" ;;
 		strategy_test) echo "тест стратегий" ;; tg*) echo "TG WS Proxy" ;; doh*) echo "DNS over HTTPS" ;;
 		adblock) echo "блокировка рекламы" ;; mirror_set) echo "смена зеркала" ;; zm_update) echo "обновление панели" ;; pages) echo "страницы панели" ;; au_*) echo "автообновление" ;; zram) echo "ZRAM" ;; *) echo "$1" ;;
 	esac
@@ -19670,6 +19930,19 @@ _zao_off() {
 		[ "$e$r" = 00 ] && continue
 		_zao_rec init "$n" "$e" "$r"
 		echo "==> $(_zao_name "$n")"
+		if [ "$n" = zapret2 ]; then
+			# у Zapret2 штатный stop ничего не убивает, если procd потерял
+			# службу, поэтому останавливаем через _z2_stop и проверяем
+			# результат по процессам, а не по коду возврата.
+			# Модуль zapret мог ещё не загружаться — _z2_stop живёт в нём.
+			_zmE zapret >/dev/null 2>&1
+			_z2_stop >/dev/null 2>&1
+			"$i" disable >/dev/null 2>&1
+			if pgrep -f '^/opt/zapret2/' >/dev/null 2>&1 || pidof nfqws2 >/dev/null 2>&1; then
+				echo "!! $(_zao_name "$n") не остановился"; bad="$bad $(_zao_name "$n")"
+			else echo "   ✓ Остановлен и убран из автозапуска"; fi
+			continue
+		fi
 		"$i" stop >/dev/null 2>&1
 		"$i" disable >/dev/null 2>&1
 		echo "   ✓ Остановлен и убран из автозапуска"
@@ -21317,6 +21590,175 @@ do_install_zapret() {
 	return $rc
 }
 
+# Обновление Zapret2 — ТОЛЬКО пакеты.
+# Скачиваем свежий релиз и ставим zapret2 + luci-app-zapret2 поверх установленных.
+# Ничего не настраиваем и не переустанавливаем: /etc/config/zapret2, списки, стратегия,
+# блобы, автозапуск и расписание остаются ровно такими, какими были до обновления.
+_z2_core_update() {
+	local arch rel br tag pick file pkarch url tmp zdir main_f luci_f ext t0 was_up=0 bak cfg_rest=0 run=0
+	t0="$(date +%s)"
+	arch="$(_z2_arch)"
+	if [ -z "$arch" ]; then
+		echo "ОШИБКА: не удалось определить архитектуру роутера (DISTRIB_ARCH в /etc/openwrt_release)"
+		return 1
+	fi
+	rel="$(_z2_rel)"; br="$(_z2_branch)"
+	if [ -z "$rel" ]; then
+		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
+		return 1
+	fi
+	if ! _z2_ver_ok; then
+		echo "ОШИБКА: Zapret2 собирается под OpenWrt 24 или 25, а здесь $rel"
+		return 1
+	fi
+	_ensure_deps
+
+	echo "==> Обновление Zapret2 — только пакеты"
+	echo "    OpenWrt $rel, архитектура $arch, пакеты $PKG"
+	echo "    Конфиг, списки, стратегия, блобы и автозапуск не меняются"
+	_z2_run && was_up=1
+
+	echo "==> Ищем последний релиз"
+	if ! tag="$(_z2_gh_tag)"; then
+		echo "ОШИБКА: не удалось узнать последний релиз — нет связи с github.com"
+		echo "        проверьте интернет на роутере и повторите"
+		_z2_snap_note
+		return 1
+	fi
+	echo "   ✓ последняя версия Zapret2: ${tag#v}"
+
+	echo "==> Подбираем файл под этот роутер"
+	if ! pick="$(_z2_gh_pick "$tag" "$arch")"; then
+		if _z2_snapshot; then
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch в формате $PKG"
+		else
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		fi
+		echo "        что есть в релизе: https://github.com/$Z2_GH_REPO/releases/tag/$tag"
+		_z2_snap_note
+		return 1
+	fi
+	file="${pick%% *}"; pkarch="${pick##* }"
+	echo "   ✓ $file"
+	if [ "$pkarch" != "$arch" ]; then
+		echo "     · отдельной сборки для $arch нет — взята совместимая $pkarch"
+	fi
+
+	tmp="$JOBS_DIR/update_z2_tmp"
+	rm -rf "$tmp"; mkdir -p "$tmp" || { echo "ОШИБКА: не создать $tmp"; return 1; }
+	cd "$tmp" || return 1
+
+	echo "==> Скачиваем"
+	url="$Z2_GH_DL/$tag/$file"
+	if ! _z2_dl "$url" "$tmp/$file" "" "" "$file"; then
+		echo "ОШИБКА: архив не скачался"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+
+	echo "==> Распаковываем"
+	zdir="$tmp/pkg"
+	rm -rf "$zdir"; mkdir -p "$zdir"
+	if ! unzip -o -q "$tmp/$file" -d "$zdir" 2>/dev/null; then
+		echo "ОШИБКА: не удалось распаковать архив — проверьте, что установлен unzip"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	ls -1 "$zdir" | sed 's/^/     · /'
+
+	case "$PKG" in apk) ext=apk ;; *) ext=ipk ;; esac
+	main_f="$(_z2_one_file "$zdir" zapret2 "$ext")"
+	luci_f="$(_z2_one_file "$zdir" luci-app-zapret2 "$ext")"
+	if [ -z "$main_f" ]; then
+		echo "ОШИБКА: в архиве нет пакета zapret2 (искали *.$ext)"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	_zm_arch_accept "$pkarch" >/dev/null 2>&1 || true
+
+	# Настройки — наши, пакет их не перезаписывает. Подстраховка: копия конфига до установки;
+	# если после установки он всё-таки изменился — возвращаем копию.
+	bak="$tmp/zapret2.conf.keep"
+	rm -f "$bak"
+	if [ -f /etc/config/zapret2 ]; then
+		cp -p /etc/config/zapret2 "$bak" 2>/dev/null || bak=""
+	fi
+
+	echo "==> Ставим zapret2"
+	if ! _z2_install_pkg "$main_f" "zapret2"; then
+		echo "ОШИБКА: пакет zapret2 не установился"
+		cd /; rm -rf "$tmp"
+		return 1
+	fi
+	if [ -x /opt/zapret2/nfq2/nfqws2 ] && [ -f /etc/init.d/zapret2 ]; then
+		echo "     ✓ файлы на месте: /opt/zapret2/nfq2/nfqws2, /etc/init.d/zapret2"
+	else
+		echo "     !! пакет отчитался об установке, но /opt/zapret2/nfq2/nfqws2 или init-скрипта нет"
+	fi
+
+	if [ -n "$luci_f" ]; then
+		echo "==> Ставим luci-app-zapret2"
+		if ! _z2_install_pkg "$luci_f" "luci-app-zapret2"; then
+			echo "     ! панель не встала — Zapret2 работает, но своего экрана в LuCI не будет"
+		fi
+	fi
+
+	echo "==> Проверяем, что настройки остались как были"
+	if [ -n "$bak" ] && [ -s "$bak" ]; then
+		if [ ! -f /etc/config/zapret2 ] || ! cmp -s "$bak" /etc/config/zapret2; then
+			cp -p "$bak" /etc/config/zapret2 2>/dev/null && cfg_rest=1
+			echo "   · настройки Zapret2 возвращены как были — /etc/config/zapret2 из пакета не принимаем"
+		else
+			echo "   ✓ настройки Zapret2 не тронуты — /etc/config/zapret2 остался прежним"
+		fi
+		rm -f /etc/config/zapret2-opkg /etc/config/zapret2.apk-new 2>/dev/null
+	fi
+
+	if [ "$was_up" = 1 ]; then
+		echo "==> Перезапускаем службу на новой версии"
+		_z2_svc restart >/dev/null 2>&1 || true
+		_z2_wait_up 25 && run=1
+		if [ "$run" != 1 ]; then
+			echo "   ! не поднялся с первого раза — пробуем ещё раз"
+			_z2_svc restart >/dev/null 2>&1 || true
+			_z2_wait_up 20 && run=1
+		fi
+		if [ "$run" = 1 ]; then
+			echo "   ✓ Zapret2 запущен на новой версии"
+		else
+			echo "   !! Zapret2 не запустился — настройки не менялись, службу попробуйте запустить кнопкой «Запустить»"
+			if command -v logread >/dev/null 2>&1; then
+				logread -e zapret2 2>/dev/null | tail -n 8 | sed 's/^/      /'
+			fi
+		fi
+	else
+		echo "   · Zapret2 был остановлен — оставляем остановленным, ничего не запускаем"
+		run=1
+	fi
+
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+
+	cd /
+	rm -rf "$tmp"
+	if [ "$run" = 1 ]; then
+		echo "==> Готово: Zapret2 обновлён до ${tag#v} за $(_z2_dur $(( $(date +%s) - t0 )))"
+		[ "$cfg_rest" = 1 ] && echo "    Конфиг остался прежним (восстановлен из копии)"
+		return 0
+	fi
+	echo "==> Zapret2 обновлён до ${tag#v}, но служба не поднялась за $(_z2_dur $(( $(date +%s) - t0 )))"
+	return 1
+}
+
+# Обновление из панели и из автообновления: только если Zapret2 уже стоит.
+do_update_zapret2() {
+	if [ ! -f /etc/config/zapret2 ] && [ ! -x /etc/init.d/zapret2 ]; then
+		echo "ОШИБКА: Zapret2 не установлен — обновлять нечего"
+		return 1
+	fi
+	_z2_core_update
+}
+
 do_install_zapret2() {
 	local rc
 	_nochange_save zapret2 /opt/zapret2/ipset /etc/config/zapret2
@@ -21494,7 +21936,7 @@ zapret_action() {
 
 _zp_boot_set() {
 	[ -x "/etc/init.d/$1" ] || { printf '{"error":"%s не установлен"}\n' "$2"; return 1; }
-	_job_running "install_$1" || _job_running "remove_$1" && { printf '{"error":"Идёт установка или удаление %s — дождитесь окончания"}\n' "$2"; return 1; }
+	_job_running "install_$1" || _job_running "remove_$1" || _job_running "update_$1" && { printf '{"error":"Идёт установка или удаление %s — дождитесь окончания"}\n' "$2"; return 1; }
 	_zm_alloff_on && { printf '{"error":"Включено «Всё напрямую» — %s сейчас выключен вместе с автозапуском. Выключите «Всё напрямую», и автозапуск вернётся, каким был"}\n' "$2"; return 1; }
 	if [ "$3" = boot_on ]; then "/etc/init.d/$1" enable >/dev/null 2>&1; _zm_boot "$1"
 	else "/etc/init.d/$1" disable >/dev/null 2>&1; ! _zm_boot "$1"; fi || { printf '{"error":"Не удалось %s автозапуск %s"}\n' "$([ "$3" = boot_on ] && echo включить || echo выключить)" "$2"; return 1; }
@@ -21549,6 +21991,56 @@ Z2_STEP_LOG="${Z2_STEP_LOG:-/tmp/z2-step.log}"
 
 _z2_rel()    { awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release 2>/dev/null; }
 _z2_branch() { _z2_rel | cut -d. -f1,2; }
+
+# В /etc/openwrt_release у SNAPSHOT вместо номера лежит слово SNAPSHOT
+# (иногда с префиксом, например 24.10-SNAPSHOT), а у самосборок — строка вида
+# r28000-xxxxx. Ни то, ни другое не разбирается как версия, и раньше это
+# намертво блокировало установку: подбор файла искал ветку «SNAPSHOT».
+_z2_snapshot() {
+	local r
+	r="$(_z2_rel)"
+	case "$r" in
+		'') return 0 ;;
+		*[Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt]*) return 0 ;;
+		[0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+# Крупная версия OpenWrt: 24, 25 и т.д. На SNAPSHOT номера в системе нет —
+# берём его из формата пакетов: apk появился в 25, ipk — это 24 и старше.
+_z2_major() {
+	local r
+	r="$(_z2_rel)"
+	case "$r" in
+		[0-9]*) printf '%s' "${r%%.*}"; return 0 ;;
+	esac
+	case "$PKG" in
+		apk) printf '25' ;;
+		*)   printf '24' ;;
+	esac
+	return 0
+}
+
+# Проверка версии ровно одна: 24 или 25. Всё остальное не проверяем — ни сборку,
+# ни ревизию, ни снапшот: на снапшоте номер всё равно неизвестен.
+_z2_ver_ok() {
+	case "$(_z2_major)" in 24|25) return 0 ;; esac
+	return 1
+}
+
+# Пояснение к ошибке установки на SNAPSHOT: снапшоты официально не поддержаны,
+# и это правдоподобная причина сбоя — говорим об этом прямо в выводе.
+_z2_snap_note() {
+	_z2_snapshot || return 0
+	echo
+	echo "   ! Система — OpenWrt SNAPSHOT ($(_z2_arch), пакеты $PKG). Сборок Zapret2 под"
+	echo "     снапшоты не выпускают, поэтому именно это могло быть причиной ошибки выше:"
+	echo "     набор пакетов и зависимости в снапшоте меняются каждый день."
+	echo "     Что помогает: поставить стабильный релиз (24.10 или 25.x) либо взять пакет"
+	echo "     под $(_z2_arch) из релиза $Z2_GH_REPO и установить вручную."
+	return 0
+}
 
 _z2_dur() {
 	local s="${1:-0}"
@@ -21720,9 +22212,9 @@ _z2_gh_arch_cands() {
 }
 
 _z2_gh_pick() {
-	local tag="$1" want="$2" ver files a f suf pre lst lbl fmt rel best="" bsuf="" barch="" pri bpri=""
+	local tag="$1" want="$2" ver files a f suf bv pre lst lbl fmt rel br best="" bsuf="" barch="" pri bpri=""
 	ver="${tag#v}"
-	rel="$(_z2_rel)"
+	rel="$(_z2_rel)"; br="$(_z2_branch)"
 	files="$(_z2_gh_files "$tag")" || return 1
 	[ -n "$files" ] || return 1
 	case "$PKG" in apk) fmt=apk ;; *) fmt=ipk ;; esac
@@ -21744,8 +22236,21 @@ _z2_gh_pick() {
 				apk) case "$suf" in *-apk) ;; *) continue ;; esac ;;
 				*)   case "$suf" in *-apk) continue ;; esac ;;
 			esac
-			case "${suf%-apk}" in "$(_z2_branch)"|"$(_z2_branch)".*) ;; *) continue ;; esac
-			if [ -n "$rel" ] && _z2_newer "${suf%-apk}" "$rel"; then pri=0; else pri=1; fi
+			bv="${suf%-apk}"
+			if _z2_snapshot; then
+				# Ветку снапшот не называет, подгонять номер не к чему: берём сборку под
+				# ожидаемую версию (24 или 25 — видно по формату пакетов), а если такой
+				# нет, то любую подходящую. Установка не должна упираться в версию.
+				case "$bv" in [0-9]*) ;; *) continue ;; esac
+				case "$bv" in "$(_z2_major)".*) pri=0 ;; *) pri=1 ;; esac
+			else
+				case "$bv" in "$br"|"$br".*) ;; *) continue ;; esac
+				# Ветка уже совпала, поэтому все кандидаты равны по приоритету, а
+				# между собой их разбирает сравнение версий ниже. Раньше здесь
+				# ставился приоритет «сборка не новее системы», из-за чего на
+				# 24.10.5 выбиралась 24.10.4 — то есть откат на шаг назад.
+				pri=0
+			fi
 			if [ -z "$best" ]; then
 				best="$f"; bsuf="$suf"; barch="$lbl"; bpri="$pri"; continue
 			fi
@@ -21795,7 +22300,18 @@ _z2_install_pkg() {
 	return "$rc"
 }
 
+# Единая точка входа установки Zapret2. Если внутри что-то сорвалось, а система —
+# снапшот, добавляем к выводу пояснение: это частая и правдоподобная причина.
 _do_install_zapret2_core() {
+	local rc=0
+	# || rc=$? вместо голого вызова: под set -e упавшая установка иначе завершила
+	# бы весь скрипт раньше, чем мы успели бы дописать пояснение.
+	_z2_core_install || rc=$?
+	[ "$rc" = 0 ] || _z2_snap_note
+	return "$rc"
+}
+
+_z2_core_install() {
 	local arch boot=1 t0
 	t0="$(date +%s)"
 	[ -x /etc/init.d/zapret2 ] && ! _zm_boot zapret2 && boot=0
@@ -21812,9 +22328,19 @@ _do_install_zapret2_core() {
 
 	local rel br tag pick file pkarch url tmp zdir main_f luci_f ext run
 	rel="$(_z2_rel)"; br="$(_z2_branch)"
-	if [ -z "$rel" ] || [ -z "$br" ]; then
+	if [ -z "$rel" ]; then
 		echo "ОШИБКА: не удалось прочитать /etc/openwrt_release — версия OpenWrt неизвестна"
 		return 1
+	fi
+	# Проверяем только крупную версию — 24 или 25 — и ставим дальше, ничего больше
+	# не разглядывая. На SNAPSHOT номера в системе нет, и раньше установка падала
+	# уже на подборе файла; теперь снапшот идёт тем же путём, что и релиз.
+	if ! _z2_ver_ok; then
+		echo "ОШИБКА: Zapret2 собирается под OpenWrt 24 или 25, а здесь $rel"
+		return 1
+	fi
+	if _z2_snapshot; then
+		echo "    · система — OpenWrt SNAPSHOT: точного номера нет, берём сборку под $(_z2_major).x (пакеты $PKG)"
 	fi
 
 	echo "==> Установка Zapret2 из GitHub — $Z2_GH_REPO"
@@ -21831,7 +22357,11 @@ _do_install_zapret2_core() {
 
 	echo "==> Подбираем файл под этот роутер"
 	if ! pick="$(_z2_gh_pick "$tag" "$arch")"; then
-		echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		if _z2_snapshot; then
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch в формате $PKG"
+		else
+			echo "ОШИБКА: в релизе ${tag#v} нет сборки для $arch под OpenWrt $br"
+		fi
 		echo "        что есть в релизе: https://github.com/$Z2_GH_REPO/releases/tag/$tag"
 		return 1
 	fi
@@ -21951,6 +22481,12 @@ _do_install_zapret2_core() {
 	cd /
 	rm -rf "$tmp"
 	if [ "$run" = 1 ]; then
+		# список стратегий Flowseal тянем в фоне уже сейчас: панель после установки
+		# откроется с готовым списком, а не с ожиданием GitHub
+		if [ -r /opt/zapret-manager-luci/mod/fs2.sh ] && command -v _zmL >/dev/null 2>&1; then
+			echo "   → список стратегий Flowseal и fake-файлы обновляем в фоне"
+			( _zmL fs2 >/dev/null 2>&1 && _fs2_prefetch ) >/dev/null 2>&1 </dev/null &
+		fi
 		echo "==> Готово, Zapret2 установлен и запущен за $(_z2_dur $(( $(date +%s) - t0 )))"
 		return 0
 	fi
@@ -22043,7 +22579,11 @@ _z2c_up() { _z2_run; }
 
 _z2c_apply() {
 	local i=0 ok=0
-	/etc/init.d/zapret2 restart >/dev/null 2>&1
+	# stop + start, а не init restart: restart внутри делает stop; sleep 1; start,
+	# и на медленном роутере новый nfqws2 поднимался, когда старый ещё не снял
+	# правила — служба падала, панель уходила в повторные перезапуски и висела.
+	_z2_stop >/dev/null 2>&1
+	[ -x /etc/init.d/zapret2 ] && _zm_run 20 /etc/init.d/zapret2 start >/dev/null 2>&1
 	sleep 1
 	while [ "$i" -lt 9 ]; do
 		if _z2c_up; then
@@ -22543,28 +23083,181 @@ z2_blob_set() {
 	return $rc
 }
 
+# --- Запуск / остановка / перезапуск Zapret2 ---------------------------------
+# Делаем ровно то же, что и штатные команды пакета в SSH:
+#   /etc/init.d/zapret2 start | stop
+# (переключатель «Автозапуск вместе с роутером» — это enable/disable в _zp_boot_set,
+#  остановка и запуск автозапуск не меняют).
+# Действие идёт фоновой задачей: панель показывает журнал по шагам и точный итог,
+# а rpcd-вызов не упирается в свой таймаут, пока служба поднимается или гаснет.
+
+# Правила nftables на месте? В режиме FWTYPE=iptables их держит firewall,
+# таблицы inet zapret2 тогда нет — это нормально.
+_z2_fw_ok() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft list table inet zapret2 >/dev/null 2>&1 && return 0
+	grep -qiE '^[[:space:]]*FWTYPE=.*iptables' /opt/zapret2/config 2>/dev/null && return 0
+	return 1
+}
+
+_z2_log_tail() {
+	command -v logread >/dev/null 2>&1 || return 0
+	local t
+	t="$(logread -e zapret2 2>/dev/null | tail -n 10)"
+	[ -n "$t" ] || return 0
+	echo "   · последние строки системного журнала по zapret2:"
+	printf '%s\n' "$t" | sed 's/^/      /'
+	return 0
+}
+
+# Не даём трогать службу, пока идёт установка/обновление/удаление или другая операция с ней.
+_z2_svc_guard() {
+	local j
+	for j in install_zapret2 update_zapret2 remove_zapret2; do
+		if _job_running "$j"; then
+			echo '{"error":"Идёт установка, обновление или удаление Zapret2 — дождитесь окончания"}'
+			return 1
+		fi
+	done
+	for j in zapret2_start zapret2_stop zapret2_restart; do
+		if _job_running "$j"; then
+			echo '{"error":"Предыдущая операция с Zapret2 ещё выполняется — дождитесь окончания"}'
+			return 1
+		fi
+	done
+	return 0
+}
+
+# Запуск без проверки «уже запущен»: нужен и для «Запустить», и для «Перезапустить».
+_z2_start_do() {
+	local inner rc=0
+	inner="$(_z2_inner)"
+	# Таблица правил от прошлого запуска не даёт службе стартовать заново («File exists»),
+	# поэтому остатки снимаем до старта — тем же stop_fw, что и при остановке.
+	if command -v nft >/dev/null 2>&1 && nft list table inet zapret2 >/dev/null 2>&1; then
+		echo "   · нашли правила от прошлого запуска — снимаем их перед стартом"
+		[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
+		nft delete table inet zapret2 >/dev/null 2>&1
+	fi
+	echo "   → /etc/init.d/zapret2 start"
+	_zm_run 45 /etc/init.d/zapret2 start || rc=$?
+	[ "$rc" = 0 ] || echo "   ! /etc/init.d/zapret2 start завершился с кодом $rc — всё равно ждём nfqws2"
+	echo "   → ждём, пока поднимется nfqws2"
+	if ! _z2_wait_up 25; then
+		echo "ОШИБКА: Zapret2 не запустился — nfqws2 не появился за 25 с"
+		_z2_log_tail
+		return 1
+	fi
+	echo "   ✓ Zapret2 запущен (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ','))"
+	if _z2_fw_ok; then
+		echo "   ✓ правила обхода в фаерволе на месте (inet zapret2)"
+	else
+		echo "   ! nfqws2 работает, но таблицы правил inet zapret2 нет — обход может не действовать"
+		echo "     выключите и включите службу ещё раз; если не поможет — проверьте /opt/zapret2/config и logread"
+	fi
+	return 0
+}
+
+_z2_start_task() {
+	local rc
+	if _z2_run; then
+		echo "==> Zapret2 уже запущен (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ',')) — ничего не делаем"
+		return 0
+	fi
+	echo "==> Запускаем Zapret2"
+	_zm_alloff_on && echo "   · включён режим «Всё напрямую»: сейчас запустим, но автозапуск остаётся выключенным"
+	_z2_start_do; rc=$?
+	if [ "$rc" = 0 ]; then
+		logger -t zapret-manager "Zapret2: запущен"
+		echo "==> Готово: Zapret2 запущен"
+	else
+		logger -t zapret-manager "Zapret2: не запустился"
+	fi
+	return "$rc"
+}
+
+_z2_stop_task() {
+	local inner
+	if ! _z2_run; then
+		echo "==> Zapret2 уже остановлен"
+		if command -v nft >/dev/null 2>&1 && nft list table inet zapret2 >/dev/null 2>&1; then
+			inner="$(_z2_inner)"
+			[ -n "$inner" ] && "$inner" stop_fw >/dev/null 2>&1
+			nft delete table inet zapret2 >/dev/null 2>&1
+			echo "   · демона нет, а правила nftables висели — сняли"
+		fi
+		return 0
+	fi
+	echo "==> Останавливаем Zapret2"
+	# _z2_stop сам зовёт /etc/init.d/zapret2 stop, ждёт исчезновения nfqws2
+	# и добивает демоны, если procd потерял службу.
+	_z2_stop
+	if _z2_run; then
+		echo "ОШИБКА: Zapret2 не остановился — процесс nfqws2 ещё работает (PID: $(pidof nfqws2 2>/dev/null | tr ' ' ','))"
+		_z2_log_tail
+		return 1
+	fi
+	logger -t zapret-manager "Zapret2: остановлен"
+	echo "==> Готово: Zapret2 остановлен, автозапуск не менялся"
+	return 0
+}
+
+_z2_restart_task() {
+	local rc
+	if ! _z2_run; then
+		echo "==> Zapret2 был остановлен — запускаем"
+		_z2_start_task
+		return $?
+	fi
+	echo "==> Перезапускаем Zapret2"
+	# Через _z2_stop, а не init restart: если procd потерял службу, штатный stop
+	# демонов не убьёт и рядом поднимется второй nfqws2.
+	_z2_stop
+	if _z2_run; then
+		echo "ОШИБКА: не удалось остановить Zapret2 перед перезапуском"
+		_z2_log_tail
+		return 1
+	fi
+	_z2_start_do; rc=$?
+	if [ "$rc" = 0 ]; then
+		logger -t zapret-manager "Zapret2: перезапущен"
+		echo "==> Готово: Zapret2 перезапущен"
+	else
+		logger -t zapret-manager "Zapret2: не перезапустился"
+	fi
+	return "$rc"
+}
+
 zapret2_action() {
 	local action="$1"
 	case "$action" in
-		install|update)
+		install)
 			if [ ! -f /etc/init.d/zapret2 ] && [ -f /etc/init.d/zapret ] && [ ! -f "$EXPERT_MODE_FILE" ]; then
 				echo '{"error":"Стоит Zapret — он несовместим с Zapret2. Чтобы поставить Zapret2, удалите Zapret."}'; return 1
 			fi
 			job_start install_zapret2 do_install_zapret2 ;;
+		update)
+			# Обновление — это только замена пакетов. Конфиг, списки, стратегия и автозапуск не трогаются.
+			if [ ! -f /etc/config/zapret2 ] && [ ! -x /etc/init.d/zapret2 ]; then
+				echo '{"error":"Zapret2 не установлен — обновлять нечего. Нажмите «Установить»."}'; return 1
+			fi
+			job_start update_zapret2 do_update_zapret2 ;;
 		remove)         job_start remove_zapret2  do_remove_zapret2 ;;
 		start)
-			/etc/init.d/zapret2 start >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do _z2_run && break; sleep 1; done
-			status ;;
+			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
+			_z2_svc_guard || return 1
+			# /etc/init.d/zapret2 start — фоновой задачей, в журнале панели виден весь ход
+			job_start zapret2_start _z2_start_task ;;
 		stop)
-			/etc/init.d/zapret2 stop >/dev/null 2>&1
-			for p in 1 2 3 4 5 6; do _z2_run || break; sleep 1; done
-			status ;;
+			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
+			_z2_svc_guard || return 1
+			# /etc/init.d/zapret2 stop (+ добивание демонов, если procd потерял службу)
+			job_start zapret2_stop _z2_stop_task ;;
 		restart)
 			[ -x /etc/init.d/zapret2 ] || { echo '{"error":"Zapret2 не установлен"}'; return 1; }
-			/etc/init.d/zapret2 restart >/dev/null 2>&1
-			for p in 1 2 3 4 5; do _z2_run && break; sleep 1; done
-			status ;;
+			_z2_svc_guard || return 1
+			# остановка (см. _z2_stop) и заново /etc/init.d/zapret2 start
+			job_start zapret2_restart _z2_restart_task ;;
 		boot_on|boot_off) _zp_boot_set zapret2 Zapret2 "$action" ;;
 		*) echo '{"error":"неизвестное действие"}' ;;
 	esac
@@ -24576,6 +25269,14 @@ FS2_DEF_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/hea
 FS2_ALISTS="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists"
 FS2_REPO="Flowseal/zapret-discord-youtube"
 FS2_BRANCH="main"
+# Списки Flowseal (стратегии, fake-файлы) сами не обновляются: только по кнопке в панели.
+# Автоматически список подтягивается один раз — если кэша ещё нет совсем (сразу после установки),
+# и не чаще раза в 15 минут после неудачной попытки.
+FS2_LIST_RETRY=900
+# Что Flowseal реально кладёт в lists/ (сверено с репозиторием). Файлов list-discord.txt,
+# list-general-user.txt, list-exclude-user.txt там нет: их не запрашиваем, чтобы не получать
+# 404 и не ждать сеть впустую, — в журнале пишем «Flowseal не поставляет».
+FS2_ALISTS_HAVE=" list-general.txt list-exclude.txt list-google.txt ipset-all.txt ipset-exclude.txt "
 
 FS2_GF_DEF="disabled"
 FS2_GF_PORTS="1024-65535"
@@ -25734,8 +26435,13 @@ $want_sec	$FS2_IPSET/$want_file"
 	printf '%s' "$cur"
 }
 
+_fs2_alist_have() {
+	case "$FS2_ALISTS_HAVE" in *" $1 "*) return 0 ;; esac
+	return 1
+}
+
 _fs2_list_file() {
-	local role="$1" src ex f t
+	local role="$1" src ex f t n
 	case "$role" in
 		user) src="list-general.txt"; ex="list-general-user.txt"; f="$FS2_IPSET/zapret_hosts_user.txt" ;;
 		user_exclude) src="list-exclude.txt"; ex="list-exclude-user.txt"; f="$FS2_IPSET/zapret_hosts_user_exclude.txt" ;;
@@ -25743,21 +26449,47 @@ _fs2_list_file() {
 		discord) src="list-discord.txt"; ex=""; f="$FS2_IPSET/zapret_hosts_discord.txt" ;;
 		*) return 0 ;;
 	esac
-	[ -f "$f" ] || {
+	if [ -f "$f" ]; then
+		n="$(grep -c . "$f" 2>/dev/null || true)"
+		_fs2_say 28 "   · список $role: уже есть локально — $f (${n:-0} строк)"
+	elif _fs2_alist_have "$src"; then
 		mkdir -p "$FS2_IPSET" 2>/dev/null
-		_zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25 && mv -f "$f.zmdl" "$f" 2>/dev/null
+		if _zm_fetch "$FS2_ALISTS/$src" "$f.zmdl" 25; then
+			mv -f "$f.zmdl" "$f" 2>/dev/null
+			n="$(grep -c . "$f" 2>/dev/null || true)"
+			_fs2_say 28 "   ✓ список $role скачан из Flowseal: lists/$src → $f (${n:-0} строк)"
+		else
+			_fs2_say 28 "   ! список $role не скачался: lists/$src (${ZM_FETCH_ERR:-нет связи}) — список будет пустой"
+		fi
 		rm -f "$f.zmdl" 2>/dev/null
 		[ -f "$f" ] || : > "$f" 2>/dev/null
-	}
+	else
+		mkdir -p "$FS2_IPSET" 2>/dev/null
+		[ -f "$f" ] || : > "$f" 2>/dev/null
+		n="$(grep -c . "$f" 2>/dev/null || true)"
+		_fs2_say 28 "   · список $role: Flowseal lists/$src не поставляет — остаётся локальный файл ($f, ${n:-0} строк)"
+	fi
 	if [ -n "$ex" ] && [ -s "$f" ]; then
-		t="$f.zmex"
-		if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
-			grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
-				grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
-			[ -s "$t.new" ] && cat "$t.new" >> "$f"
-			rm -f "$t.new"
+		if ! _fs2_alist_have "$ex"; then
+			_fs2_say 28 "   · исключения для $role: Flowseal lists/$ex не поставляет — пропускаем"
+		else
+			t="$f.zmex"
+			if _zm_fetch "$FS2_ALISTS/$ex" "$t" 20; then
+				grep -v '^[[:space:]]*#' "$t" 2>/dev/null | grep -v '^[[:space:]]*$' |
+					grep -vxF -f "$f" > "$t.new" 2>/dev/null || true
+				if [ -s "$t.new" ]; then
+					n="$(grep -c . "$t.new" 2>/dev/null || true)"
+					_fs2_say 28 "   ✓ исключения $ex: добавлено ${n:-0} доменов в список $role"
+					cat "$t.new" >> "$f"
+				else
+					_fs2_say 28 "   · исключения $ex: новых доменов нет"
+				fi
+				rm -f "$t.new"
+			else
+				_fs2_say 28 "   ! исключения $ex не скачались: ${ZM_FETCH_ERR:-нет связи}"
+			fi
+			rm -f "$t"
 		fi
-		rm -f "$t"
 	fi
 	return 0
 }
@@ -25843,6 +26575,11 @@ _fs2_blobmap() {
 			print name "\t" file
 		}' "$f" > "$f.map" 2>/dev/null
 	[ -s "$f.map" ] && FS2_BLMAPF="$f.map"
+	if [ -n "$FS2_BLMAPF" ]; then
+		_fs2_say 14 "   · карта блобов blobs.lua (Flowseal): соответствий $(grep -c . "$FS2_BLMAPF" 2>/dev/null || true)"
+	else
+		_fs2_say 14 "   · карта блобов blobs.lua не получена — алиасы blob= разбираем как есть"
+	fi
 	return 0
 }
 
@@ -25879,12 +26616,14 @@ _fs2_blob_path() {
 	local b="$1" f u
 	f="$FS2_FAKE/$b"
 	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		_fs2_say 40 "   · блоб $b — уже есть: $f"
 		printf '%s' "$f"
 		return 0
 	fi
 	mkdir -p "$FS2_BLOB" 2>/dev/null || return 1
 	f="$FS2_BLOB/$b"
 	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+		_fs2_say 40 "   · блоб $b — уже скачан: $f"
 		printf '%s' "$f"
 		return 0
 	fi
@@ -25897,6 +26636,7 @@ _fs2_blob_path() {
 			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
 				mv -f "$f.zmdl" "$f"
 				chmod 0644 "$f" 2>/dev/null
+				_fs2_say 40 "   ✓ блоб $b скачан из Flowseal: bin/$b → $f"
 				printf '%s' "$f"
 				return 0
 			fi
@@ -25991,8 +26731,14 @@ _fs2_lua_fetch() {
 	local name="$1" f u
 	case "$name" in ''|*/*) return 1 ;; esac
 	f="$FS2_LUA/$name"
-	if [ -s "$f" ]; then FS2_LUA_HIT="$f"; return 0; fi
-	if [ -s "/opt/zapret2/lua/$name" ]; then FS2_LUA_HIT="/opt/zapret2/lua/$name"; return 0; fi
+	if [ -s "$f" ]; then
+		_fs2_say 56 "   · lua $name — уже скачана: $f"
+		FS2_LUA_HIT="$f"; return 0
+	fi
+	if [ -s "/opt/zapret2/lua/$name" ]; then
+		_fs2_say 56 "   · lua $name — из комплекта Zapret2: /opt/zapret2/lua/$name"
+		FS2_LUA_HIT="/opt/zapret2/lua/$name"; return 0
+	fi
 	mkdir -p "$FS2_LUA" 2>/dev/null
 	for u in \
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/lua/$name" \
@@ -26003,6 +26749,7 @@ _fs2_lua_fetch() {
 			if _zm_fetch "$u" "$f.zmdl" 30 && grep -q 'function' "$f.zmdl" 2>/dev/null; then
 				mv -f "$f.zmdl" "$f"
 				chmod 0644 "$f" 2>/dev/null
+				_fs2_say 56 "   ✓ lua $name скачана из Flowseal: lua/$name → $f"
 				FS2_LUA_HIT="$f"
 				return 0
 			fi
@@ -26054,16 +26801,25 @@ _fs2_log() {
 	printf '%s\n' "$pct" > "$FS2_DIR/job.pct" 2>/dev/null
 }
 
+# Подробности хода замены пишем только внутри самой замены (FS2_TALK=1 в do_fs2_replace):
+# предпросмотр и проверка в этот журнал не пишут.
+_fs2_say() { [ "${FS2_TALK:-0}" = 1 ] || return 0; _fs2_log "$1" "$2"; }
+
 _fs2_job_done() {
 	printf '%s\n' "$1" > "$FS2_DIR/job.result" 2>/dev/null
 	printf '100\n' > "$FS2_DIR/job.pct" 2>/dev/null
 }
 
 fs2_job() {
-	local pct done lines result
+	local pct done lines result alive tok
 	pct="$(cat "$FS2_DIR/job.pct" 2>/dev/null)"
 	done=0
 	[ -s "$FS2_DIR/job.result" ] && done=1
+	# alive — задача ещё работает; по нему панель отличает «ещё идёт» от
+	# «прервалась, не записав итог» (нехватка памяти, перезапуск rpcd).
+	alive=false
+	command -v _job_running >/dev/null 2>&1 && _job_running fs2 && alive=true
+	tok="$(cat "$FS2_DIR/job.token" 2>/dev/null)"
 	lines="$(awk 'BEGIN { sep = "" }
 		{
 			gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, " ")
@@ -26071,8 +26827,8 @@ fs2_job() {
 		}' "$FS2_DIR/job.log" 2>/dev/null)"
 	result="$(cat "$FS2_DIR/job.result" 2>/dev/null)"
 	[ -n "$result" ] || result="null"
-	printf '{"ok":true,"pct":%s,"done":%s,"lines":[%s],"result":%s}\n' \
-		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$lines" "$result"
+	printf '{"ok":true,"pct":%s,"done":%s,"alive":%s,"tok":"%s","lines":[%s],"result":%s}\n' \
+		"${pct:-0}" "$([ "$done" = 1 ] && echo true || echo false)" "$alive" "$tok" "$lines" "$result"
 }
 
 FS2_BINS="quic_initial_4pda_to.bin
@@ -26101,24 +26857,36 @@ tls_clienthello_www_google_com_2.bin
 tls_clienthello_www_google_com_3.bin
 tls_clienthello_www_sferum_ru.bin"
 
-fs2_bins() {
-	local f="$FS2_DIR/bins" now age n sep=""
-	mkdir -p "$FS2_DIR" 2>/dev/null
+_fs2_bins_need_refresh() {
+	local now atry=999999
 	now="$(date +%s)"
-	age=999999
-	[ -s "$f" ] && age=$((now - $(date -r "$f" +%s 2>/dev/null || echo 0)))
-	if [ "$age" -gt 86400 ]; then
-		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$f.zmdl" 25; then
-			tr '{},' '\n\n\n' < "$f.zmdl" |
-				sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
-				awk 'NF && !seen[$0]++' | sort > "$f.new"
-			[ -s "$f.new" ] && mv -f "$f.new" "$f"
-			rm -f "$f.new" "$f.zmdl"
-		fi
-	fi
+	# успешный список уже есть — сами больше не обновляем, только по кнопке
+	[ -f "$FS2_DIR/bins.ok" ] && return 1
+	[ -f "$FS2_DIR/bins.try" ] && atry=$((now - $(date -r "$FS2_DIR/bins.try" +%s 2>/dev/null || echo 0)))
+	[ "$atry" -gt "$FS2_LIST_RETRY" ]
+}
+
+_fs2_bsay() {
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n' "$*" > "$FS2_DIR/bins.status" 2>/dev/null
+	printf '%s\n' "$*"
+}
+
+# Список fake-файлов для полей «Фейк game / Фейк discord»: мгновенно из кэша или
+# встроенного набора, обновление из GitHub — фоновой задачей fs2bins.
+fs2_bins() {
+	local f="$FS2_DIR/bins" refr=false sep="" n
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
 	[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
-	printf '{"ok":true,"game":"%s","discord":"%s","items":[' \
-		"$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2bins; then
+		refr=true
+	elif _fs2_bins_need_refresh; then
+		: > "$FS2_DIR/bins.try" 2>/dev/null
+		job_start fs2bins do_fs2_bins_refresh >/dev/null 2>&1
+		refr=true
+	fi
+	printf '{"ok":true,"refreshing":%s,"game":"%s","discord":"%s","items":[' \
+		"$refr" "$(esc "${FS2_OVRG:-$FS2_FAKE_GAME_DEF}")" "$(esc "${FS2_OVRD:-$FS2_FAKE_DISC_DEF}")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		case "$n" in ACTIVE_GAME_UDP.bin|ACTIVE_DISCORD_UDP.bin) continue ;; esac
@@ -26126,6 +26894,49 @@ fs2_bins() {
 		sep=","
 	done < "$f"
 	printf ']}\n'
+}
+
+# Фоновая задача fs2bins: взять у Flowseal список bin/*.bin (api.github.com, затем jsdelivr).
+do_fs2_bins_refresh() {
+	local f="$FS2_DIR/bins" tmp="$JOBS_DIR/fs2bins.tree.$$" new="$JOBS_DIR/fs2bins.new.$$" got=0 src="" ok=0
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/bins.try" 2>/dev/null
+	rm -f "$tmp" "$new"
+	_fs2_bsay "==> Обновляем список fake-файлов Flowseal"
+	_fs2_bsay "   · источник: github.com/$FS2_REPO, папка bin, ветка $FS2_BRANCH"
+	_fs2_bsay "   → запрос 1/2: api.github.com — дерево репозитория"
+	if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+		tr '{},' '\n\n\n' < "$tmp" |
+			sed -n 's/.*"path": *"bin\/\([^"]*\.bin\)".*/\1/p' |
+			awk 'NF && !seen[$0]++' | sort > "$new"
+		src="api.github.com"
+	else
+		_fs2_bsay "   ! api.github.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		_fs2_bsay "   → запрос 2/2: data.jsdelivr.com — список файлов пакета"
+		rm -f "$tmp"
+		if _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\([^"]*\.bin\)".*/\1/p' |
+				awk 'NF && !seen[$0]++' | sort > "$new"
+			src="data.jsdelivr.com"
+		else
+			_fs2_bsay "   ! data.jsdelivr.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		fi
+	fi
+	[ -s "$new" ] && got="$(grep -c . "$new" 2>/dev/null || true)"
+	if [ "${got:-0}" -gt 0 ]; then
+		mv -f "$new" "$f"
+		_fs2_bsay "   ✓ получено файлов bin/*.bin: $got ($src)"
+		_fs2_bsay "==> Список fake-файлов обновлён: $got"
+		: > "$FS2_DIR/bins.ok" 2>/dev/null
+		ok=1
+	else
+		[ -s "$f" ] || printf '%s\n' "$FS2_BINS" > "$f"
+		_fs2_bsay "   ! GitHub не отдал список — остаётся встроенный"
+		_fs2_bsay "==> ОШИБКА: список fake-файлов не обновлён"
+	fi
+	rm -f "$tmp" "$new" 2>/dev/null
+	[ "$ok" = 1 ]
 }
 
 _fs2_drop_legacy() {
@@ -26256,35 +27067,134 @@ _fs2_blob_meta_lua() {
 		END { print (p == "" ? "-" : p) }'
 }
 
-fs2_list() {
-	local tmp="$JOBS_DIR/fs2.tree.$$" now age n sep=""
-	mkdir -p "$FS2_BAT" || return 1
+_fs2_list_need_refresh() {
+	local now atry=999999
 	now="$(date +%s)"
-	age=999999
-	[ -s "$FS2_LIST" ] && age=$((now - $(date -r "$FS2_LIST" +%s 2>/dev/null || echo 0)))
-	if [ "$age" -gt 86400 ]; then
-		if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
-			tr '{},' '\n\n\n' < "$tmp" |
-				sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
-		elif _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
-			tr '{},' '\n\n\n' < "$tmp" |
-				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$FS2_LIST.new"
-		fi
-		[ -s "$FS2_LIST.new" ] && { printf '%s\n' "$FS2_ALIST"; cat "$FS2_LIST.new"; } |
-			awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" && mv -f "$FS2_LIST.zm" "$FS2_LIST"
-		rm -f "$FS2_LIST.new" "$tmp"
-	fi
+	# успешный список уже есть — сами больше не обновляем, только по кнопке
+	[ -f "$FS2_DIR/list.ok" ] && return 1
+	[ -f "$FS2_DIR/list.try" ] && atry=$((now - $(date -r "$FS2_DIR/list.try" +%s 2>/dev/null || echo 0)))
+	[ "$atry" -gt "$FS2_LIST_RETRY" ]
+}
+
+_fs2_lsay() {
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	printf '%s\n' "$*" > "$FS2_DIR/list.status" 2>/dev/null
+	printf '%s\n' "$*"
+}
+
+# Список стратегий отдаём мгновенно — то, что уже есть (встроенный набор + кэш с GitHub).
+# Кэша нет совсем (первый запуск) — запускаем фоновую задачу fs2list и сразу отдаём то, что
+# есть; панель сама подхватит обновлённый список, когда задача закончится, без перезагрузки.
+fs2_list() {
+	local sep="" n ws_on=true refr=false st="" updated=0 total=0
+	mkdir -p "$FS2_BAT" "$FS2_DIR" "$JOBS_DIR" 2>/dev/null || return 1
 	[ -s "$FS2_LIST" ] || printf '%s\n' "$FS2_ALIST" > "$FS2_LIST"
-	ws_on=true
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		refr=true
+	elif _fs2_list_need_refresh; then
+		: > "$FS2_DIR/list.try" 2>/dev/null
+		job_start fs2list do_fs2_list_refresh >/dev/null 2>&1
+		refr=true
+	fi
+	[ -s "$FS2_DIR/list.status" ] && st="$(tail -n 1 "$FS2_DIR/list.status" 2>/dev/null)"
+	[ -f "$FS2_DIR/list.ok" ] && updated="$(date -r "$FS2_DIR/list.ok" +%s 2>/dev/null || echo 0)"
+	total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
 	_ws_off && ws_on=false
-	printf '{"ok":true,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
-		"$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
+	printf '{"ok":true,"refreshing":%s,"status":"%s","updated":%s,"total":%s,"ws_on":%s,"ulist":%s,%s"last":{%s},"now":"%s","items":[' \
+		"$refr" "$(esc "$st")" "${updated:-0}" "${total:-0}" "$ws_on" "$(_fs2_ulist_cur)" "$(_fs2_cur_json)" "$(_fs2_last_json)" "$(esc "$(_fs2_cur)")"
 	while IFS= read -r n; do
 		[ -n "$n" ] || continue
 		printf '%s{"path":"%s","name":"%s"}' "$sep" "$(esc "$n")" "$(esc "$(_fs2_short "$n")")"
 		sep=","
 	done < "$FS2_LIST"
 	printf ']}\n'
+}
+
+# Фоновая задача fs2list: забрать у Flowseal список general*.bat и обновить кэш.
+# Каждый шаг пишет в $FS2_DIR/list.status — панель показывает эту строку под селектом.
+do_fs2_list_refresh() {
+	local tmp="$JOBS_DIR/fs2list.tree.$$" new="$JOBS_DIR/fs2list.new.$$" old="$JOBS_DIR/fs2list.old.$$"
+	local got=0 src="" added=0 total=0 ok=0
+	mkdir -p "$FS2_DIR" "$FS2_BAT" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/list.try" 2>/dev/null
+	[ -s "$FS2_LIST" ] && cp -f "$FS2_LIST" "$old" 2>/dev/null || printf '%s\n' "$FS2_ALIST" > "$old"
+	rm -f "$tmp" "$new"
+	_fs2_lsay "==> Обновляем список стратегий Flowseal"
+	_fs2_lsay "   · источник: github.com/$FS2_REPO, ветка $FS2_BRANCH"
+	_fs2_lsay "   → запрос 1/2: api.github.com — дерево репозитория"
+	if _zm_fetch "https://api.github.com/repos/$FS2_REPO/git/trees/$FS2_BRANCH?recursive=1" "$tmp" 25; then
+		tr '{},' '\n\n\n' < "$tmp" |
+			sed -n 's/.*"path": *"\(general[^"]*\.bat\)".*/\1/p' > "$new"
+		src="api.github.com"
+	else
+		_fs2_lsay "   ! api.github.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		_fs2_lsay "   → запрос 2/2: data.jsdelivr.com — список файлов пакета"
+		rm -f "$tmp"
+		if _zm_fetch "https://data.jsdelivr.com/v1/package/gh/$FS2_REPO@$FS2_BRANCH" "$tmp" 25; then
+			tr '{},' '\n\n\n' < "$tmp" |
+				sed -n 's/.*"name": *"\(general[^"]*\.bat\)".*/\1/p' > "$new"
+			src="data.jsdelivr.com"
+		else
+			_fs2_lsay "   ! data.jsdelivr.com не ответил: ${ZM_FETCH_ERR:-не ответил}"
+		fi
+	fi
+	[ -s "$new" ] && got="$(grep -c . "$new" 2>/dev/null || true)"
+	if [ "${got:-0}" -gt 0 ]; then
+		_fs2_lsay "   ✓ получено имён general*.bat: $got ($src)"
+		{ printf '%s\n' "$FS2_ALIST"; cat "$new"; } | awk 'NF && !seen[$0]++' > "$FS2_LIST.zm" &&
+			mv -f "$FS2_LIST.zm" "$FS2_LIST"
+		added="$(awk 'NR == FNR { a[$0] = 1; next } !($0 in a)' "$old" "$FS2_LIST" 2>/dev/null | grep -c . 2>/dev/null || true)"
+		[ "${added:-0}" -gt 0 ] && _fs2_lsay "   ✓ новых имён в списке: $added"
+		total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
+		_fs2_lsay "   · всего в списке: ${total:-0} (встроенных в панель: $(printf '%s\n' "$FS2_ALIST" | grep -c . || true))"
+		_fs2_lsay "==> Список стратегий обновлён: ${total:-0}"
+		: > "$FS2_DIR/list.ok" 2>/dev/null
+		ok=1
+	else
+		total="$(grep -c . "$FS2_LIST" 2>/dev/null || true)"
+		_fs2_lsay "   ! GitHub не отдал список — остаётся прежний"
+		_fs2_lsay "   · в списке: ${total:-0} имён (встроенных в панель: $(printf '%s\n' "$FS2_ALIST" | grep -c . || true))"
+		_fs2_lsay "   · следующая попытка — через $((FS2_LIST_RETRY / 60)) мин"
+		_fs2_lsay "==> ОШИБКА: список стратегий не обновлён"
+	fi
+	rm -f "$tmp" "$new" "$old" "$FS2_LIST.zm" 2>/dev/null
+	[ "$ok" = 1 ]
+}
+
+# Принудительное обновление списка стратегий — кнопка «Обновить список стратегий»:
+# не смотрим на кэш и 15-минутную паузу после неудачной попытки, запускаем задачу fs2list
+# сразу. Если она уже идёт — вторую не плодим, просто отвечаем already_running.
+fs2_list_refresh() {
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		printf '{"started":true,"already_running":true}\n'
+		return 0
+	fi
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	: > "$FS2_DIR/list.try" 2>/dev/null
+	# статус пишем сразу, чтобы панель с первой же секунды показала «идёт обновление»
+	_fs2_lsay "==> Обновляем список стратегий Flowseal" >/dev/null
+	job_start fs2list do_fs2_list_refresh </dev/null >/dev/null 2>&1
+	printf '{"started":true,"already_running":false}\n'
+	return 0
+}
+
+# Запустить фоновое обновление списков, только если кэша ещё нет совсем.
+# Вызывается после установки Zapret2: панель откроется уже с готовым списком.
+_fs2_prefetch() {
+	mkdir -p "$FS2_DIR" "$JOBS_DIR" 2>/dev/null
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2list; then
+		:
+	elif _fs2_list_need_refresh; then
+		: > "$FS2_DIR/list.try" 2>/dev/null
+		job_start fs2list do_fs2_list_refresh >/dev/null 2>&1
+	fi
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2bins; then
+		:
+	elif _fs2_bins_need_refresh; then
+		: > "$FS2_DIR/bins.try" 2>/dev/null
+		job_start fs2bins do_fs2_bins_refresh >/dev/null 2>&1
+	fi
+	return 0
 }
 
 _fs2_get() {
@@ -26294,9 +27204,11 @@ _fs2_get() {
 	mkdir -p "$FS2_BAT" || return 1
 	f="$FS2_BAT/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9._-]/_/g')"
 	if [ -s "$f" ] && grep -qE -- '--name=|winws\.exe' "$f" 2>/dev/null; then
+		_fs2_say 8 "   · файл стратегии уже в кэше: $p"
 		printf '%s' "$f"
 		return 0
 	fi
+	_fs2_say 8 "   → скачиваем файл стратегии с GitHub: $p"
 	enc="$(_fs2_enc "$p")"
 	for u in \
 		"$GH_MAIN/$FS2_REPO/raw/refs/heads/$FS2_BRANCH/$enc" \
@@ -26306,6 +27218,7 @@ _fs2_get() {
 			rm -f "$f.zmdl"
 			if _zm_fetch "$u" "$f.zmdl" 30 && grep -qE -- '--name=|winws\.exe' "$f.zmdl" 2>/dev/null; then
 				mv -f "$f.zmdl" "$f"
+				_fs2_say 8 "   ✓ файл стратегии скачан: $p → $f"
 				printf '%s' "$f"
 				return 0
 			fi
@@ -26460,14 +27373,43 @@ _fs2_err() {
 	return 1
 }
 
+# Замена стратегии Flowseal — длинная операция: скачать .bat, разложить блобы,
+# переписать конфиг, перезапустить zapret2. Держать её внутри ubus-вызова
+# нельзя: rpcd ждёт ответ на вложенный вызов ограниченное время и на медленном
+# роутере не дожидается — отдаёт пустой ответ, и панель показывает
+# «ubus zapret-manager.fs2_replace: нет данных», хотя работа идёт дальше.
+# Поэтому через RPC только запускаем фоновую задачу, а ход и итог забираем
+# опросом fs2_job (job.log / job.pct / job.result).
 fs2_replace() {
+	local tok
+	if [ -t 1 ] || [ "${ZM_FS2_SYNC:-0}" = 1 ]; then
+		do_fs2_replace "$@"
+		return $?
+	fi
+	mkdir -p "$FS2_DIR" 2>/dev/null
+	# Замена уже идёт — не трогаем её журнал и итог, отдаём ту же метку:
+	# вторая вкладка должна просто продолжить смотреть за той же задачей.
+	if command -v _job_running >/dev/null 2>&1 && _job_running fs2; then
+		printf '{"started":true,"job":"fs2","already_running":true,"tok":"%s"}\n' "$(cat "$FS2_DIR/job.token" 2>/dev/null)"
+		return 0
+	fi
+	_fs2_job_reset
+	tok="$(date +%s 2>/dev/null)-$$-${RANDOM:-0}"
+	printf '%s\n' "$tok" > "$FS2_DIR/job.token" 2>/dev/null
+	job_start fs2 do_fs2_replace "$@" </dev/null >/dev/null 2>&1
+	printf '{"started":true,"job":"fs2","already_running":false,"tok":"%s"}\n' "$tok"
+	return 0
+}
+
+do_fs2_replace() {
 	local path="$1" gf="$2" gft="$3" gfu="$4" ovg="$5" ovd="$6" yt="$7" ul="$8"
 	local f out map need role_map body bl sec role lname lp n skipn total rc tcp udp gmf
 	local drop missing_bl missing_lua p h meta en cur vsec blst res_json
 	local badded=0 benabled=0 bdl=0 bskip=0 fixed=0 ladded=0
-	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow
+	local dmap dxmap imap dline df hsh ips ipf domn ipn lsec dkeep ulw ulm fpnow nblk
 	_fs2_job_reset
-	_fs2_log 3 "==> Ставим стратегию Flowseal: $path"
+	FS2_TALK=1
+	_fs2_log 3 "==> Конвертируем стратегию Flowseal «$(_fs2_short "$path")» в конфиг Zapret2"
 	[ -f "$Z2_CONF" ] || { _fs2_err "Zapret2 не установлен — нет /etc/config/zapret2"; return 1; }
 	case "$path" in general*.bat) ;; *) _fs2_err "неверный файл Flowseal"; return 1 ;; esac
 	case "$gf" in disabled|tcp|udp|all) ;; *) gf="$FS2_GF_DEF" ;; esac
@@ -26480,14 +27422,16 @@ fs2_replace() {
 	FS2_OVRG="$ovg"; FS2_OVRD="$ovd"
 	mkdir -p "$FS2_DIR" 2>/dev/null
 	case "$ul" in 0|1) printf '%s\n' "$ul" > "$FS2_DIR/ulist" ;; esac
+	_fs2_log 5 "   · файл: $path · игровой фильтр: $gf · YouTube WS: ${FS2_YTWS:-disabled} · фейк game: $ovg · фейк discord: $ovd"
 
 	_fs2_drop_legacy
-	_fs2_log 8 "   ✓ файл стратегии на месте"
 	f="$(_fs2_get "$path")" || { _fs2_err "файл не скачался: $FS2_ERR"; return 1; }
-	_fs2_log 15 "   ✓ блоки разобраны"
+	_fs2_log 10 "   ✓ файл .bat на месте: $f"
 	_fs2_blobmap
 	out="$(_fs2_parse_ytws "$gf" "$gft" "$gfu" "$f")"
 	[ -n "$out" ] || { _fs2_err "файл не разобрался"; return 1; }
+	nblk="$(printf '%s\n' "$out" | awk -F'\t' '$1 != 0 && $2 == "NAME" { n++ } END { print n + 0 }')"
+	_fs2_log 15 "   ✓ .bat разобран: блоков с --name ${nblk:-0} → секции конфига Zapret2"
 	mkdir -p "$ZM_STATE_DIR" "$FS2_IPSET" "$FS2_BLOB"
 	FS2_LMAP="$(_fs2_list_map)"
 
@@ -26537,7 +27481,9 @@ fs2_replace() {
 		_fs2_err "в этом файле нет ни одной переносимой стратегии"
 		return 1
 	}
+	_fs2_log 23 "   ✓ секций стратегий к записи: $(wc -l < "$map" | tr -d ' ')"
 
+	_fs2_log 24 "   → списки доменов и IP:"
 	while IFS= read -r role; do
 		[ -n "$role" ] || continue
 		sec="$(_fs2_ensure_list "$role")" || {
@@ -26596,7 +27542,7 @@ E
 
 	ipf="$FS2_IPSET/ipset-all.txt"
 
-
+	_fs2_log 38 "   → fake-файлы (blob-секции):"
 	for bl in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "BLOB" { print $3 }' | sort -u); do
 		case "$bl" in ''|*/*) continue ;; esac
 		sec="blob_$(printf '%s' "${bl%.bin}" | sed 's/[^A-Za-z0-9]/_/g')"
@@ -26621,6 +27567,7 @@ E
 
 	lp="$ZM_STATE_DIR/fs2.luakeep.$$"
 	: > "$lp"
+	_fs2_log 54 "   → lua-скрипты:"
 	for lname in $(printf '%s\n' "$out" | awk -F'\t' '$2 == "LUA" { print $3 }' | sort -u); do
 		[ -n "$lname" ] || continue
 		sec="$(_fs2_lua_sec "$lname")"
@@ -26735,6 +27682,7 @@ E
 	tcp="$(_fs2_ports_calc "$out" tcp)"
 	udp="$(_fs2_ports_calc "$out" udp)"
 	[ -n "$tcp" ] && [ -n "$udp" ] && _fs2_ports_write "$tcp" "$udp"
+	_fs2_say 64 "   · порты захвата из --wf-tcp-out/--wf-udp-out: TCP ${tcp:-—} / UDP ${udp:-—}"
 
 	if [ ! -s "$body" ]; then
 		[ "${FS2_KEEP:-0}" = "1" ] || rm -f "$map" "$need" "$role_map" "$drop" "$dmap" "$dxmap" "$ipsf" "$gmf" "$lp" "$body"
@@ -26758,7 +27706,8 @@ E
 		fi
 		rm -f "$body.u"
 	fi
-	_fs2_log 70 "   ✓ стратегии записаны в /etc/config/zapret2"
+	_fs2_log 68 "   ✓ собрано секций: стратегий $(grep -c '^config strategy ' "$body" 2>/dev/null || true), блобов $(grep -c '^config blob ' "$body" 2>/dev/null || true), lua $(grep -c '^config luascript ' "$body" 2>/dev/null || true), списков $(grep -c '^config list ' "$body" 2>/dev/null || true)"
+	_fs2_log 70 "   → записываем /etc/config/zapret2 и перезапускаем Zapret2"
 	FS2_RUN=false
 	rc=0
 	_fs2_put "$body" || rc=1
@@ -26769,6 +27718,7 @@ E
 		return 1
 	fi
 	_fs2_stamp_put flowseal "$(_fs2_short "$path")"
+	_fs2_log 74 "   ✓ конфиг записан: /etc/config/zapret2"
 	fpnow="$(sed -n 3p "$FS2_DIR/applied" 2>/dev/null)"
 
 	if [ -s "$gmf" ]; then
@@ -26844,7 +27794,7 @@ E
 		"$(esc "$(printf '%s' "$missing_bl" | sed 's/^ //; s/ /, /g')")" \
 		"$(esc "$(printf '%s' "$missing_lua" | sed 's/^ //; s/ /, /g')")" \
 		"$badded" "$benabled" "$bdl" "$fixed" "$ladded" "$bad" "$FS2_RUN" "$fpnow")"
-	_fs2_log 98 "==> Готово: встало блоков $n, пропущено $skipn"
+	_fs2_log 98 "==> Готово: блоков стратегий в конфиге $n, пропущено $skipn"
 	printf '%s\n' "$res_json"
 	_fs2_job_done "$res_json"
 }
@@ -28316,7 +29266,7 @@ _au_byedpi() {
 _au_comp() {
 	local v
 	case "$1" in
-		Zapret2) _au_one "$1" "$2" "$3" install_zapret2 zapret2_action update ;;
+		Zapret2) _au_one "$1" "$2" "$3" update_zapret2 zapret2_action update ;;
 		Mihomo|MagiTrickle|hev-socks5-tunnel)
 			if _mx_installed; then
 				[ -f "$AU_LOCK/mx" ] && return 0
@@ -33839,6 +34789,8 @@ _st_install_awg() {
 		_rb_say "Устанавливаем AmneziaWG для OpenWrt $rel ($arch)"
 		mkdir -p "$ST_RUN"
 		_awg_legacy_feeds
+		# что стоит на роутере до установки — чтобы потом знать, что приехало с ней
+		_awg_deps_before "$ST_RUN/awg.deps.before"
 		_rb_say "Обновляем список пакетов"
 		$UPDATE || _rb_warn "Список пакетов обновился не полностью — продолжаем"
 		bases=""
@@ -33904,6 +34856,7 @@ _st_install_awg() {
 			return 1
 		fi
 	fi
+	_awg_deps_track "$ST_RUN/awg.deps.before"
 	kver1="$(_awg_kmod_ver)"
 	if [ "$was_loaded" = 1 ] && [ -n "$kver0" ] && [ "$kver0" != "$kver1" ]; then
 		if [ -z "$(awg show interfaces 2>/dev/null)" ] && rmmod amneziawg >/dev/null 2>&1; then
@@ -36066,6 +37019,7 @@ do_steer_warp_remove() {
 				_zm_pkg_purge "$p" >/dev/null 2>&1 && sed -i "\|^pkg $p\$|d" "$ST_OWNED" 2>/dev/null
 			done
 			_pkg_is_installed kmod-amneziawg || _awg_kmod_manual_rm
+			_awg_deps_purge >/dev/null 2>&1
 			_pkg_is_installed amneziawg-tools || _pkg_is_installed kmod-amneziawg || echo "   ✓ AmneziaWG удалён"
 			_pkg_is_installed kmod-amneziawg && _rb_warn "AmneziaWG ставил не Steer — удалить его можно на вкладке AmneziaWG"
 		fi
@@ -36743,6 +37697,7 @@ _do_steer_remove_core() {
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
 			_st_owns "pkg $p" && { _zm_pkg_purge "$p" || rc=1; }
 		done
+		_awg_deps_purge >/dev/null 2>&1
 		_pkg_is_installed kmod-amneziawg || _awg_kmod_manual_rm
 	fi
 	_rb_rpcd_ensure
@@ -40371,6 +41326,7 @@ do_awg_remove() {
 		_pkg_is_installed "$p" || continue
 		_zm_pkg_purge "$p" || rc=1
 	done
+	_awg_deps_purge || rc=1
 	_awg_say "Выгружаем модуль ядра и чистим файлы"
 	rmmod amneziawg >/dev/null 2>&1
 	_awg_kmod_manual_rm
@@ -40699,8 +41655,14 @@ _awg_keys_get() {
 	mkdir -p "$AWG_RUN"
 	if [ -z "$(_awg_keygen_tool)" ] && [ "$ZM_KEYS_INSTALL" = 1 ]; then
 		_awg_say "Ставим wireguard-tools, чтобы создавать ключи на роутере"
+		# wireguard-tools в OpenWrt зависит от kmod-wireguard — без записи в awg.deps
+		# этот модуль оставался на роутере после удаления AmneziaWG
+		local wg_track=0
+		{ _awg_kmod_have || _pkg_is_installed amneziawg-tools; } && wg_track=1
+		[ "$wg_track" = 1 ] && _awg_deps_before "$AWG_RUN/wg.deps.before"
 		$UPDATE >/dev/null 2>&1
 		$INSTALL wireguard-tools >&2 || echo "   wireguard-tools не установился"
+		[ "$wg_track" = 1 ] && _awg_deps_track "$AWG_RUN/wg.deps.before"
 	fi
 	if [ -n "$(_awg_keygen_tool)" ]; then
 		_awg_say "Получаем ключи WARP: Cloudflare, ключ создаётся на роутере"
@@ -42866,7 +43828,9 @@ _ab_stats_cron() {
 		grep -qF "$AB_STATS_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
 	fi
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
+	_ab_cron_alive || logger -t zapret-manager "Блокировка рекламы: cron не запущен — статистика запросов не будет разбираться, включите cron (/etc/init.d/cron enable)"
 	return 0
 }
 
@@ -42885,8 +43849,48 @@ _ab_jtrim() {
 	rm -f "$1.t"
 }
 
+AB_STATS_CAP=${AB_STATS_CAP:-$((4 * 1024 * 1024))}
+AB_STATS_CAP_OFF=${AB_STATS_CAP_OFF:-262144}
+
+_ab_stats_logsz() {
+	local n
+	[ -f "$AB_STATS_LOG" ] || { echo 0; return 0; }
+	n="$(wc -c 2>/dev/null < "$AB_STATS_LOG")"
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	echo "$n"
+}
+
+_ab_cron_alive() {
+	pgrep -x crond >/dev/null 2>&1 && return 0
+	pgrep -x cron >/dev/null 2>&1 && return 0
+	[ -n "$(pidof crond 2>/dev/null)$(pidof cron 2>/dev/null)" ]
+}
+
+# Аварийный ограничитель журнала dnsmasq. В норме журнал разбирает
+# adblock_stats_tick раз в две минуты и он не растёт. Если журнал всё же
+# распух — тик не работает (cron остановлен или выключен) либо журнал никто
+# не читает (статистика выключена, а log-facility остался). Журнал лежит в
+# /var/run (tmpfs), поэтому без ограничителя он съедает всю свободную память
+# и роутер приходится перезагружать.
+_ab_stats_logcap() {
+	local sz
+	sz="$(_ab_stats_logsz)"
+	[ "${sz:-0}" -gt 0 ] 2>/dev/null || return 0
+	if _ab_stats_on; then
+		[ "$sz" -gt "$AB_STATS_CAP" ] || return 0
+		: > "$AB_STATS_LOG" 2>/dev/null || return 0
+		logger -t zapret-manager "Блокировка рекламы: журнал dnsmasq вырос до $((sz / 1024)) КБ — разбор статистики не успевает (проверьте, что cron запущен и включён), лишнее отброшено"
+	else
+		[ "$sz" -gt "$AB_STATS_CAP_OFF" ] || return 0
+		: > "$AB_STATS_LOG" 2>/dev/null || return 0
+		logger -t zapret-manager "Блокировка рекламы: статистика выключена, а журнал dnsmasq всё ещё пишется ($((sz / 1024)) КБ) — журнал очищен, проверьте log-facility в настройках dnsmasq"
+	fi
+	return 0
+}
+
 adblock_stats_tick() {
-	local lk="$AB_STATS_DIR/.lock" tmp hf hour lan t=0 jc now sod
+	local lk="$AB_STATS_DIR/.lock" tmp hf hour lan t=0 jc now sod lz
+	_ab_stats_logcap
 	_ab_stats_on || return 0
 	mkdir -p "$AB_STATS_DIR"
 	while ! mkdir "$lk" 2>/dev/null; do
@@ -42896,7 +43900,20 @@ adblock_stats_tick() {
 	done
 	tmp="$AB_STATS_DIR/chunk.$$"
 	if [ -s "$AB_STATS_LOG" ]; then
-		cat "$AB_STATS_LOG" > "$tmp" 2>/dev/null && : > "$AB_STATS_LOG"
+		lz="$(_ab_stats_logsz)"
+		if [ "${lz:-0}" -gt "$AB_STATS_CAP" ]; then
+			: > "$AB_STATS_LOG" 2>/dev/null
+			logger -t zapret-manager "Блокировка рекламы: журнал dnsmasq был больше $((AB_STATS_CAP / 1024)) КБ — разобрать его целиком не хватило бы памяти, журнал очищен"
+			rmdir "$lk" 2>/dev/null
+			return 0
+		fi
+		cat "$AB_STATS_LOG" > "$tmp" 2>/dev/null
+		: > "$AB_STATS_LOG" 2>/dev/null
+		if [ ! -s "$tmp" ]; then
+			rm -f "$tmp" "$tmp.other" "$tmp.j"
+			rmdir "$lk" 2>/dev/null
+			return 0
+		fi
 		hour=$(( $(date +%s) / 3600 )); hf="$AB_STATS_DIR/h.$hour"
 		lan="$(sed -n 's#^local=/\([^/]*\)/$#\1#p' /var/etc/dnsmasq.conf.* 2>/dev/null | sort -u | tr '\n' ' ')"
 		jc="$(_ab_jcap)"; now="$(date +%s)"; sod="$(date +%H:%M:%S | awk -F: '{ print $1 * 3600 + $2 * 60 + $3 }')"
@@ -43532,6 +44549,7 @@ do_ab_apply() {
 
 adblock_status() {
 	local on=false applied=false auto=false tif=false doh=false job=false ram avail have="" sep="" id err errat
+	_ab_stats_logcap
 	_ab_on && on=true
 	_ab_applied && applied=true
 	[ "$(_ab_get auto 1)" = 1 ] && auto=true
@@ -43724,6 +44742,7 @@ _ab_auto_due() {
 
 _ab_watch() {
 	local stamp="$JOBS_DIR/adblock.watch" r
+	_ab_stats_logcap
 	if ! _ab_on; then
 		{ _ab_free_alive || nft list table inet "$AB_FREE_NFT" >/dev/null 2>&1; } && _ab_free_stop
 		nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop
@@ -48024,6 +49043,7 @@ list_methods() {
 	json_add_object "z2_strat_block_set";           json_add_string "name" "string"; json_add_string "content" "string"; json_close_object
 	json_add_object "z2_blob_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "fs2_list";                     json_close_object
+	json_add_object "fs2_list_refresh";             json_close_object
 	json_add_object "fs2_preview";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_close_object
 	json_add_object "fs2_replace";                  json_add_string "path" "string"; json_add_string "gf" "string"; json_add_string "gf_tcp" "string"; json_add_string "gf_udp" "string"; json_add_string "fake_game" "string"; json_add_string "fake_discord" "string"; json_add_string "ytws" "string"; json_add_string "ulist" "string"; json_close_object
 	json_add_object "fs2_ulist";                    json_add_string "on" "string"; json_close_object
@@ -48228,25 +49248,29 @@ call_method() {
 		zapret_list_restore)           json_get_var id id; "$BACKEND" zapret_list_restore "$id" ;;
 		nfqws_opt_set)                 json_get_var content content; printf '%s' "$content" | "$BACKEND" nfqws_opt_set @stdin ;;
 		z2_conf_get)                   "$BACKEND" z2_conf_get ;;
-		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_conf_set @stdin ;;
-		z2_conf_restore)               "$BACKEND" z2_conf_restore ;;
+		# Всё, что перезапускает Zapret2 или тянет файлы с GitHub, уходит в фоновую
+		# задачу: иначе на слабом роутере вызов не успевает ответить (см. _zmj_spawn).
+		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2conf z2_conf_set ;;
+		z2_conf_restore)               "$BACKEND" _zmj_spawn z2confdef z2_conf_restore ;;
 		z2_strat_get)                  "$BACKEND" z2_strat_get ;;
 		z2_blob_get)                  "$BACKEND" z2_blob_get ;;
 		z2_blob_check)                  "$BACKEND" z2_blob_check ;;
 		z2_blob_check_result)                  "$BACKEND" z2_blob_check_result ;;
-		z2_strat_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_set @stdin ;;
+		z2_strat_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2strat z2_strat_set ;;
 		z2_strat_block_get)             json_get_var name name; "$BACKEND" z2_strat_block_get "$name" ;;
-		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_strat_block_set "$name" @stdin ;;
-		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" z2_blob_set @stdin ;;
+		z2_strat_block_set)             json_get_var name name; json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2stratblk z2_strat_block_set "$name" ;;
+		z2_blob_set)                  json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2blob z2_blob_set ;;
+		# fs2_list отвечает сразу (кэш + встроенный список), сеть уходит в фоновую задачу fs2list
 		fs2_list)                     "$BACKEND" fs2_list ;;
-		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
+		fs2_list_refresh)             "$BACKEND" fs2_list_refresh ;;
+		fs2_preview)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; "$BACKEND" _zmj_spawn fs2prev fs2_preview "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" ;;
 		fs2_replace)                  json_get_var path path; json_get_var gf gf; json_get_var gft gf_tcp; json_get_var gfu gf_udp; json_get_var fg fake_game; json_get_var fd fake_discord; json_get_var yt ytws; json_get_var ul ulist; "$BACKEND" fs2_replace "$path" "$gf" "$gft" "$gfu" "$fg" "$fd" "$yt" "$ul" ;;
 		fs2_bins)                     "$BACKEND" fs2_bins ;;
 		fs2_job)                      "$BACKEND" fs2_job ;;
-		fs2_check)                    "$BACKEND" fs2_check ;;
-		fs2_ulist)                    json_get_var on on; "$BACKEND" fs2_ulist "$on" ;;
-		fs2_default)                  "$BACKEND" fs2_default ;;
-		ws_toggle)                    json_get_var on on; "$BACKEND" ws_toggle "$on" ;;
+		fs2_check)                    "$BACKEND" _zmj_spawn fs2chk fs2_check ;;
+		fs2_ulist)                    json_get_var on on; "$BACKEND" _zmj_spawn fs2ul fs2_ulist "$on" ;;
+		fs2_default)                  "$BACKEND" _zmj_spawn fs2def fs2_default ;;
+		ws_toggle)                    json_get_var on on; "$BACKEND" _zmj_spawn fs2ws ws_toggle "$on" ;;
 		tg_status)                     "$BACKEND" tg_status ;;
 		tg_action)                     json_get_var variant variant; json_get_var action action; "$BACKEND" tg_action "$variant" "$action" ;;
 		tg_restart_all)                "$BACKEND" tg_restart_all ;;
@@ -48408,6 +49432,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_strat_get",
 					"z2_blob_get",
 					"fs2_list",
+					"fs2_list_refresh",
 					"fs2_preview",
 					"fs2_bins",
 					"fs2_job",
@@ -48475,6 +49500,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"zapret_action",
 					"zapret2_action",
 					"fs2_replace",
+					"fs2_list_refresh",
 					"fs2_ulist",
 					"fs2_default",
 					"ws_toggle",
@@ -48707,8 +49733,69 @@ var UBUS_TEXT = { 1: 'неверная команда', 2: 'неверный п�
 
 var MULTI_RX = /^(status|system_info|health|versions|zm_update_status|lan_ip|bytetube_installed|[a-z0-9_]+_status|[a-z0-9_]+_get|strategy_list_[a-z0-9_]+|mixomo_proxies)$/;
 var MULTI_ARG = /^[A-Za-z0-9_.:@-]{1,64}$/;
-var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1 };
+// Методы ниже отвечают меткой _zmjob (см. _zmj_spawn/_zmj_send в backend.sh).
+// В пакетном вызове multi они выполнялись бы синхронно и держали весь ответ,
+// поэтому зовём их поодиночке — панель сама дождётся задачи опросом.
+var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1,
+	z2_conf_set: 1, z2_conf_restore: 1, z2_strat_set: 1, z2_strat_block_set: 1, z2_blob_set: 1,
+	fs2_list: 1, fs2_preview: 1, fs2_check: 1, fs2_ulist: 1, fs2_default: 1, ws_toggle: 1 };
 var _mq = null, _multiOff = false, _multiFails = 0, _callMulti = null, _inflight = {};
+// Методы, которые на роутере работают дольше, чем rpcd ждёт ответ (см. _zmj_spawn
+// в backend.sh), отвечают сразу меткой _zmjob — делаем вид, что ответ обычный.
+var _jobStFn = null, _jobTailFn = null;
+function zmJobStatusCall(name) {
+	if (!_jobStFn) _jobStFn = rpc.declare({ object: 'zapret-manager', method: 'job_status', params: ['job'], expect: {}, filter: function(r) { return r == null ? {} : r; } });
+	return _jobStFn(name);
+}
+function zmJobTailCall(name) {
+	if (!_jobTailFn) _jobTailFn = rpc.declare({ object: 'zapret-manager', method: 'log_tail', params: ['job'], expect: {}, filter: function(r) { return r == null ? {} : r; } });
+	return _jobTailFn(name);
+}
+// последняя JSON-строка журнала задачи и есть ответ метода
+function zmLastJson(txt) {
+	var ls = String(txt || '').split('\n'), i, s;
+	for (i = ls.length - 1; i >= 0; i--) {
+		s = ls[i].replace(/\r$/, '').replace(/^\s+|\s+$/g, '');
+		if (s.charAt(0) !== '{' || s.charAt(s.length - 1) !== '}') continue;
+		try { return JSON.parse(s); } catch (e) {}
+	}
+	return null;
+}
+function zmJobResult(name, done, rc) {
+	return zmJobTailCall(name).then(function(r) {
+		var v = r && r.lines, txt = Array.isArray(v) ? v.join('\n') : String(v || '');
+		var j = zmLastJson(txt);
+		if (j) return j;
+		if (!done) return { error: 'Операция прервалась на роутере — попробуйте ещё раз' };
+		return { error: 'Операция завершилась с ошибкой' + (rc ? ' (код ' + rc + ')' : '') };
+	}).catch(function() { return { error: 'Роутер не ответил' }; });
+}
+function zmAwaitJob(name) {
+	var t0 = Date.now(), idle = 0, errs = 0;
+	return new Promise(function(ok) {
+		function step() {
+			zmJobStatusCall(name).then(function(st) {
+				st = st || {}; errs = 0;
+				if (st.done) return zmJobResult(name, true, st.rc).then(ok);
+				// задача не работает и итога нет — её прервали (память, перезапуск rpcd)
+				if (!st.running && ++idle >= 3) return zmJobResult(name, false).then(ok);
+				if (st.running) idle = 0;
+				if (Date.now() - t0 > 1800000) return ok({ error: 'Операция идёт слишком долго — задача «' + name + '» на роутере' });
+				setTimeout(step, 1000);
+			}).catch(function() {
+				if (++errs >= 6) return ok({ error: 'Роутер не ответил' });
+				setTimeout(step, 2000);
+			});
+		}
+		step();
+	});
+}
+function zmJobWait(p) {
+	return p.then(function(res) {
+		if (!res || !res._zmjob) return res;
+		return zmAwaitJob(res._zmjob);
+	});
+}
 function multiRun(q) {
 	if (!_callMulti) _callMulti = rpc.declare({ object: 'zapret-manager', method: 'multi', params: [ 'calls' ], expect: {} });
 	var direct = function(it) { it.direct().then(it.ok, it.bad); };
@@ -48742,7 +49829,7 @@ function zmDeclare(o) {
 	var canBatch = MULTI_RX.test(o.method || '') && !MULTI_NO[o.method] && (o.params || []).length <= 1;
 	function single(self, args) {
 		var left = 6;
-		if (document.body.classList.contains('zmw-body')) return fn.apply(self, args);
+		if (document.body.classList.contains('zmw-body')) return zmJobWait(fn.apply(self, args));
 		function go() {
 			return fn.apply(self, args).catch(function(e) {
 				if (left-- > 0 && /Object not found/i.test(String((e && e.message) || e)))
@@ -48755,8 +49842,8 @@ function zmDeclare(o) {
 	return function() {
 		var self = this, args = arguments, a = args.length ? args[0] : null;
 		if (!canBatch || args.length > 1 || (a != null && a !== '' && !MULTI_ARG.test(String(a))))
-			return single(self, args);
-		if (_multiOff) return single(self, args);
+			return zmJobWait(single(self, args));
+		if (_multiOff) return zmJobWait(single(self, args));
 		var key = o.method + '\t' + (a != null ? String(a) : '');
 		var p = _inflight[key];
 		if (!p) {
@@ -48765,7 +49852,7 @@ function zmDeclare(o) {
 				_mq.push({ m: o.method, a: a != null && a !== '' ? String(a) : null, ok: ok, bad: bad, direct: function() { return single(self, args); } });
 			});
 		}
-		return p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; });
+		return zmJobWait(p.then(function(v) { return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v; }));
 	};
 }
 
@@ -48860,6 +49947,7 @@ var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set',
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
+var callFs2ListRefresh = zmDeclare({ object: 'zapret-manager', method: 'fs2_list_refresh', expect: {} });
 var callFs2Job = zmDeclare({ object: 'zapret-manager', method: 'fs2_job', expect: {} });
 var callFs2Bins = zmDeclare({ object: 'zapret-manager', method: 'fs2_bins', expect: {} });
 var callFs2Check = zmDeclare({ object: 'zapret-manager', method: 'fs2_check', expect: {} });
@@ -51806,6 +52894,7 @@ return baseclass.extend({
 	z2ConfRestore: callZ2ConfRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
+	fs2ListRefresh: callFs2ListRefresh,
 	wsToggle: callWsToggle,
 	fs2Preview: callFs2Preview,
 	fs2Replace: callFs2Replace,
@@ -64218,6 +65307,12 @@ function z2StratCard(view) {
 
 		function z2FlowsealCard(view) {
 			var busy = false, poll = null, ulOn = false, cur = {}, guardUntil = 0;
+			// опрос фонового обновления списков: стратегий (fs2list) и fake-файлов (fs2bins).
+			// Форму они не блокируют — просто подменяют пункты, когда список придёт.
+			var listPoll = null, binsPoll = null;
+			// pendingTok — метка запуска: итог берём только от своей замены,
+			// pendingStart — когда нажали «Применить» (для проверки «задача умерла»)
+			var pendingTok = '', pendingStart = 0;
 			// logText — единственный источник правды для журнала; settled — итог уже дописан
 			var logText = '', settled = false;
 			// снимок формы: пока он совпадает с текущими полями, применять нечего
@@ -64242,8 +65337,12 @@ function z2StratCard(view) {
 			var ulBox = E('div', {});
 			var applyB = E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { apply(); } }, 'Применить стратегию');
 			var checkB = E('button', { 'class': 'cbi-button', 'click': function() { runCheck(); } }, 'Проверить');
+			// рядом: принудительно запросить у Flowseal свежий список стратегий, не дожидаясь суточного кэша
+			var listB = E('button', { 'class': 'cbi-button zm-fs2-listbtn', 'click': function() { forceList(); } }, 'Обновить список стратегий');
 			var note = E('p', { 'class': 'zm-hint zm-fs2-note', 'style': 'margin:8px 0 0' });
 			var whyEl = E('p', { 'class': 'zm-hint zm-fs2-why', 'style': 'margin:8px 0 0; display:none' });
+			// строка состояния списка стратегий: что уже есть, откуда и идёт ли обновление
+			var lstat = E('div', { 'class': 'zm-fs2-lstat' });
 			var logEl = E('pre', { 'class': 'zm-log' });
 			var YT = {
 				'ws-disorder': 'disorder',
@@ -64284,7 +65383,7 @@ function z2StratCard(view) {
 			function why(e) {
 				var m = String((e && e.message) || '');
 				if (/\u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445/i.test(m))
-					return 'Роутер вернул пустой ответ — служба rpcd держит старую версию панели. Выполните /etc/init.d/rpcd restart и обновите страницу.';
+					return 'Роутер не дождался ответа на вызов. Если журнал ещё идёт — замена продолжается фоном и итог появится здесь. Если повторяется всегда — перезапустите rpcd (/etc/init.d/rpcd restart) и проверьте свободную память.';
 				if (/\u043c\u0435\u0442\u043e\u0434 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d/i.test(m))
 					return 'Служба rpcd не знает про этот метод — перезапустите rpcd и обновите страницу.';
 				return m || 'Роутер не ответил';
@@ -64481,15 +65580,129 @@ function z2StratCard(view) {
 			function loadBins() {
 				return zm.fs2Bins().then(function(r) {
 					if (!r || !r.items || !r.items.length) return;
-					fillSel(gameSel, r.items, r.game);
-					fillSel(discSel, r.items, r.discord);
+					var kg = gameSel.value, kd = discSel.value;
+					fillSel(gameSel, r.items, kg || r.game);
+					fillSel(discSel, r.items, kd || r.discord);
+					// роутер обновляет список в фоне — ещё раз спросим, когда он закончит
+					if (r.refreshing && !binsPoll) binsPoll = setTimeout(function() { binsPoll = null; loadBins(); }, 2500);
 				}).catch(function() {});
+			}
+
+			// Кнопка «Обновить список стратегий» на время фоновой задачи блокируется и меняет
+			// подпись — видно, что запрос к GitHub уже идёт.
+			function setListBtn(run) {
+				listB.disabled = !!run;
+				listB.textContent = run ? 'Обновляем список…' : 'Обновить список стратегий';
+				listB.title = run ? 'Список уже обновляется — как только будет готов, он появится здесь'
+					: 'Запросить у Flowseal свежий список стратегий прямо сейчас — не дожидаясь суточного кэша';
+			}
+
+			// Строка под селектом «Стратегия»: сколько файлов в списке, откуда он.
+			// Пока роутер обновляет список с GitHub — спиннер и текущий шаг, форма при этом живая.
+			function drawLstat(res) {
+				var r = res || {}, n = (r.items || []).length, upd = Number(r.updated) || 0;
+				var st = String(r.status || ''), d, when = '', p2 = function(x) { return (x < 10 ? '0' : '') + x; };
+				setListBtn(!!r.refreshing);
+				if (r.refreshing) {
+					// Текст шага: статус задачи fs2list без служебных значков в начале.
+					var stp = st ? st.replace(/^[\s>→✓·!=—–-]+/, '') : '';
+					if (/^обновляем список/i.test(stp)) stp = '';
+					var s2 = 'Обновляем список с GitHub' + (stp ? ' — ' + stp : '…');
+					// Спиннер уже на экране — не пересоздаём его (иначе вращение каждый раз
+					// начинается с нуля и выглядит как замерший круг), а меняем только текст шага.
+					var tx = lstat.querySelector('.zm-fs2-lrun-t');
+					if (lstat.className.indexOf('zm-fs2-lstat-run') >= 0 && tx && lstat.querySelector('.zm-fs2-spin')) {
+						if (tx.textContent !== s2) tx.textContent = s2;
+						return;
+					}
+					lstat.innerHTML = '';
+					lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on zm-fs2-lstat-run';
+					lstat.appendChild(E('span', { 'class': 'zm-fs2-spin', 'aria-hidden': 'true' }));
+					lstat.appendChild(E('span', { 'class': 'zm-fs2-lrun-t' }, s2));
+					return;
+				}
+				lstat.innerHTML = '';
+				if (!n) { lstat.className = 'zm-fs2-lstat'; return; }
+				if (upd) {
+					d = new Date(upd * 1000);
+					when = ' · обновлён ' + p2(d.getDate()) + '.' + p2(d.getMonth() + 1) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+				}
+				lstat.appendChild(E('span', {}, 'Стратегий в списке: ' + n + when));
+				if (/ОШИБКА|не обновл/i.test(st)) lstat.appendChild(E('span', { 'class': 'zm-fs2-lstat-warn' }, 'GitHub недоступен — показан кэш'));
+				lstat.className = 'zm-fs2-lstat zm-fs2-lstat-on';
+			}
+
+			// Пришёл обновлённый список — перерисовываем пункты, выбранный файл сохраняем.
+			function softList(res) {
+				var files = res.items || [], c = res.cur || {}, old = fileSel.value;
+				var has = function(x) { return !!x && files.some(function(f) { return f.path === x; }); };
+				fileSel.innerHTML = '';
+				files.forEach(function(f) {
+					var o = document.createElement('option');
+					o.value = f.path;
+					o.textContent = f.name + (c.origin === 'flowseal' && c.path === f.path ? '  ·  установлена' : '');
+					fileSel.appendChild(o);
+				});
+				if (has(old)) fileSel.value = old;
+				else if (has(c.path)) fileSel.value = c.path;
+				if (fileSel.zmTip) fileSel.zmTip();
+				refreshB();
+				drawLstat(res);
+			}
+
+			// Обновление списка завершилось: подставили новый список. Если его запустили кнопкой —
+			// показываем короткий итог всплывашкой (успех или «не удалось, показан прежний»).
+			var listForced = false;
+			function listDone(res) {
+				var st = String((res && res.status) || ''), n = ((res && res.items) || []).length;
+				softList(res);
+				if (listForced) {
+					listForced = false;
+					if (/ОШИБКА|не обновл/i.test(st)) zm.toast('Список стратегий обновить не удалось — показан прежний (' + n + ')', 'warning');
+					else zm.toast('Список стратегий обновлён: ' + n, 'info');
+				}
+			}
+
+			// Кнопка «Обновить список стратегий»: задача fs2list на роутере запускается сразу,
+			// форму не блокирует; итог подставляем сами, без перезагрузки страницы.
+			function forceList() {
+				if (listForced) return;
+				listForced = true;
+				setListBtn(true);
+				zm.fs2ListRefresh().then(function(r) {
+					if (r && r.error) { listForced = false; setListBtn(false); say(why(r), true); return; }
+					drawLstat({ refreshing: true });
+					listWatch();
+				}).catch(function(e) { listForced = false; setListBtn(false); say(why(e), true); });
+			}
+
+			// Роутер обновляет список в фоне (задача fs2list). Раз в 1,5 с спрашиваем, готов ли он,
+			// и как только обновление закончилось — подставляем список без перезагрузки страницы.
+			function listWatch() {
+				if (listPoll) return;
+				var fails = 0;
+				listPoll = setInterval(function() {
+					zm.fs2List().then(function(res) {
+						fails = 0;
+						if (!res || !res.items) return;
+						if (res.refreshing) { drawLstat(res); return; }
+						clearInterval(listPoll); listPoll = null;
+						listDone(res);
+					}).catch(function() {
+						// роутер перестал отвечать — не крутим «Обновляем…» вечно
+						if (++fails >= 5) {
+							clearInterval(listPoll); listPoll = null; listForced = false;
+							setListBtn(false);
+							say('Роутер не отвечает — список стратегий обновить не удалось', true);
+						}
+					});
+				}, 1500);
 			}
 
 			// Один запрос при открытии вкладки: список файлов + что стоит сейчас. Дальше — только по «Применить стратегию».
 			function loadFiles(keepPick) {
 				var pick = keepPick ? String(fileSel.value || '') : '';
-				if (!fileSel.options.length) say('Спрашиваем список стратегий у GitHub…');
+				if (!fileSel.options.length) say('Получаем список стратегий…');
 				return zm.fs2List().then(function(res) {
 					if (!res || res.error) { say((res && res.error) || 'Роутер не ответил', true); return; }
 					var files = res.items || [], last = res.last || {}, c = res.cur || {};
@@ -64528,6 +65741,9 @@ function z2StratCard(view) {
 						game: c.game || '', discord: c.discord || '', ytws: c.ytws || '', ports_tcp: c.ports_tcp || '', ports_udp: c.ports_udp || '', blocks: c.blocks || '', path: c.path || ''
 					};
 					drawCur();
+					drawLstat(res);
+					// список обновляется на роутере в фоне — сами подхватим новый, когда придёт
+					if (res.refreshing) listWatch();
 					say('');
 					// не было ни одной замены — пустой снимок, кнопка сразу живая
 					base = last.path ? snap() : '';
@@ -64537,20 +65753,58 @@ function z2StratCard(view) {
 
 			// первые ~секунду после «Применить стратегию» может прилететь ещё результат прошлой операции:
 			// его не показываем и не даём ему остановить опрос.
+			// метка своего запуска: чужой (прошлый) итог в job.result не принимаем
+			function tokOk(j) {
+				return !pendingTok || pendingTok === '*' || String(j.tok || '') === pendingTok;
+			}
+
 			function drawJob(j) {
 				if (!j || !j.ok) return;
 				if (settled) { stopPoll(); return; }
-				if (j.done && Date.now() < guardUntil) return;
 				drawAll(j.lines || []);
-				if (j.done) stopPoll();
+				// Итог пишет сама задача в job.result — вызов только её запускает.
+				if (j.done) {
+					if (pendingTok && tokOk(j)) { stopPoll(); finishJob(j.result); }
+					return;
+				}
+				// задача на роутере уже не работает, а итога нет — её прервали
+				if (!j.alive && pendingStart && Date.now() - pendingStart > 5000 && tokOk(j)) {
+					stopPoll();
+					settle();
+					lock(false);
+					appendLog(['', '   ! Замена прервана: задача на роутере завершилась без итога']);
+					say('Замена прервана — задача на роутере завершилась без итога', true);
+				}
+			}
+
+			// Одна точка завершения операции — сюда приходит job.result
+			function finishJob(r) {
+				if (r && r.error) {
+					settle();
+					lock(false);
+					appendLog(['', '   ! Замена не выполнена: ' + r.error]);
+					say(r.error, true);
+					return;
+				}
+				if (r && r.ok) { afterOk(r); return; }
+				settle();
+				lock(false);
+				appendLog(['', '   ! Замена не выполнена: роутер не записал итог']);
+				say('Роутер не записал итог операции', true);
 			}
 
 			function startPoll() {
 				stopPoll();
 				settled = false;
+				// Один опрос за раз и реже: если роутер отвечает медленнее интервала,
+				// запросы наслаивались, забивали rpcd — и панель висла намертво.
+				var inflight = false;
 				poll = setInterval(function() {
-					zm.fs2Job().then(drawJob).catch(function() {});
-				}, 350);
+					if (inflight || settled) return;
+					inflight = true;
+					var rel = function() { inflight = false; };
+					zm.fs2Job().then(drawJob).then(rel, rel);
+				}, 700);
 			}
 
 			function stopPoll() { if (poll) { clearInterval(poll); poll = null; } }
@@ -64622,6 +65876,8 @@ function z2StratCard(view) {
 				lock(true);
 				say('');
 				guardUntil = Date.now() + 900;
+				pendingTok = '';
+				pendingStart = Date.now();
 				openOut('Замена стратегии на «' + nm + '»');
 				startPoll();
 				zm.fs2Replace(p.path, p.gf, p.gfTcp, p.gfUdp, p.game, p.disc, p.yt, ulOn ? 1 : 0)
@@ -64633,26 +65889,71 @@ function z2StratCard(view) {
 							say((res && res.error) || 'Роутер не ответил', true);
 							return;
 						}
-						afterOk(res);
+						// Задача запущена — ответ на этот вызов итога не несёт:
+						// его отдаст job.result через опрос fs2_job.
+						pendingTok = res.tok ? String(res.tok) : '*';
+						pendingStart = Date.now();
 					}).catch(function(e) {
-						settle();
-						lock(false);
-						appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
-						say(why(e), true);
+						// rpcd мог не дождаться ответа (на слабом роутере замена идёт
+						// дольше, чем он ждёт), а задача при этом жива — тогда не
+						// объявляем ошибку, а доводим дело до итога опросом.
+						zm.fs2Job().then(function(j) {
+							if (j && j.ok && j.done) { pendingTok = '*'; finishJob(j.result); return; }
+							if (j && j.ok && !j.done && j.alive) { pendingTok = '*'; return; }
+							settle();
+							lock(false);
+							appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
+							say(why(e), true);
+						}).catch(function() {
+							settle();
+							lock(false);
+							appendLog(['', '   ! Замена не выполнена: ' + why(e)]);
+							say(why(e), true);
+						});
 					});
 			}
 
+			// Короткий итог проверки: числа из её результата (res.result задачи fs2_check) и из
+			// текущего состояния конфига (cur) — всё с реальными значениями, без «?» и «—».
+			function checkSummary(r, c) {
+				if (!r || r.error) return [];
+				if (r.blobs == null && r.lua == null && r.strategies == null) return [];
+				var pr = Number(r.problems) || 0, out = [''], cc = c || {};
+				out.push('   ⇒ Проверка завершена' + (pr ? ': есть замечания — ' + pr : ': всё в порядке'));
+				if (cc.origin === 'flowseal' && cc.name) out.push('      · Стратегия в конфиге: ' + cc.name);
+				if (cc.blocks && Number(cc.blocks) > 0) out.push('      · Блоков в конфиге: ' + cc.blocks);
+				if (cc.ports_tcp || cc.ports_udp) out.push('      · Порты захвата: TCP ' + (cc.ports_tcp || '—') + ' / UDP ' + (cc.ports_udp || '—'));
+				if (r.blobs != null) out.push('      · Блобов: ' + (r.blobs_on != null ? r.blobs_on : '?') + ' из ' + r.blobs + ' — на месте и включены');
+				if (r.lua != null) out.push('      · Lua-скриптов: ' + (r.lua_on != null ? r.lua_on : '?') + ' из ' + r.lua);
+				if (!(cc.blocks && Number(cc.blocks) > 0) && r.strategies != null) out.push('      · Стратегий в конфиге: ' + r.strategies);
+				out.push(r.running ? '      · Zapret2 запущен и работает' : '      ! Zapret2 не запущен — включите службу');
+				return out;
+			}
+
+			// «Проверить» — своя операция, не замена. Метку прошлой замены гасим: иначе её
+			// итог (pendingTok) принимал результат проверки за «Стратегия применена: …» с пустыми
+			// блоками и портами. После проверки показываем честный итог из её результата.
 			function runCheck() {
 				if (busy) return;
 				lock(true);
+				pendingTok = '';
+				pendingStart = 0;
 				openOut('Проверка блобов и lua');
 				startPoll();
 				zm.fs2Check().then(function(res) {
+					var r = (res && res.result) || null;
 					if (res && res.error) { say(res.error, true); }
 					lock(false);
 					stopPoll();
-					zm.fs2Job().then(drawJob).catch(function() {});
-				}).catch(function(e) { lock(false); stopPoll(); say(why(e), true); });
+					settle();
+					zm.fs2Job().then(function(j) {
+						if (j && j.ok) {
+							drawAll(j.lines || []);
+							appendLog(checkSummary(r, cur));
+						}
+						if (r && !r.error) say(r.problems ? ('Проверка: есть замечания — ' + r.problems) : 'Проверка пройдена: всё на месте', !!r.problems);
+					}).catch(function() {});
+				}).catch(function(e) { lock(false); stopPoll(); settle(); say(why(e), true); });
 			}
 
 			// Поля меняют только состояние кнопки: стратегию не читаем, на роутер не летим.
@@ -64666,6 +65967,17 @@ function z2StratCard(view) {
 			drawUl();
 			lock(false);
 			loadBins().then(function() { return loadFiles(); });
+			// Замена стратегии идёт в фоне на роутере: если она ещё работает
+			// (страницу перезагрузили посреди операции), снова показываем журнал.
+			zm.fs2Job().then(function(j) {
+				if (j && j.ok && j.alive && !j.done) {
+					pendingTok = '*';
+					pendingStart = Date.now();
+					lock(true);
+					openOut('Замена стратегии — идёт на роутере');
+					startPoll();
+				}
+			}).catch(function() {});
 			// обновление по явному действию: переоткрытие панели. При смене полей ничего не читаем.
 			// Обновление по внешнему событию (сменили конфиг, перезапустили Zapret2):
 			// выбор в списке файлов не сбрасываем, частые вызовы гасим.
@@ -64686,7 +65998,7 @@ function z2StratCard(view) {
 				curBox,
 				// Все поля в одном блоке: подписи одной колонкой, поля одной ширины.
 				E('div', { 'class': 'zm-fs2-form' }, [
-					fsRow('Стратегия', fileSel),
+					fsRow('Стратегия', E('div', { 'class': 'zm-fs2-selw' }, [ fileSel, lstat ])),
 					fsRow('Игровой фильтр', gfSel),
 					fsRow('Порты игры', E('div', { 'class': 'zm-fs2-ports' }, [ tcpWrap, gfTcp, udpWrap, gfUdp ])),
 					fsRow('Фейк game', gameSel),
@@ -64694,7 +66006,7 @@ function z2StratCard(view) {
 					fsRow('YouTube WS', ytSel)
 				]),
 				ulBox,
-				E('div', { 'class': 'zm-actions' }, [ applyB, checkB ]),
+				E('div', { 'class': 'zm-actions' }, [ applyB, checkB, listB ]),
 				whyEl,
 				note,
 				logEl
@@ -65112,15 +66424,17 @@ function z2StratCard(view) {
 				}, 'Удалить'));
 				z2Actions.push(E('button', {
 					'class': 'cbi-button',
+					'title': d.zapret2_running ? 'Остановить службу: /etc/init.d/zapret2 stop. Автозапуск при этом не меняется' : 'Запустить службу: /etc/init.d/zapret2 start. Автозапуск при этом не меняется',
 					'click': function() { view.doAction2(d.zapret2_running ? 'stop' : 'start'); }
 				}, d.zapret2_running ? 'Остановить' : 'Запустить'));
 				if (d.zapret2_running) z2Actions.push(E('button', {
 					'class': 'cbi-button',
+					'title': 'Перезапустить службу: остановить и запустить заново (/etc/init.d/zapret2 start), настройки не меняются',
 					'click': function() { view.doAction2('restart'); }
 				}, 'Перезапустить'));
 				if (d.zapret2_upd) z2Actions.push(E('button', {
 					'class': 'cbi-button cbi-button-action',
-					'title': 'Скачать и поставить версию из репозитория Routerich',
+					'title': 'Скачать и поставить новую версию из репозитория alex0310/zapret2-openwrt — только пакеты, настройки остаются как были',
 					'click': function() { view.doAction2('update'); }
 				}, 'Обновить'));
 			} else {
@@ -65245,52 +66559,42 @@ function z2StratCard(view) {
 	doAction2: function(action) {
 		var view = this;
 		if (view.busy2) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
-		var job = (action === 'install' || action === 'update') ? 'install_zapret2'
-			: (action === 'remove') ? 'remove_zapret2' : null;
+		// Все действия идут фоновой задачей роутера: панель показывает её журнал и точный итог.
+		// start/stop/restart — это штатные команды /etc/init.d/zapret2, а не долгий вызов rpcd.
+		var JOBS = { install: 'install_zapret2', update: 'update_zapret2', remove: 'remove_zapret2',
+			start: 'zapret2_start', stop: 'zapret2_stop', restart: 'zapret2_restart' };
+		var job = JOBS[action];
+		if (!job) { zm.toast('Неизвестное действие', 'error'); return; }
 		var LABELS = { install: 'Устанавливаем Zapret2', update: 'Обновляем Zapret2', remove: 'Удаляем Zapret2', start: 'Запускаем Zapret2', stop: 'Останавливаем Zapret2', restart: 'Перезапускаем Zapret2' };
+		var OK = { install: 'Zapret2 установлен', update: 'Zapret2 обновлён', remove: 'Zapret2 удалён', start: 'Zapret2 запущен', stop: 'Zapret2 остановлен', restart: 'Zapret2 перезапущен' };
+		var BAD = { install: 'Zapret2 не установился', update: 'Zapret2 не обновился', remove: 'Zapret2 не удалён', start: 'Zapret2 не запустился', stop: 'Zapret2 не остановился', restart: 'Zapret2 не перезапустился' };
 		zm.toast(LABELS[action] || 'Выполняем', 'warning');
-		if (!job) {
-			var want = action !== 'stop', isNow = function(d) { return (d && d.zapret2_running === true) === want; };
-			var OK = { start: 'Zapret2 запущен', stop: 'Zapret2 остановлен', restart: 'Zapret2 перезапущен' };
-			var fin = function(d, ok) {
-				view.busy2 = false;
-				if (d && !d.error) view.renderCards(d);
-				zm.toast(ok ? OK[action] || 'Готово' : (want ? 'Zapret2 не запустился' : 'Zapret2 не остановился — попробуйте ещё раз'), ok ? 'info' : 'error');
-				zm.changed({ svc: 'zapret2' });
-				if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
-			};
-			view.busy2 = true;
-			zm.zapret2Action(action).then(function(res) {
-				if (!res || res.error) { view.busy2 = false; zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
-				if (isNow(res)) { fin(res, true); return; }
-				view.renderCards(res);
-				zm.settle(zm.status, isNow, null, 20000).then(function(x) { fin(x.r || res, x.ok); });
-			}).catch(function() {
-				zm.settle(zm.status, isNow, null, 20000).then(function(x) { fin(x.r, x.ok); });
-			});
-			return;
-		}
 		view.busy2 = true;
 
 		zm.zapret2Action(action).then(function(res) {
 			if (res && res.error) { view.busy2 = false; zm.toast(res.error, 'error'); return; }
-			if (job && res && res.started) {
-				zm.pollJob(job, view.logEl, function(ok) {
-					view.busy2 = false;
-					zm.toast(ok ? 'Готово' : 'Операция завершилась с ошибкой', ok ? 'info' : 'error');
-					zm.status().then(function(d) { view.renderCards(d); });
-					if (ok && (action === 'install' || action === 'remove')) {
-						view.bannerEl.innerHTML = '';
-						view.bannerEl.appendChild(action === 'install'
-							? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
-							: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
-					}
-				});
-			} else if (res) {
+			if (!res || !res.started) {
 				view.busy2 = false;
-				view.renderCards(res);
+				zm.status().then(function(d) { if (d && !d.error) view.renderCards(d); });
+				return;
 			}
-		}).catch(function() { view.busy2 = false; });
+			zm.pollJob(job, view.logEl, function(ok) {
+				view.busy2 = false;
+				zm.toast(ok ? (OK[action] || 'Готово') : (BAD[action] + ' — причина в журнале'), ok ? 'info' : 'error');
+				zm.changed({ svc: 'zapret2' });
+				zm.status().then(function(d) {
+					if (!d || d.error) return;
+					view.renderCards(d);
+					if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
+				});
+				if (ok && (action === 'install' || action === 'remove')) {
+					view.bannerEl.innerHTML = '';
+					view.bannerEl.appendChild(action === 'install'
+						? zm.refreshBanner('Пункт Zapret2 добавлен в меню LuCI — обновите страницу, чтобы он появился.')
+						: zm.refreshBanner('Пункт Zapret2 убран из меню LuCI — обновите страницу.', false));
+				}
+			});
+		}).catch(function() { view.busy2 = false; zm.toast('Роутер не ответил', 'error'); });
 	}
 });
 ZM_INSTALLER_EOF
@@ -65493,6 +66797,19 @@ html.zm-theme-dark .zm-fs2-cur-tag-warn { color: #d29922; border-color: rgba(210
 .zm-fs2-note { opacity: .8; }
 .zm-fs2-note.zm-fs2-note-bad { opacity: 1; color: #cf222e; }
 html.zm-theme-dark .zm-fs2-note.zm-fs2-note-bad { color: #ff7b72; }
+/* Строка состояния списка стратегий под селектом: во время фонового обновления с GitHub
+   крутится спиннер и видно текущий шаг, а форма остаётся живой — список уже можно выбирать. */
+.zm-fs2-selw { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.zm-fs2-lstat { display: none; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; line-height: 1.4; opacity: .68; }
+.zm-fs2-lstat.zm-fs2-lstat-on { display: flex; flex-wrap: wrap; }
+.zm-fs2-lstat.zm-fs2-lstat-run { color: #0969da; opacity: .95; }
+html.zm-theme-dark .zm-fs2-lstat.zm-fs2-lstat-run { color: #58a6ff; }
+.zm-fs2-lstat-warn { color: #9a6700; }
+html.zm-theme-dark .zm-fs2-lstat-warn { color: #d29922; }
+.zm-fs2-spin { flex: none; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%;
+	border: 2px solid rgba(127,127,127,.3); border-top-color: #0969da; animation: zm-mon-spin .8s linear infinite; will-change: transform; }
+html.zm-theme-dark .zm-fs2-spin { border-top-color: #58a6ff; }
+@media (prefers-reduced-motion: reduce) { html .zm-fs2-spin { animation-name: zm-mon-spin !important; animation-duration: 1.1s !important; animation-iteration-count: infinite !important; } }
 /* «Заменить»: ничего не трогали — кнопка спит; что-то поменяли — слегка краснеет и оживает.
    !important нужен: темы (micro, ink, oled…) перекрывают .cbi-button-action своими правилами. */
 .zm-z2-fs2 .zm-actions .cbi-button { transition: background-color .18s ease, border-color .18s ease, color .18s ease; }
@@ -83421,6 +84738,7 @@ html.zm-theme-dark .zmw-body .zm-toast-spin, html.zm-theme-dark.zmw-body .zm-toa
 @media (prefers-reduced-motion: reduce) {
 	*, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 	html .zm-toast-spin, html .zm-reboot-spin, html .zmw-btn-primary.zmw-loading::after { animation-duration: 1.4s !important; animation-iteration-count: infinite !important; }
+	html .zm-fs2-spin { animation-name: zmw-spin !important; animation-duration: 1s !important; animation-iteration-count: infinite !important; }
 	html .zm-tsc-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
 	html .zmw-nav-item[data-route="thanks"] .zmw-nav-ico .zmw-i, html .zm-kv-thx .zm-kv-i svg { animation-duration: 1.8s !important; animation-iteration-count: infinite !important; }
 	html .zm-ok .zm-dot::after, html .zm-sx-info .zm-dot::after, html .zmw-nav-dot.zmw-on::after { animation-duration: 2.4s !important; animation-iteration-count: infinite !important; }
@@ -84840,6 +86158,7 @@ html[data-zm-tint]:not(.zm-dust-on) .zmw-top { --zmw-top-bg: var(--bg) !importan
 html[data-zm-tint]:not(.zm-dust-on) :is(#zmw-view .zm-card, .zmw-theme-menu, #zmw-view .zm-actions.zmw-tabs) { background-color: var(--surface-solid) !important; }
 html[data-zm-motion="0"] *, html[data-zm-motion="0"] *::before, html[data-zm-motion="0"] *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 html[data-zm-motion="0"] .zm-toast-spin, html[data-zm-motion="0"] .zm-reboot-spin, html[data-zm-motion="0"] .zmw-btn-primary.zmw-loading::after, html[data-zm-motion="0"] .zm-find-spin { animation-duration: 1.2s !important; animation-iteration-count: infinite !important; }
+html[data-zm-motion="0"] .zm-fs2-spin { animation-name: zmw-spin !important; animation-duration: 1s !important; animation-iteration-count: infinite !important; }
 html[data-zm-motion="0"] .zm-chk-bar > i { animation-duration: 1.15s !important; animation-iteration-count: infinite !important; }
 html.zm-dust-on[data-zm-glass="0"] { --zm-glass: 100% !important; --zm-glass-side: 100% !important; --zm-glass-auto: 100% !important; --zm-glass-on: 100% !important; --zm-glass-in: 100% !important; --zm-glass-in3: 100% !important; }
 html.zm-dust-on[data-zm-glass="0"] .zmw-top { --zmw-top-bg: var(--bg) !important; }
