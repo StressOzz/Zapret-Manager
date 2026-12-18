@@ -6617,6 +6617,19 @@ STL_VPN_PFX="zmv"
 ST_SEC=""
 
 _st_onfail() { [ "$(cat /etc/zm-steer/onfail 2>/dev/null)" = drop ] && echo drop || echo direct; }
+
+_st_onfail_save() {
+	local file="$ST_DIR/onfail.drop" id="${1#*:}"
+	case "$1" in
+		drop) echo drop > "$ST_DIR/onfail" ;;
+		direct) rm -f "$ST_DIR/onfail" ;;
+		drop:*|inherit:*)
+			{ [ ! -f "$file" ] || awk -v id="$id" '$0 != id' "$file"; } > "$file.tmp$$" || return 1
+			case "$1" in drop:*) printf '%s\n' "$id" >> "$file.tmp$$" || return 1 ;; esac
+			mv -f "$file.tmp$$" "$file" ;;
+		*) return 1 ;;
+	esac
+}
 _st_dnsmode() { [ "$(cat /etc/zm-steer/dns.mode 2>/dev/null)" = router ] && echo router || echo tun; }
 _st_realip() { [ "$(cat /etc/zm-steer/realip.mode 2>/dev/null)" = off ] && echo off || echo on; }
 _st_torrent() { case "$(cat /etc/zm-steer/torrent.mode 2>/dev/null)" in direct) echo direct ;; block) echo block ;; *) echo allow ;; esac; }
@@ -8269,7 +8282,11 @@ ST_VPN_WATCH="$JOBS_DIR/steer.vpnwatch"
 ST_NODE_POL="$ST_DIR/node.pol"
 ST_SUB_HOME="$ST_DIR/sub.node.home"
 _st_node_pol() { case "$(cat "$ST_NODE_POL" 2>/dev/null)" in switch) echo switch ;; hold) echo hold ;; *) echo back ;; esac; }
-_st_fail_text() { [ "$(_st_onfail)" = drop ] && echo "выбранные сервисы остановлены" || echo "выбранные сервисы идут напрямую"; }
+_st_fail_text() {
+	if [ "$(_st_onfail)" = drop ]; then echo "выбранные сервисы остановлены"
+	elif [ -s "$ST_DIR/onfail.drop" ]; then echo "без резерва действуют настройки отказа каждого сервиса"
+	else echo "выбранные сервисы идут напрямую"; fi
+}
 ST_NOPQ_MODE="$ST_DIR/nopq.mode"
 ST_NOPQ_AUTO="$ST_DIR/nopq.auto"
 ST_NOPQ_ON="$ST_DIR/nopq.on"
@@ -8672,11 +8689,18 @@ steer_action() {
 						printf '{"ok":true,"saved":true}\n'
 					fi ;;
 				onfail)
-					case "$mode" in drop|direct) ;; *) echo '{"error":"неизвестный режим"}'; return 1 ;; esac
+					case "$mode" in
+						drop|direct) ;;
+						drop:*|inherit:*)
+							d="${mode#*:}"
+							case "$d" in ''|*[!A-Za-z0-9_.-]*) echo '{"error":"неверный код сервиса"}'; return 1 ;; esac
+							_rb_svc_src | cut -d'|' -f1 | grep -Fxq -e "$d" || { echo '{"error":"сервис не найден"}'; return 1; } ;;
+						*) echo '{"error":"неизвестный режим"}'; return 1 ;;
+					esac
 					if _st_installed && [ ! -f "$ST_OFF" ] && _st_owns "steer-spec"; then job_start steer do_steer_onfail "$mode"
 					else
 						mkdir -p "$ST_DIR"
-						if [ "$mode" = drop ]; then echo drop > "$ST_DIR/onfail"; else rm -f "$ST_DIR/onfail"; fi
+						_st_onfail_save "$mode" || { echo '{"error":"не удалось сохранить настройку"}'; return 1; }
 						printf '{"ok":true,"saved":true}\n'
 					fi ;;
 				warp_pick)
@@ -33941,7 +33965,7 @@ _stl_fo_take() {
 }
 
 _stl_fo_apply() {
-	local l own oo b mem k g gl="" n=0 d sed_lid sed_oo
+	local l own oo b mem k g gl="" n=0 d sed_lid sed_oo policy
 	[ -n "$fob" ] || return 0
 	for own in $(printf '%s\n' $fob | cut -d'^' -f1 | awk '!s[$0]++'); do
 		oo="$(printf '%s\n' $fob | awk -F'^' -v k="$own" '$1 == k { print $2; exit }')"
@@ -33951,21 +33975,37 @@ _stl_fo_apply() {
 			case ",$mem," in *",\"$b\","*) continue ;; esac
 			case "$outs" in *"\"$b\":{"*) mem="$mem,\"$b\"" ;; esac
 		done
-		case "$mem" in *,*) ;; *) continue ;; esac
-		k="$(printf '%s\n' $gl | awk -F'=' -v m="$mem" '$2 == m { print $1; exit }')"
+		policy="$default_fail"
+		case " $strict_lids " in *" $own "*) policy=drop ;; esac
+		case "$mem" in *,*) ;; *) [ "$policy" != "$default_fail" ] || continue ;; esac
+		k="$(printf '%s\n' $gl | awk -F'=' -v m="$policy:$mem" '$2 == m { print $1; exit }')"
 		if [ -z "$k" ]; then
-			n=$((n + 1)); k="zm_fo$n"; gl="$gl${gl:+ }$k=$mem"
-			outs="$outs${outs:+,}\"$k\":{\"kind\":\"group\",\"pick\":\"order\",\"members\":[$mem],\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
+			n=$((n + 1)); k="zm_fo$n"; gl="$gl${gl:+ }$k=$policy:$mem"
+			outs="$outs${outs:+,}\"$k\":{\"kind\":\"group\",\"pick\":\"order\",\"members\":[$mem],\"ipv6\":\"off\",\"on_fail\":\"$policy\"}"
 		fi
 		sed_lid="$(printf '%s' "$own" | sed 's/\./\\./g')"; sed_oo="$(printf '%s' "$oo" | sed 's/\./\\./g')"
 		d="f${k#zm_fo}"
-		rules="$(printf '%s' "$rules" | sed -e "s/\(\"to\":\"$sed_lid\",\"out\":\"\)$sed_oo\(\"[^}]*\"dns\":\"\)zm_tun[A-Za-z0-9]*\"/\1$k\2zm_tun$d\"/" -e "s/\"to\":\"$sed_lid\",\"out\":\"$sed_oo\"/\"to\":\"$sed_lid\",\"out\":\"$k\"/")"
-		crules="$(printf '%s' "$crules" | sed -e "s/\(\"to\":\"$sed_lid\",\"out\":\"\)$sed_oo\(\"[^}]*\"dns\":\"\)zm_tun[A-Za-z0-9]*\"/\1$k\2zm_tun$d\"/" -e "s/\"to\":\"$sed_lid\",\"out\":\"$sed_oo\"/\"to\":\"$sed_lid\",\"out\":\"$k\"/")"
+		rules="$(printf '%s' "$rules" | sed -e "s/\(\"to\":\"$sed_lid\",\"out\":\"\)$sed_oo\(\"[^}]*\"dns\":\"\)zm_tun[A-Za-z0-9]*\"/\1$k\2zm_tun$d\"/g" -e "s/\"to\":\"$sed_lid\",\"out\":\"$sed_oo\"/\"to\":\"$sed_lid\",\"out\":\"$k\"/g")"
+		crules="$(printf '%s' "$crules" | sed -e "s/\(\"to\":\"$sed_lid\",\"out\":\"\)$sed_oo\(\"[^}]*\"dns\":\"\)zm_tun[A-Za-z0-9]*\"/\1$k\2zm_tun$d\"/g" -e "s/\"to\":\"$sed_lid\",\"out\":\"$sed_oo\"/\"to\":\"$sed_lid\",\"out\":\"$k\"/g")"
 		case "$rules$crules" in *"\"dns\":\"zm_tun$d\""*) _stl_dns_need "$d" "$k" ;; esac
 	done
 }
 
 _stl_rule() {
+	local strict=""
+	[ -n "$lid" ] || return 0
+	case " $drop_ids " in
+		*" $service "*)
+			# Общий файл у двух сервисов не должен смешивать их цепочки выходов.
+			local taken="$strict_taken"
+			strict=1
+			_stl_rule_add
+			strict_taken="$taken" ;;
+		*) _stl_rule_add ;;
+	esac
+}
+
+_stl_rule_add() {
 	[ -n "$lid" ] && [ -n "$srs$dom$pfx" ] && [ -n "$out" ] || return 0
 	local x w IFS0="$IFS" FO_OWNER=""
 	if [ -n "$taken" ]; then
@@ -34008,7 +34048,12 @@ _stl_rule() {
 	else
 		r="{\"name\":$(_stl_js "$lab"),\"to\":$(_stl_js "$lid"),\"out\":\"$out\"$x}"
 	fi
-	if [ -n "$top" ]; then crules="$crules${crules:+,}$r"; else rules="$rules${rules:+,}$r"; fi
+	if [ -n "$strict" ]; then
+		# Даже один выход оборачиваем в группу, не меняя общий туннель.
+		strict_lids="$strict_lids $lid"
+		[ "$default_fail" = drop ] || fob="$fob${fob:+ }$lid^$out^$out"
+		strict_rules="$strict_rules${strict_rules:+,}$r"
+	elif [ -n "$top" ]; then crules="$crules${crules:+,}$r"; else rules="$rules${rules:+,}$r"; fi
 }
 
 _stl_dns_need() { case " $dnsn " in *" $1:$2 "*) ;; *) dnsn="$dnsn $1:$2" ;; esac; }
@@ -34104,6 +34149,9 @@ _stl_spec() {
 	local tab k a b c d m lists="" rules="" outs="" lan="" lid="" lab="" srs="" dom="" pfx=""
 	local clients="" drules="" cid dout byp="" xd="" xp="" xc="" xr="" x="" dnsj="" dnsn="" dnt=""
 	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob=""
+	local service="" drop_ids="" strict_taken="" strict_rules="" strict_lids="" default_fail
+	default_fail="$(_st_onfail)"
+	[ ! -s "$ST_DIR/onfail.drop" ] || drop_ids="$(tr '\n' ' ' < "$ST_DIR/onfail.drop")"
 	tab="$(printf '\t')"
 	mkdir -p "$STL_TMP"
 	while IFS="$tab" read -r k a b c; do
@@ -34170,7 +34218,7 @@ _stl_spec() {
 					case "$x" in *:*) sfm="$sfm${sfm:+,}\"$STL_CID\"" ;; *) sfa="$sfa${sfa:+,}\"$STL_CID\"" ;; esac
 				done < "$mf"
 				x="" ;;
-			svc) _stl_rule; lid="$(_stl_ident "${sec:+${sec}_}$a")"; lab="$(_stl_label "$b${sec:+ · ${sec#s}}" "${sec:+${sec}_}$a")"; svn="$b"; srs=""; dom=""; pfx=""; cu=""; [ "$a" = custom ] && cu=1 ;;
+			svc) _stl_rule; service="$a"; lid="$(_stl_ident "${sec:+${sec}_}$a")"; lab="$(_stl_label "$b${sec:+ · ${sec#s}}" "${sec:+${sec}_}$a")"; svn="$b"; srs=""; dom=""; pfx=""; cu=""; [ "$a" = custom ] && cu=1 ;;
 			srs) srs="$srs${srs:+,}$(_stl_js "$a")" ;;
 			dom) dom="$dom${dom:+,}$(_stl_js "$a")" ;;
 			pfx) pfx="$pfx${pfx:+,}$(_stl_js "$a")" ;;
@@ -34197,6 +34245,8 @@ _stl_spec() {
 		esac
 	done < "$mf"
 	_stl_rule
+	# Первое совпадение выигрывает, в том числе при пересечении с Геоблоком.
+	[ -n "$strict_rules" ] && crules="$strict_rules${crules:+,}$crules"
 	_stl_fo_apply
 	grep -q "^over$tab" "$mf" && outs="$(_stl_overs "$outs" "$mf")"
 	[ -n "$crules" ] && rules="$crules${rules:+,}$rules"
@@ -37336,14 +37386,12 @@ do_steer_onfail() {
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_DIR"
-	if [ "$1" = drop ]; then
-		echo drop > "$ST_DIR/onfail"
-		_rb_say "Туннель недоступен — выбранные сервисы останавливаются, мимо туннеля не идут"
-	else
-		rm -f "$ST_DIR/onfail"
-		_rb_say "Туннель недоступен — выбранные сервисы идут напрямую"
-	fi
-	_st_respec
+	_st_onfail_save "$1" || { echo "ОШИБКА: не удалось сохранить настройку"; return 1; }
+	_rb_say "Обновляем поведение сервисов при отказе всех выходов"
+	_st_spec_quick || {
+		[ "$?" = 2 ] || { echo "ОШИБКА: настройка сохранена, но правила не применены"; return 1; }
+		_st_kick || return 1
+	}
 	_rb_say "Готово"
 }
 
@@ -37806,7 +37854,7 @@ steer_status() {
 	sel=" $(_st_sel_raw | tr '\n' ' ') "
 	local cust=0
 	{ [ -s "$ST_CUSTOM.lst" ] || [ -s "$ST_CUSTOM.pfx" ]; } && cust=1
-	svc="$(_rb_svc_src | awk -F'|' -v sel="$sel" -v skipf="$ST_SKIP" -v dcf="$ST_DOMCNT" -v idxf="$ST_CAT_IDX" -v cust="$cust" '
+	svc="$(_rb_svc_src | awk -F'|' -v sel="$sel" -v dropf="$ST_DIR/onfail.drop" -v skipf="$ST_SKIP" -v dcf="$ST_DOMCNT" -v idxf="$ST_CAT_IDX" -v cust="$cust" '
 		function j(v,    o, i, c) { o = ""; for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c == "\t" || c == "\r" || c == "\n") o = o " "; else o = o c } return o }
 		function hasdom(    m, i, s) {
 			if ($1 == "custom") return cust + 0
@@ -37817,6 +37865,7 @@ steer_status() {
 			return 0
 		}
 		BEGIN {
+			while ((getline l < dropf) > 0) drop[l] = 1
 			while ((getline l < skipf) > 0) sk[l] = 1
 			while ((getline l < dcf) > 0) { split(l, a, " "); if (a[1] != "") dc[a[1]] = a[2] + 0 }
 			while ((getline l < idxf) > 0) { split(l, a, "|"); if (a[1] != "") ik[a[1]] = a[4] }
@@ -37825,8 +37874,8 @@ steer_status() {
 		{ seen[$1] = 1 }
 		$1 != "custom" && $3 $4 $8 == "" { next }
 		{
-			printf "%s{\"id\":\"%s\",\"name\":\"%s\",\"group\":\"%s\",\"desc\":\"%s\",\"on\":%s,\"skip\":%s,\"dom\":%s}", (n++ ? "," : ""), $1, j($2), j($9), j($10),
-				(index(sel, " " $1 " ") ? "true" : "false"), (($1 in sk) ? "true" : "false"), (hasdom() ? "true" : "false")
+			printf "%s{\"id\":\"%s\",\"name\":\"%s\",\"group\":\"%s\",\"desc\":\"%s\",\"on\":%s,\"skip\":%s,\"drop\":%s,\"dom\":%s}", (n++ ? "," : ""), $1, j($2), j($9), j($10),
+				(index(sel, " " $1 " ") ? "true" : "false"), (($1 in sk) ? "true" : "false"), (($1 in drop) ? "true" : "false"), (hasdom() ? "true" : "false")
 		}')"
 	local vexit vup=false vsub=false latest="" ext=false won=false failed=false active="" wfail=false
 	vexit="$(_st_exit)"
@@ -56597,7 +56646,11 @@ return view.extend({
 		}
 
 
-		function failText() { return data.onfail === 'drop' ? 'сервисы остановлены' : 'сервисы идут напрямую'; }
+		function failText() {
+			if (data.onfail === 'drop') return 'сервисы остановлены';
+			if ((data.services || []).some(function(s) { return s.drop; })) return 'без резерва действуют настройки отказа каждого сервиса';
+			return 'сервисы идут напрямую';
+		}
 
 		function outName(o) {
 			if (!o) return '';
@@ -56811,13 +56864,30 @@ return view.extend({
 			setCard.appendChild(E('h3', {}, 'Настройки Steer'));
 			if (hasSecs()) setCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Общие для всех секций.'));
 			var isDrop = data.onfail === 'drop';
-			setCard.appendChild(seg('Если туннель упал', [
-				[ !isDrop, 'Пустить напрямую', function() { act('onfail', 'direct', 'Без туннеля сервисы пойдут напрямую'); } ],
+			setCard.appendChild(seg('Если все выходы недоступны (по умолчанию)', [
+				[ !isDrop, 'Пустить напрямую', function() { act('onfail', 'direct', 'По умолчанию без резерва сервисы пойдут напрямую'); } ],
 				[ isDrop, 'Остановить', function() { act('onfail', 'drop', 'Без туннеля сервисы будут остановлены'); } ]
 			]));
-			setCard.appendChild(E('p', { 'class': 'zm-hint' }, isDrop
-				? 'Сервисы не открываются, пока туннель не заработает. Остальной интернет работает как обычно.'
-				: 'Сервисы идут через провайдера, как без Steer, пока туннель не заработает.'));
+			var selected = [];
+			secIds().forEach(function(id) { selected = selected.concat(secSvc(id)); });
+			var protectedList = (data.services || []).filter(function(s) { return s.drop || selected.indexOf(s.id) >= 0; });
+			if (protectedList.length) {
+				var box = E('details', {}, [ E('summary', {}, 'Всегда останавливать при отказе всех выходов (' +
+					protectedList.filter(function(s) { return s.drop; }).length + ')') ]);
+				box.appendChild(E('p', { 'class': 'zm-hint' }, 'Отметьте сервисы после сохранения списка. Выбор действует во всех секциях. При пересечении списков отмеченный сервис имеет приоритет. Остальные наследуют общую настройку.'));
+				protectedList.forEach(function(s) {
+					var cb = E('input', { 'type': 'checkbox' });
+					cb.checked = !!s.drop;
+					cb.addEventListener('change', function() {
+						var mode = cb.checked ? 'drop:' : 'inherit:';
+						cb.checked = !!s.drop;
+						act('onfail', mode + s.id, 'Обновляем правила для «' + s.name + '»');
+					});
+					box.appendChild(E('label', { 'style': 'display:block' }, [ cb, ' ' + s.name ]));
+				});
+				setCard.appendChild(box);
+			}
+			setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Блокировка действует только при работающем Steer и совпадении с правилом сервиса. Исключения и правила устройств сохраняют приоритет. При остановке Steer правила снимаются, возможен прямой выход.'));
 			var dnsTun = data.dnsmode !== 'router';
 			setCard.appendChild(seg('DNS сервисов', [
 				[ dnsTun, 'Через туннель', function() { act('dnsmode', 'tun', 'DNS сервисов — через туннель'); } ],
@@ -56921,7 +56991,7 @@ return view.extend({
 				E('div', { 'class': 'zm-fk-info' }, [
 					info('WARP', ts ? warpName() + ' · ' + ts[0] : 'не подключён'),
 					info('DNS сервисов', data.dnsmode === 'router' ? 'через роутер' : 'через туннель секции'),
-					info('Если туннель упал', data.onfail === 'drop' ? 'сервисы остановятся' : 'сервисы пойдут напрямую'),
+					info('При отказе по умолчанию', data.onfail === 'drop' ? 'сервисы остановятся' : 'сервисы пойдут напрямую'),
 					info('Исключения', nd ? nd + ' ' + plural(nd, 'адрес', 'адреса', 'адресов') : 'нет'),
 					info('Мимо Steer', nb ? nb + ' ' + plural(nb, 'устройство', 'устройства', 'устройств') : 'нет устройств'),
 					data.doh ? info('Шифрованный DNS', DOHN[data.doh] || data.doh) : E([]),
@@ -58928,7 +58998,7 @@ return view.extend({
 					} }, o.label);
 				}))));
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, np === 'hold'
-					? 'Steer ждёт узел, пока тот молчит — сервисы ' + (data.onfail === 'drop' ? 'остановлены' : 'идут напрямую') + '.'
+					? 'Steer ждёт узел, пока тот молчит — ' + failText() + '.'
 					: np === 'switch'
 						? 'Узел замолчал — Steer переходит на рабочий и остаётся на нём.'
 						: 'Узел замолчал — Steer переходит на рабочий и возвращается, когда выбранный ответит.'));
@@ -59554,14 +59624,14 @@ return view.extend({
 				])));
 				var fb = data.exit === 'vpn' ? 'идут через VPN' : data.exit === 'warp' ? 'идут через ' + warpName() : 'идут напрямую';
 				if (!f.kind) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'Туннеля ' + (to.iface || '') + ' больше нет на роутере — ' + (main ? 'сервисы пока ' + fb : 'сервисам секции некуда идти, они идут напрямую') + '. Выберите другой туннель или подключение.'));
-				else if (!f.up) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'Туннель ' + to.iface + ' сейчас не подключён — пока он не поднимется, сервисы ' + (data.onfail === 'drop' ? 'остановлены' : 'идут напрямую') + '. Steer сам продолжит, когда туннель подключится.'));
+				else if (!f.up) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'Туннель ' + to.iface + ' сейчас не подключён — пока он не поднимется, ' + failText() + '. Steer сам продолжит, когда туннель подключится.'));
 				if (f.route_all) connCard.appendChild(E('p', { 'class': 'zm-hint' }, '⚠ Через ' + to.iface + ' идёт весь интернет роутера, а не только сервисы Steer.'));
 				connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 					E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { ifChoose = true; ifSel = to.iface; if (main) connPick = 'iface'; tunLoad(true); renderConn(); } }, 'Сменить туннель'),
 					main && !f.kind ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() { act('iface_forget', '', 'Убираем туннель', null, true); } }, 'Убрать туннель') : E([]),
 					tunLink(f)
 				]));
-				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Туннель живёт ' + tunWhere(f) + '. Steer только направляет в него сервисы' + (main && !multi ? '' : ' секции') + '. Если он упадёт — ' + (data.onfail === 'drop' ? 'они остановятся' : 'они пойдут напрямую') + '.'));
+				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Туннель живёт ' + tunWhere(f) + '. Steer только направляет в него сервисы' + (main && !multi ? '' : ' секции') + '. Если он упадёт — ' + failText() + '.'));
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
