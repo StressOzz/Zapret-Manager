@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.121
+# Version: 5.124
 ZM_VERSION_EOF
 set -e
 
@@ -146,6 +146,7 @@ if [ -n "$_zmi_uim" ]; then
 		_zmi_ok "Страницы и модули панели — в оперативной памяти, на флеше хранится их сжатый архив"
 	fi
 fi
+rm -rf "$_zmi_md.zm" "$_zmi_md.old" "$_zmi_be.zm-new"
 sed "s/@ZM_VERSION@/$ZM_NEW_VER/" > "$_zmi_st/backend.sh" << 'ZM_INSTALLER_EOF'
 #!/bin/sh
 umask 022
@@ -6604,10 +6605,16 @@ STL_SEED_SPEC='{"version":2,"outputs":{"direct":{"kind":"direct"}}}'
 STL_MIN="2.0.0"
 STL_LEGACY="2.0.5"
 STL_PIN="$ST_DIR/engine.pin"
-# Версия net1, которую требует текущее стабильное ядро: 2.5.0 ставит net1 1.10.0
-# (ABI libs2p-net.so.1 = 1.9). Значения — только нижняя граница: релизный version.json
-# поля net1_min больше не публикует, поэтому запасной вариант здесь и работает.
+# Версия net1, которую требует ядро. В релизном version.json таких полей нет
+# (ни net1_min, ни net1_core — проверено на 2.7.8), поэтому нижняя граница берётся
+# по ядру из CHANGELOG steer:
+#   2.5.x — net1 1.10.0, 2.6.x — 1.12.0, 2.7.0 — 1.15.0, 2.7.1 — 1.17.0,
+#   2.7.2+ (steer-crypto 2.3) — net1 1.18.x (в 2.7.8 плагины просят ^1.18.6).
 STL_NET1_VER="1.10.0"
+STL_NET1_VER_260="1.12.0"
+STL_NET1_VER_270="1.15.0"
+STL_NET1_VER_271="1.17.0"
+STL_NET1_VER_272="1.18.6"
 STL_NET1_CORE="2.5.0"
 STL_NET1_OK="$ST_DIR/net1.ok"
 STL_INPLACE_CORE="2.3.0"
@@ -6616,7 +6623,7 @@ STL_LIB_MODS="net1"
 STL_LIB_VER="2.2.0"
 STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
-STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@ https://gitlab.com/xyzmean/steer/-/raw/dist}"
+STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@}"
 STL_WARP_OUT="zm_warp"
 STL_VPN_OUT="zm_vpn"
 STL_VPN_DEV="zm_vpn"
@@ -6679,13 +6686,29 @@ _stl_off_load() {
 	_STL_OFF_SET=1
 	_STL_OFF=" "
 	[ -s "$STL_STATE_J" ] || return 0
+	# В 2.7.x внутри записи плагина есть вложенный "bad_versions":{...}, поэтому
+	# объект разбирается со счётом скобок: простое /\{[^{}]*\}/ его не находит и
+	# отключённые/упавшие плагины выглядели включёнными.
 	_STL_OFF=" $(LC_ALL=C awk '{
-		s = $0
-		while (match(s, /"[A-Za-z0-9_.-]+":\{[^{}]*\}/)) {
-			b = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
-			if (b !~ /"state":"(disabled|failed)"/) continue
-			sub(/^"/, "", b); sub(/".*/, "", b)
-			printf "%s ", b
+		buf = buf $0
+	}
+	END {
+		s = buf
+		while (match(s, /"[A-Za-z0-9_.-]+":[ \t]*\{/)) {
+			k = substr(s, RSTART, RLENGTH); sub(/^"/, "", k); sub(/"[ \t]*:[ \t]*\{$/, "", k)
+			rest = substr(s, RSTART + RLENGTH)
+			if (k == "plugins") { s = rest; continue }
+			depth = 1; i = 1; n = length(rest); q = 0; esc = 0; o = ""
+			while (i <= n && depth > 0) {
+				c = substr(rest, i, 1); o = o c
+				if (q) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") q = 0 }
+				else if (c == "\"") q = 1
+				else if (c == "{") depth++
+				else if (c == "}") depth--
+				i++
+			}
+			s = substr(rest, i)
+			if (o ~ /"state":[ \t]*"(disabled|failed)"/) printf "%s ", k
 		}
 	}' "$STL_STATE_J" 2>/dev/null) "
 	return 0
@@ -6741,20 +6764,16 @@ _stl_rel() {
 	return 1
 }
 
-_stl_rel_num() {
-	local f v n
-	[ -n "$ZM_STL_NOREQ" ] && return 1
-	f="$(_stl_rel 2>/dev/null)" || return 1
-	[ -n "$f" ] || return 1
-	v="$(jsonfilter -i "$f" -e "@.products.steer.$1" 2>/dev/null)"
-	n="$(_stl_ver_norm "$v" 2>/dev/null)" || return 1
-	[ -n "$n" ] || return 1
-	printf '%s' "$n"
+_stl_net1_min() {
+	[ -n "$1" ] || { printf '%s' "$STL_NET1_VER"; return 0; }
+	if ! _st_ver_lt "$1" 2.7.2; then printf '%s' "$STL_NET1_VER_272"
+	elif ! _st_ver_lt "$1" 2.7.1; then printf '%s' "$STL_NET1_VER_271"
+	elif ! _st_ver_lt "$1" 2.7.0; then printf '%s' "$STL_NET1_VER_270"
+	elif ! _st_ver_lt "$1" 2.6.0; then printf '%s' "$STL_NET1_VER_260"
+	else printf '%s' "$STL_NET1_VER"; fi
 }
 
-_stl_net1_min() { _stl_rel_num net1_min || printf '%s' "$STL_NET1_VER"; }
-
-_stl_net1_core() { _stl_rel_num net1_core || printf '%s' "$STL_NET1_CORE"; }
+_stl_net1_core() { printf '%s' "$STL_NET1_CORE"; }
 
 _stl_pin() { local v; v="$(head -n1 "$STL_PIN" 2>/dev/null)"; _stl_ver_ok "$v" && echo "$v"; }
 
@@ -6769,9 +6788,8 @@ stl_latest_real() {
 	if [ -z "$ZM_VER_FORCE" ] && [ -s "$STL_CACHE" ] && [ -z "$(find "$STL_CACHE" -mmin +360 2>/dev/null)" ]; then cat "$STL_CACHE"; return 0; fi
 	f="$(_stl_rel)" && v="$(jsonfilter -i "$f" -e '@.products.steer.stable' 2>/dev/null)"
 	if ! _stl_ver_ok "$v"; then
-		for u in $STL_PKG_URLS; do
-			case "$u" in *@V@*) continue ;; esac
-			v="$(curl -fsSL --connect-timeout 6 --max-time 12 "$u/VERSION" 2>/dev/null | tr -d '[:space:]')"
+		for u in https://api.github.com/repos/splify2/steer/releases/latest https://api.github.com/repos/splify2/releases/releases/latest; do
+			v="$(curl -fsSL --connect-timeout 6 --max-time 12 "$u" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"steer-v\([0-9][0-9.]*\)".*/\1/p; s/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([0-9][0-9.]*\)".*/\1/p' | head -n1)"
 			_stl_ver_ok "$v" && break
 			v=""
 		done
@@ -8445,6 +8463,7 @@ _zm_tun_kind() {
 		pptp) echo pptp ;;
 		l2tp) echo l2tp ;;
 		sstp) echo sstp ;;
+		trusttunnel) echo tt ;;
 		openvpn) echo ovpn ;;
 		gre) echo gre ;;
 		grev6) echo gre6 ;;
@@ -8456,7 +8475,7 @@ _zm_tun_kind() {
 		*) return 1 ;;
 	esac
 }
-_zm_tun_label() { case "$1" in awg) echo AmneziaWG ;; wg) echo WireGuard ;; pptp) echo PPTP ;; l2tp) echo L2TP ;; sstp) echo SSTP ;; ovpn) echo OpenVPN ;; gre) echo GRE ;; gre6) echo "GRE (IPv6)" ;; *) echo "туннель" ;; esac; }
+_zm_tun_label() { case "$1" in awg) echo AmneziaWG ;; wg) echo WireGuard ;; pptp) echo PPTP ;; l2tp) echo L2TP ;; sstp) echo SSTP ;; ovpn) echo OpenVPN ;; tt) echo TrustTunnel ;; gre) echo GRE ;; gre6) echo "GRE (IPv6)" ;; *) echo "туннель" ;; esac; }
 _zm_tun_dev() {
 	local d p
 	d="$(ifstatus "$1" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
@@ -8464,7 +8483,7 @@ _zm_tun_dev() {
 		p="$(uci -q get "network.$1.proto")"
 		case "$p" in
 			pptp|l2tp|sstp) d="$p-$1" ;;
-			amneziawg|wireguard) d="$1" ;;
+			amneziawg|wireguard|trusttunnel) d="$1" ;;
 			gre) d="gre4-$1" ;;
 			grev6) d="gre6-$1" ;;
 			*) d="$(uci -q get "network.$1.device")"; case "$d" in @*) d="" ;; esac ;;
@@ -14899,6 +14918,12 @@ _fk_ip_clean() {
 _fk_fast_patch() {
 	local f=/usr/lib/netshift/rulesets.sh n
 	[ -f "$f" ] && [ -f /usr/lib/netshift/nft.sh ] && [ -f /usr/lib/netshift/helpers.sh ] || return 0
+	# 0.9.17+: движок сам грузит пачки через `nft -f -` и достаёт ip_cidr из
+	# логических OR-правил — старые копии функций только откатывали бы это.
+	if grep -q '^_nft_load_chunks_stdin() {$' /usr/lib/netshift/nft.sh && grep -q 'def walk_rules' "$f"; then
+		grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
+		return 0
+	fi
 	grep -q '^# zm-fast-begin 3$' "$f" && return 0
 	for n in patch_source_ruleset_rules import_plain_domain_list_to_local_source_ruleset_chunked import_plain_subnet_list_to_local_source_ruleset_chunked extract_ip_cidr_from_json_ruleset_to_file; do
 		grep -q "^$n() {" "$f" || return 0
@@ -26650,9 +26675,6 @@ _fs2_add_list() {
 	mv -f "$tmp" "$Z2_CONF"
 }
 
-_fs2_sec_exists() { grep -qxF "config list '$1'" "$Z2_CONF" 2>/dev/null; }
-
-
 _fs2_ensure_list() {
 	local role="$1" want_sec want_file cur
 	want_sec="$(_fs2_role_sec "$role")"
@@ -33855,7 +33877,7 @@ _stl_net1_need() {
 		_stl_net1_ok "$core" && return 1
 		return 0
 	fi
-	min="$(_stl_net1_min)"
+	min="$(_stl_net1_min "$core")"
 	_st_ver_lt "$cur" "$min" || return 1
 	return 0
 }
@@ -34119,7 +34141,7 @@ stl_engine_install() {
 		if ! _stl_mod_x "$STL_LIB_MODS"; then
 			_stl_plug_add "$STL_LIB_MODS" >&2 || _stl_say "Плагин $STL_LIB_MODS (сетевой стек ядра) не встал — проверьте vless/hysteria2/proxy после установки"
 		elif _stl_net1_need "$ver"; then
-			minv="$(_stl_net1_min)"
+			minv="$(_stl_net1_min "$ver")"
 			_stl_say "Плагин $STL_LIB_MODS старше $minv, а ядру $ver нужен $minv — обновляем"
 			_stl_plug_ensure "$STL_LIB_MODS" && _stl_net1_mark "$ver" "$(_stl_plug_ver "$STL_LIB_MODS")"
 			if _stl_net1_need "$ver"; then
@@ -40922,7 +40944,7 @@ _st_sec_kind_check() {
 		iface)
 			printf '%s' "$i" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"выберите туннель"}'; return 1; }
 			_awg_is_steer "$i" && { echo '{"error":"это туннель самого Steer — выберите свой туннель"}'; return 1; }
-			_zm_tun_kind "$i" >/dev/null || { echo '{"error":"такого туннеля нет — подойдут AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN и GRE"}'; return 1; }
+			_zm_tun_kind "$i" >/dev/null || { echo '{"error":"такого туннеля нет — подойдут AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel и GRE"}'; return 1; }
 			_zm_tun_dev "$i" >/dev/null || { echo '{"error":"у туннеля ещё нет устройства — подключите его в Сеть → Интерфейсы и выберите снова"}'; return 1; } ;;
 		*) echo '{"error":"неизвестный способ подключения"}'; return 1 ;;
 	esac
@@ -41033,7 +41055,7 @@ steer_lan_list() {
 	for n in $(uci -q -X show network | sed -n 's/^network\.\([^.=]*\)=interface$/\1/p'); do
 		[ "$n" = loopback ] && continue
 		pr="$(uci -q get "network.$n.proto")"
-		case "$pr" in dhcp|dhcpv6|pppoe|pppoa|3g|qmi|ncm|mbim|modemmanager|wwan|wireguard|amneziawg|openvpn|none|pptp|l2tp|sstp) continue ;; esac
+		case "$pr" in dhcp|dhcpv6|pppoe|pppoa|3g|qmi|ncm|mbim|modemmanager|wwan|wireguard|amneziawg|openvpn|none|pptp|l2tp|sstp|trusttunnel) continue ;; esac
 		d="$(_st_net_dev "$n")"
 		case "$d" in ''|@*|lo) continue ;; esac
 		[ -d "/sys/class/net/$d" ] || continue
@@ -41748,14 +41770,13 @@ _awf_tick() {
 }
 
 do_awg_fix() {
-	local i="$1" since="$2" tries mins keys="" bak="$AWG_RUN/fix.network" w=0 ok=0 old new why res=""
+	local i="$1" since="$2" tries mins keys="" bak="$AWG_RUN/fix.network" w=0 ok=0 new why res=""
 	mkdir -p "$AWG_RUN"
 	echo autofix > "$AWG_RUN/phase"
 	echo "$i" > "$AWG_RUN/fix.busy"
 	tries="$(_awf_get "$i" 3)"; [ "${tries:-1}" -ge 3 ] && keys=1
 	why="$(_awf_get "$i" 5)"
 	mins=$(( ($(date +%s) - ${since:-$(date +%s)}) / 60 ))
-	old="$(_awf_ep "$i")"
 	_awg_say "Автопочинка: $i $(case "$why" in ru:*) echo "работает через российский узел ${why#ru:} — блокировки через него не снимаются" ;; *) echo "не работает $mins мин" ;; esac) — $([ -n "$keys" ] && echo "получаем новые ключи и подбираем зарубежную точку входа" || echo "подбираем зарубежную точку входа") (попытка ${tries:-1} из $AWF_TRIES)"
 	cp -f /etc/config/network "$bak"
 	echo "   · текущая настройка сохранена — если новая не заработает, вернём её"
@@ -44737,7 +44758,7 @@ _ab_ip_apply() {
 }
 
 do_ab_apply() {
-	local mode="$1" ids id f tmp="$JOBS_DIR/adblock.conf.new" n avail age now fails=0 got=0 keep
+	local mode="$1" ids id f tmp="$JOBS_DIR/adblock.conf.new" n avail age now fails=0 keep
 	ids="$(_ab_ids)"
 	_ab_say "Блокировка рекламы: $(_ab_title "$(_ab_get list pro)")$([ "$(_ab_get tif 0)" = 1 ] && echo ' + защита от фишинга')$([ "$(_ab_get doh 0)" = 1 ] && echo ' + запрет чужих DoH')$([ -n "$(_ab_tch)" ] && echo " + Tachyon Lists: $(_ab_tch | wc -l | tr -d ' ')")"
 	avail="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)"
@@ -44753,7 +44774,7 @@ do_ab_apply() {
 			echo "   ✓ $(_ab_title "$id"): свежий, скачан $((age / 60)) мин назад"
 			continue
 		fi
-		if _ab_dl "$id"; then got=1
+		if _ab_dl "$id"; then :
 		elif _ab_src "$id" >/dev/null; then echo "   ! $(_ab_title "$id"): обновить не удалось — оставляем прежнюю копию"; fails=1
 		elif [ "${id#t_}" != "$id" ]; then echo "   ! $(_ab_title "$id"): не скачался — собираем без него, попробуем при следующем обновлении"; fails=1
 		else
@@ -45052,14 +45073,30 @@ _zmi_swap() {
 	return 1
 }
 if [ "$_zmi_st" = /opt/zapret-manager-luci/stage.zm ]; then
-	_zmi_swap "$_zmi_st/mod" "$_zmi_st/backend.sh"
+	_zmi_swap "$_zmi_st/mod" "$_zmi_st/backend.sh" || {
+		_zmi_warn "Не удалось заменить файлы панели — прежние модули оставлены. Проверьте место и права записи."
+		rm -rf "$_zmi_st"; exit 1; }
 else
 	_zmi_need=$(( $(du -sk "$_zmi_st" 2>/dev/null | awk '{ print $1 + 0 }') + 256 ))
-	if [ "$(_zmi_free /opt/zapret-manager-luci)" -ge "$_zmi_need" ] && cp -R "$_zmi_st/mod" "$_zmi_md.zm" 2>/dev/null && cp "$_zmi_st/backend.sh" "$_zmi_be.zm-new" 2>/dev/null; then
-		_zmi_swap "$_zmi_md.zm" "$_zmi_be.zm-new"
+	# Место проверяем там, куда файлы реально лягут: в режиме «в память»
+	# $_zmi_md и $_zmi_be указывают в /tmp/.zm-ui (tmpfs), а не на флеш.
+	_zmi_dm="${_zmi_md%/*}"; _zmi_db="${_zmi_be%/*}"
+	if [ "$_zmi_dm" = "$_zmi_db" ]; then
+		_zmi_fm="$(_zmi_free "$_zmi_dm")"; _zmi_fb="$_zmi_fm"; _zmi_nm="$_zmi_need"; _zmi_nb="$_zmi_need"
+	else
+		_zmi_nm=$(( $(du -sk "$_zmi_st/mod" 2>/dev/null | awk '{ print $1 + 0 }') + 128 ))
+		_zmi_nb=$(( $(du -sk "$_zmi_st/backend.sh" 2>/dev/null | awk '{ print $1 + 0 }') + 128 ))
+		_zmi_fm="$(_zmi_free "$_zmi_dm")"; _zmi_fb="$(_zmi_free "$_zmi_db")"
+	fi
+	if [ "$_zmi_fm" -ge "$_zmi_nm" ] && [ "$_zmi_fb" -ge "$_zmi_nb" ] && cp -R "$_zmi_st/mod" "$_zmi_md.zm" 2>/dev/null && cp "$_zmi_st/backend.sh" "$_zmi_be.zm-new" 2>/dev/null; then
+		_zmi_swap "$_zmi_md.zm" "$_zmi_be.zm-new" || {
+			_zmi_warn "Не удалось заменить файлы панели — прежние модули оставлены."
+			rm -rf "$_zmi_md.zm" "$_zmi_be.zm-new" "$_zmi_st"; exit 1; }
 	else
 		rm -rf "$_zmi_md.zm" "$_zmi_be.zm-new"
 		_zmi_warn "Не удалось подготовить новую версию. Проверьте место и права записи; прежние модули не удалены."
+		_zmi_step "Пишем в $_zmi_dm: свободно $_zmi_fm КБ, нужно $_zmi_nm КБ; основа — в $_zmi_db: свободно $_zmi_fb КБ, нужно $_zmi_nb КБ"
+		case "$_zmi_dm" in /opt/*) _zmi_step "На флеше мало места — можно поставить панель в память: sh <этот файл> light (страницы в памяти, архив на флеше) или sh <этот файл> ram (всё в памяти до перезагрузки)" ;; esac
 		exit 1
 	fi
 fi
@@ -45090,6 +45127,13 @@ const ST_DIR = getenv("ZM_FK_STDIR") || "/etc/zm-steer";
 const RB_CONF = getenv("ZM_FK_RBCONF") || "/usr/share/zm-redbtn/services.conf";
 const ITD_RAW = "https://raw.githubusercontent.com/itdoginfo/allow-domains/main";
 const SRS_MAIN = "https://github.com/itdoginfo/allow-domains/releases/latest/download";
+const LEGIZ_FILES = {
+	legiz_ru_bundle: "ru-bundle.srs",
+	legiz_rknasnblock: "rknasnblock.srs",
+	legiz_no_russia_hosts: "no-russia-hosts.srs",
+	legiz_discord_voice: "discord-voice-ip-list.srs"
+};
+const LEGIZ_DEFAULT = "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main";
 const ITD_SUBNETS = { cloudflare: true, cloudfront: true, digitalocean: true, discord: true, google_meet: true, hetzner: true,
 	meta: true, ovh: true, roblox: true, telegram: true, twitter: true };
 const CAT_SKIP = { mydyson: true, itdoginfo_meta: true };
@@ -45272,6 +45316,22 @@ function itd_plain(n) {
 	return t;
 }
 
+function legiz_base() {
+	let m = match(s(fs.readfile(NS_LIB + "/constants.sh")), /\nLEGIZ_BASE_URL="([^"]+)"/);
+	return m ? m[1] : LEGIZ_DEFAULT;
+}
+
+function community_url(name) {
+	return LEGIZ_FILES[name] ? legiz_base() + "/" + LEGIZ_FILES[name] : SRS_MAIN + "/" + name + ".srs";
+}
+
+function legiz_name(u) {
+	let m = match(lc(s(u)), /legiz-ru\/sb-rule-sets\/.*\/([a-z0-9-]+)\.srs$/);
+	if (!m) return null;
+	for (let k in keys(LEGIZ_FILES)) if (LEGIZ_FILES[k] == m[1] + ".srs") return k;
+	return null;
+}
+
 function set_tokens(set, known) {
 	if (known[set]) return [ "c:" + set ];
 	if (EXTRA_SRS[set]) return [ "s:" + EXTRA_SRS[set] ];
@@ -45281,6 +45341,8 @@ function set_tokens(set, known) {
 function idx_tokens(e, known) {
 	let n = itd_name(e.url);
 	if (n && known[n]) return [ "c:" + n ];
+	let lg = legiz_name(e.url);
+	if (lg && known[lg]) return [ "c:" + lg ];
 	if (e.fmt == "lst") return [ "l:" + e.url ];
 	if (n) return itd_plain(n);
 	let b4 = b4_name(e.url);
@@ -45622,7 +45684,7 @@ function devices() {
 	});
 }
 
-const TUN_LABEL = { amneziawg: "AmneziaWG", wireguard: "WireGuard", pptp: "PPTP", l2tp: "L2TP", sstp: "SSTP", openvpn: "OpenVPN", gre: "GRE", grev6: "GRE (IPv6)" };
+const TUN_LABEL = { amneziawg: "AmneziaWG", wireguard: "WireGuard", pptp: "PPTP", l2tp: "L2TP", sstp: "SSTP", openvpn: "OpenVPN", trusttunnel: "TrustTunnel", gre: "GRE", grev6: "GRE (IPv6)" };
 function tunnels() {
 	let r = [], seen = {}, byDev = {}, want = [];
 	try {
@@ -45631,7 +45693,7 @@ function tunnels() {
 		c.foreach("network", "interface", (x) => {
 			let n = x[".name"], p = s(x.proto), d = "";
 			if (p == "pptp" || p == "l2tp" || p == "sstp") d = p + "-" + n;
-			else if (p == "amneziawg" || p == "wireguard") d = n;
+			else if (p == "amneziawg" || p == "wireguard" || p == "trusttunnel") d = n;
 			else if (p == "gre") d = "gre4-" + n;
 			else if (p == "grev6") d = "gre6-" + n;
 			else if (p == "openvpn" || p == "none") { d = s(x.device || x.ifname); if (match(d, /^@/)) d = ""; }
@@ -48721,7 +48783,7 @@ function where_scan(host, ip, win) {
 		if (ip != "") for (let sn in subnet_lines(x)) if (cidr_hit(ip, sn)) { add(own, "свои IP и подсети", sn); break; }
 		for (let cn in rf.c) {
 			used["c:" + cn] = true;
-			if (srs_hit({ type: "remote", tag: n + "-" + cn + "-community-ruleset", url: SRS_MAIN + "/" + cn + ".srs", format: "binary" }, host, ip, on))
+			if (srs_hit({ type: "remote", tag: n + "-" + cn + "-community-ruleset", url: community_url(cn), format: "binary" }, host, ip, on))
 				add(names["c:" + cn] ?? cn, cn + ".srs", "");
 			else {
 				let xf = plain_cache(PKG_LOCAL_DIR + cn + "_extra.lst", false), xe = xf ? plain_hit(xf, host, ip) : null;
@@ -48747,7 +48809,7 @@ function where_scan(host, ip, win) {
 				let f = plain_cache(v, false), e = f ? plain_hit(f, host, ip) : null;
 				if (e != null) { hit = { list: ref_base(v), entry: e }; break; }
 			} else if (k == "c") {
-				if (srs_hit({ type: "remote", tag: "zmw-" + v + "-community-ruleset", url: SRS_MAIN + "/" + v + ".srs", format: "binary" }, host, ip, false)) { hit = { list: v + ".srs", entry: "" }; break; }
+				if (srs_hit({ type: "remote", tag: "zmw-" + v + "-community-ruleset", url: community_url(v), format: "binary" }, host, ip, false)) { hit = { list: v + ".srs", entry: "" }; break; }
 			} else if (k == "s" || k == "r" || k == "n") {
 				if (srs_hit(url_rs(v), host, ip, false)) { hit = { list: ref_base(v), entry: "" }; break; }
 			}
@@ -59536,7 +59598,7 @@ return view.extend({
 						{ type: 'choice', id: 'kind', title: 'Куда пойдут её сервисы', value: vFull ? 'warp' : 'vpn', options: [
 							{ id: 'vpn', label: 'VPN', disabled: vFull, hint: vFull ? 'Уже ' + vmax + ' ' + plural(vmax, 'секция', 'секции', 'секций') + ' с VPN — больше нельзя: каждая держит свой туннель и память роутера.' : 'Своя подписка или свои серверы — отдельный туннель только для этой секции.' },
 							{ id: 'warp', label: 'WARP', hint: data.warp_on ? 'Общие туннели WARP Steer — через них уже идут другие секции с WARP.' : 'Общие туннели WARP Steer. Их ещё нет — подключите после создания секции, с подтверждением.' },
-							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' }
+							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' }
 						] },
 						{ type: 'choice', id: 'iface', title: 'Туннель', value: best, show: function(v) { return v.kind === 'iface'; },
 							options: ifs.map(function(f) { return { id: f.name, label: f.name, hint: ifDesc(f) }; }) }
@@ -59685,7 +59747,7 @@ return view.extend({
 			if (!list.length) {
 				box.appendChild(E('div', { 'class': 'zm-st-ext-empty' }, [
 					E('div', { 'class': 'zm-st-ext-empty-t' }, 'Туннелей на роутере пока нет'),
-					E('div', { 'class': 'zm-hint' }, 'Подойдёт AmneziaWG с одноимённой вкладки — из WARP.conf или своего .conf. Или VPN-подключение PPTP, L2TP, SSTP, WireGuard, OpenVPN, GRE — его создают в LuCI, в разделе Сеть → Интерфейсы. Потом возвращайтесь сюда.'),
+					E('div', { 'class': 'zm-hint' }, 'Подойдёт AmneziaWG с одноимённой вкладки — из WARP.conf или своего .conf. Или VPN-подключение PPTP, L2TP, SSTP, WireGuard, OpenVPN, TrustTunnel, GRE — его создают в LuCI, в разделе Сеть → Интерфейсы. Потом возвращайтесь сюда.'),
 					E('div', { 'class': 'zm-actions' }, [ awgLink ].concat(onCancel ? [ E('button', { 'class': 'cbi-button', 'click': onCancel }, 'Отмена') ] : []))
 				]));
 				return;
@@ -59823,7 +59885,7 @@ return view.extend({
 			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : '') }, opts) ]));
 
 			if (ifChoose) {
-				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
+				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
 				var to0 = tunOf(secCur);
 				ifPicker(connCard, to0 ? to0.iface : '', function(name) {
 					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
@@ -74526,13 +74588,16 @@ var OLD_GROUP = 'Выбрано раньше (нет в каталоге)';
 var OLD_NAMES = { supercell: 'Supercell', ads_hagezi_pro: 'Реклама (HaGeZi Pro)', github: 'GitHub', youtube: 'YouTube', discord: 'Discord',
 	telegram: 'Telegram', meta: 'Meta', twitter: 'X (Twitter)', tiktok: 'TikTok', hdrezka: 'HDRezka', roblox: 'Roblox', google_ai: 'Google AI (Gemini)',
 	google_play: 'Google Play', cloudflare: 'Cloudflare', cloudfront: 'Amazon CloudFront', digitalocean: 'DigitalOcean', hetzner: 'Hetzner', ovh: 'OVH',
-	hodca: 'H.O.D.C.A.', russia_outside: 'Сайты РФ из-за рубежа', ukraine_inside: 'Блокировки Украины' };
+	hodca: 'H.O.D.C.A.', russia_outside: 'Сайты РФ из-за рубежа', ukraine_inside: 'Блокировки Украины', legiz_ru_bundle: 'Legiz RU Bundle', legiz_rknasnblock: 'Legiz RKN ASN Block',
+	legiz_no_russia_hosts: 'Legiz No Russia Hosts', legiz_discord_voice: 'Legiz Discord Voice' };
+var LEGIZ_FILES = { 'ru-bundle': 'legiz_ru_bundle', 'rknasnblock': 'legiz_rknasnblock', 'no-russia-hosts': 'legiz_no_russia_hosts', 'discord-voice-ip-list': 'legiz_discord_voice' };
 
 function refNorm(t) {
 	t = String(t || '');
 	if (t.indexOf('c:') === 0) return 'itd:' + t.slice(2);
 	var u = t.slice(2).toLowerCase().replace(/[?#].*$/, ''), b = u.replace(/^.*\//, ''), m;
 	if (/allow-domains/.test(u) && /\.srs$/.test(b)) return 'itd:' + b.slice(0, -4);
+	if (/legiz-ru\/sb-rule-sets/.test(u) && /\.srs$/.test(b)) return 'itd:' + (LEGIZ_FILES[b.slice(0, -4)] || b.slice(0, -4));
 	if (/b4geoip/.test(u) && /\.srs$/.test(b)) return 'b4:' + b.slice(0, -4);
 	if ((m = /github\.com\/([^\/]+\/[^\/]+)\/releases\/(?:latest\/download|download\/[^\/]+)\/(.+)$/.exec(u))) return 'gh:' + m[1] + '/' + m[2];
 	return 'u:' + u;
@@ -74541,6 +74606,7 @@ function refNorm(t) {
 function refLabel(t) {
 	if (t.indexOf('c:') === 0) return OLD_NAMES[t.slice(2)] || t.slice(2);
 	var b = t.slice(2).replace(/[?#].*$/, '').replace(/^.*\//, '').replace(/\.(srs|json|lst)$/i, '');
+	if (/legiz-ru\/sb-rule-sets/i.test(t) && LEGIZ_FILES[b]) return OLD_NAMES[LEGIZ_FILES[b]] || b;
 	return /b4geoip/i.test(t) ? b + ' (b4geoip)' : /\/dushnilin\/tachyon-lists\//i.test(t) ? b + ' (Tachyon Lists)' : (b || t.slice(2));
 }
 
@@ -80490,7 +80556,6 @@ _first() {
 }
 _opt()  { [ -n "$1" ] && uci -q get "podkop.$1.$2" 2>/dev/null; }
 uci_list() { uci -q show "$1" 2>/dev/null | awk -F"'" '{for(i=2;i<=NF;i+=2) if($i!="") print $i}'; }
-is_service() { case " $BUILTIN " in *" $1 "*) return 0 ;; esac; return 1; }
 # первый источник-подписка (не «первый source вообще»)
 _sub_src() {
 	[ -f "$CONF" ] || return 0
@@ -80763,7 +80828,6 @@ _jop() { # op key [json] — без третьего аргумента чита
 	else awk -v op="$1" -v key="$2" -f "$STATE/pl2.awk"; fi
 }
 _js_get()  { _jop getstr  "$1" "$2"; }
-_js_raw()  { _jop getraw  "$1" "$2"; }
 _js_arr()  { _jop arr     "$1" "$2"; }
 _js_lines(){ _jop lines   "$1" "$2"; }
 _js_srv()  { _jop srvlist "$1" "$2"; }
@@ -81133,14 +81197,6 @@ pl_get() {
 	done < "$STATE/s.list"
 	printf '],"running":%s,"interval":%s,"settings":{"bt":%s,"v6":%s,"quic":%s,"dns":%s}}\n' \
 		"$(jb $run)" "$(jstr "$interval")" "$(jstr "$bt")" "$(jstr "$v6")" "$(jb $quic)" "$(jstr "$dns")"
-}
-
-_jget() {
-	local s=$2
-	case "$s" in
-		*"\"$1\":\""*) s=${s#*"\"$1\":\""}; printf '%s' "${s%%\"*}" ;;
-		*) printf '' ;;
-	esac
 }
 
 pl_nodes() {
