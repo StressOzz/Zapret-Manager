@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.124
+# Version: 5.125
 ZM_VERSION_EOF
 set -e
 
@@ -6620,6 +6620,10 @@ STL_NET1_OK="$ST_DIR/net1.ok"
 STL_INPLACE_CORE="2.3.0"
 STL_FO_NATIVE="2.3.0"
 STL_LIB_MODS="net1"
+# Steer 2.8+: net1 — часть ядра (/usr/lib/libs2p-net.so.1, пакет steer-core). Отдельного плагина
+# net1 нет, и ставить его ядро отказывается (plugin.core_library) — считаем его установленным.
+STL_NET1_SO="${STL_NET1_SO:-/usr/lib/libs2p-net.so.1}"
+_stl_net1_in_core() { [ -e "$STL_NET1_SO" ]; }
 STL_LIB_VER="2.2.0"
 STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
@@ -6674,6 +6678,7 @@ stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
+	[ "$1" = "$STL_LIB_MODS" ] && _stl_net1_in_core && return 0
 	[ -x "$STL_SBIN/steer-$1" ] && return 0
 	[ -s "$d/plugin.json" ] && return 0
 	[ -e "$d/MANIFEST" ] && return 0
@@ -33870,6 +33875,7 @@ _stl_plug_ver() {
 
 _stl_net1_need() {
 	local core="$1" cur min
+	_stl_net1_in_core && return 1
 	_stl_ver_ok "$core" || return 1
 	_st_ver_lt "$core" "$(_stl_net1_core)" && return 1
 	cur="$(_stl_plug_ver "$STL_LIB_MODS")"
@@ -33929,6 +33935,7 @@ _stl_inplace_ok() {
 _stl_net1_note() {
 	local v
 	_stl_mod_x "$STL_LIB_MODS" || return 0
+	_stl_net1_in_core && { printf '  %s: в ядре' "$STL_LIB_MODS"; return 0; }
 	v="$(_stl_plug_ver "$STL_LIB_MODS")"
 	printf '  %s: %s' "$STL_LIB_MODS" "${v:-версия неизвестна}"
 }
