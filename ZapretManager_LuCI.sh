@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.138
+# Version: 5.139
 ZM_VERSION_EOF
 set -e
 
@@ -7448,9 +7448,9 @@ stl_explain() {
 	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false
 	t="$(_stl_explain_run "$1")"
 	STL_X_TEXT="$t"
-	line="$(printf '%s\n' "$t" | grep -m1 -- '-> output "')"
+	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> (output|выход) "' | sed 's/-> выход "/-> output "/; s/-> устройство /-> dev /')"
 	STL_X_ADDR="$(printf '%s\n' "$t" | head -n1 | sed -n 's/^[^ ]* -> \([0-9a-fA-F.:]*\) (.*/\1/p')"
-	printf '%s\n' "$t" | head -n1 | grep -q 'fake-IP' && STL_X_FAKE=true
+	printf '%s\n' "$t" | head -n1 | grep -qE 'fake-IP|подменн' && STL_X_FAKE=true
 	if [ -n "$line" ]; then
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
 		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
@@ -7458,8 +7458,8 @@ stl_explain() {
 		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
 			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
 			*) STL_X_VERDICT=other ;; esac
-		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -q -- '-> direct' && STL_X_VERDICT=direct
-	elif printf '%s' "$t" | grep -q 'no channel matches'; then STL_X_VERDICT=direct
+		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> (direct|напрямую)' && STL_X_VERDICT=direct
+	elif printf '%s' "$t" | grep -qE 'no channel matches|ни один канал'; then STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -q 'резолвер ответил, но адреса не дал'; then STL_X_VERDICT=noaddr
 	elif printf '%s' "$t" | grep -q 'резолвер steer не ответил'; then STL_X_VERDICT=nodns
 	elif printf '%s' "$t" | grep -q 'нет ни одного правила по доменам'; then STL_X_VERDICT=nodomains; fi
@@ -43650,6 +43650,9 @@ do_steer_lanset() {
 	_rb_say "Готово"
 }
 
+# Секция из результата _st_where: id секции первого действующего («on») списка.
+_st_where_wsec() { printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); exit } }'; }
+
 _st_where() {
 	local host="$1" ip="$2" man="$ST_RUN/where.$$" res="$ST_RUN/where.$$.r" on id name f3 f4 f5 f6 f7 f8 rest x f n=0 st path ent sep="" lab
 	mkdir -p "$ST_RUN"
@@ -43664,7 +43667,7 @@ _st_where() {
 		fi
 		if [ -s "$ST_DIR/model.svc" ] && _st_owns "steer-spec" && [ ! -f "$ST_OFF" ]; then
 			ZM_SN="$(for x in $(_st_secs); do printf '%s=%s\t' "$x" "$(_st_sec_name "$x")"; done)" awk -F'\t' 'BEGIN { n = split(ENVIRON["ZM_SN"], a, "\t"); for (i = 1; i <= n; i++) if (a[i] != "") { k = a[i]; sub(/=.*/, "", k); v = a[i]; sub(/^[^=]*=/, "", v); SN[k] = v } }
-				$1 == "sec" { sec = $2; next } $1 == "svc" { id = $2; nm = $3 (sec != "" && (sec in SN) ? " · " SN[sec] : ""); next } ($1 == "dom" || $1 == "pfx" || $1 == "srs") && id != "" { print "on\t" id "\t" nm "\t" $2 }' "$ST_DIR/model.svc"
+				$1 == "sec" { sec = $2; next } $1 == "svc" { id = $2; nm = $3 (sec != "" && (sec in SN) ? " · " SN[sec] : ""); next } ($1 == "dom" || $1 == "pfx" || $1 == "srs") && id != "" { print "on\t" id "\t" nm "\t" $2 "\t\t" sec }' "$ST_DIR/model.svc"
 		fi
 	} > "$man"
 	on=" $(awk -F'\t' '$1 == "on" { print $2 }' "$man" | sort -u | tr '\n' ' ') "
@@ -43682,7 +43685,7 @@ _st_where() {
 		} | while IFS= read -r f; do [ -s "$f" ] && printf 'off\t%s\t%s\t%s\n' "$id" "$name" "$f"; done
 	done | awk -F'\t' '!s[$2 "\t" $4]++' >> "$man"
 	mkdir -p "$ST_RUN/srsdump"
-	awk -F'\t' '{ print NR "\t" $0 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path; do
+	awk -F'\t' '{ print NR "\t" $0 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path s5 s6; do
 		case "$path" in
 			*.srs)
 				x="$ST_RUN/srsdump/$(printf '%s' "$path" | tr -c 'A-Za-z0-9_.-' '_')"
@@ -43691,12 +43694,12 @@ _st_where() {
 					_st_srs_dump "$path" "$x.dom" "$x.pfx" || rm -f "$x.dom" "$x.pfx"
 				fi
 				if [ -f "$x.dom" ]; then
-					printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.dom" "$path"
-					[ -s "$x.pfx" ] && printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.pfx" "$path"
+					printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.dom" "$path" "$s6"
+					[ -s "$x.pfx" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$x.pfx" "$path" "$s6"
 				else
-					printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path"
+					printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" "$s6"
 				fi ;;
-			*) printf '%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" ;;
+			*) printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$id" "$name" "$path" "$path" "$s6" ;;
 		esac
 	done > "$man.x"
 	mv -f "$man.x" "$man"
@@ -43728,19 +43731,19 @@ _st_where() {
 					if ((h == l || under(h, l)) && length(l) > bw) { best = l; bw = length(l) }
 				}
 				close(path)
-				if (best != "") print NR "\t" $1 "\t" $2 "\t" $3 "\t" ($5 != "" ? $5 : $4) "\t" best
+				if (best != "") print NR "\t" $1 "\t" $2 "\t" $3 "\t" ($5 != "" ? $5 : $4) "\t" best "\t" $6
 			}' "$man"
 		if command -v sing-box >/dev/null 2>&1; then
 			_zm_gml >/dev/null
-			awk -F'\t' '$4 ~ /\.srs$/ { print NR "\t" $1 "\t" $2 "\t" $3 "\t" $4 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path; do
+			awk -F'\t' '$4 ~ /\.srs$/ { print NR "\t" $1 "\t" $2 "\t" $3 "\t" $4 "\t" $6 }' "$man" | while IFS="$(printf '\t')" read -r n st id name path sec; do
 				for x in $host $ip; do
-					GOMEMLIMIT="$ZM_GML_ONE" sing-box rule-set match -f binary "$path" "$x" 2>&1 | grep -q 'match rules' && { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$st" "$id" "$name" "$path" ""; break; }
+					GOMEMLIMIT="$ZM_GML_ONE" sing-box rule-set match -f binary "$path" "$x" 2>&1 | grep -q 'match rules' && { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$st" "$id" "$name" "$path" "" "$sec"; break; }
 				done
 			done
 		fi
 	} | sort -n -k1,1 | head -n 40 > "$res"
 	printf '['
-	while IFS="$(printf '\t')" read -r n st id name path ent; do
+	while IFS="$(printf '\t')" read -r n st id name path ent wsec; do
 		case "$path" in
 			"$ST_USER_DIR"/exclude.*) lab="Исключения" ;;
 			"$ST_USER_DIR"/custom.*|"$ST_SEC_DIR"/*/custom.*) lab="Свой список" ;;
@@ -43749,7 +43752,7 @@ _st_where() {
 			"$ST_DIR"/lists/*) lab="${path##*/}"; lab="${lab%.*} (каталог списков)" ;;
 			*) lab="${path##*/}" ;;
 		esac
-		printf '%s{"state":"%s","id":"%s","name":"%s","list":"%s","entry":"%s"}' "$sep" "$st" "$(esc "$id")" "$(esc "$name")" "$(esc "$lab")" "$(esc "$ent")"
+		printf '%s{"state":"%s","id":"%s","name":"%s","list":"%s","entry":"%s","wsec":"%s"}' "$sep" "$st" "$(esc "$id")" "$(esc "$name")" "$(esc "$lab")" "$(esc "$ent")" "$(esc "$wsec")"
 		sep=","
 	done < "$res"
 	printf ']'
@@ -43890,7 +43893,7 @@ steer_explain() {
 		printf '{"target":"%s","verdict":"off","text":"","where":%s}\n' "$(esc "$q")" "$(_st_where "$host" "$ip")"
 		return 0
 	fi
-	local node probe="" p
+	local node probe="" p fb=false wsec=""
 	stl_explain "$q"
 	if [ "$STL_X_VERDICT" = noaddr ] && [ -n "$host" ]; then
 		for p in $ZM_ROUTE_PROBES; do
@@ -43916,12 +43919,27 @@ steer_explain() {
 		case "$where" in
 			*'"state":"x"'*) STL_X_VERDICT=exclude ;;
 			*'"state":"on"'*)
-				case "$(_st_exit)" in
-					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
-					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
-					vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
-					warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
-				esac ;;
+				# Список сработал в конкретной секции — выход берём у неё. Раньше здесь всегда
+				# брался выход основной секции, и при двух секциях карточка показывала чужой выход.
+				wsec="$(_st_where_wsec "$where")"
+				_st_sec_ok "$wsec" || wsec=""
+				fb=true
+				if [ -n "$wsec" ]; then
+					xs="$wsec"; STL_X_DEV=""; STL_X_OUT="$(_st_sec_out "$wsec")"
+					case "$(_st_sec_kind "$wsec")" in
+						vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$wsec" _st_x_node)" ;;
+						iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$wsec")" ;;
+						masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+						*) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+					esac
+				else
+					case "$(_st_exit)" in
+						masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+						iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
+						vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
+						warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+					esac
+				fi ;;
 			*) if ! grep -q '"srs":' "${STL_SPEC:-}" 2>/dev/null || command -v sing-box >/dev/null 2>&1; then STL_X_VERDICT=direct; fi ;;  # со .srs без sing-box адрес мог остаться невидимым
 		esac
 	fi
@@ -43943,9 +43961,9 @@ steer_explain() {
 			else STL_X_VERDICT=warp; STL_X_DEV=""; fi ;;
 		esac
 	fi
-	printf '{"target":"%s","verdict":"%s","out":"%s","dev":"%s","channel":"%s","addr":"%s","fake":%s,"node":"%s","probe":"%s","where":%s,"src":"%s","src_mode":"%s","src_key":"%s","src_name":"%s","src_sec":"%s","src_sec_name":"%s","sec":"%s","sec_name":"%s","sec_sub":"%s","text":"%s"}\n' \
+	printf '{"target":"%s","verdict":"%s","out":"%s","dev":"%s","channel":"%s","addr":"%s","fake":%s,"node":"%s","probe":"%s","where":%s,"src":"%s","src_mode":"%s","src_key":"%s","src_name":"%s","src_sec":"%s","src_sec_name":"%s","sec":"%s","sec_name":"%s","sec_sub":"%s","fb":%s,"text":"%s"}\n' \
 		"$(esc "$q")" "$STL_X_VERDICT" "$(esc "$STL_X_OUT")" "$(esc "$STL_X_DEV")" "$(esc "$STL_X_SET")" "$(esc "$STL_X_ADDR")" "$STL_X_FAKE" \
-		"$(esc "$node")" "$(esc "$probe")" "$where" "$(esc "$src")" "$smode" "$(esc "$skey")" "$(esc "$sname")" "$ssec" "$(esc "$([ -n "$ssec" ] && _st_sec_name "$ssec")")" "$xs" "$(esc "$([ -n "$xs" ] && _st_sec_name "$xs")")" "$(esc "$([ -n "$xs" ] && _st_sec_with "$xs" _st_sub_label)")" "$(esc_ml "$STL_X_TEXT")"
+		"$(esc "$node")" "$(esc "$probe")" "$where" "$(esc "$src")" "$smode" "$(esc "$skey")" "$(esc "$sname")" "$ssec" "$(esc "$([ -n "$ssec" ] && _st_sec_name "$ssec")")" "$xs" "$(esc "$([ -n "$xs" ] && _st_sec_name "$xs")")" "$(esc "$([ -n "$xs" ] && _st_sec_with "$xs" _st_sub_label)")" "$fb" "$(esc_ml "$STL_X_TEXT")"
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/awg.sh" << 'ZM_INSTALLER_EOF'
@@ -55242,7 +55260,8 @@ function routeCheck(o) {
 			])
 		]);
 		(v.lines || []).forEach(function(l) { if (l && l[1]) box.appendChild(E('div', { 'class': 'zm-route-line' }, [ E('span', { 'class': 'zm-route-k' }, l[0]), E('span', { 'class': 'zm-route-v' }, [].concat(l[1])) ])); });
-		if (v.note) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(v.note)));
+		var vnote = v.note || (res && res.fb ? 'Ядро steer не назвало выход — показано по правилам панели: список сработал в секции, к которой он относится.' : '');
+		if (vnote) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(vnote)));
 		if (v.rawShow && v.raw) box.appendChild(E('pre', { 'class': 'zm-route-raw' }, String(v.raw).trim()));
 		out.appendChild(box);
 	}
@@ -59288,6 +59307,7 @@ var PHASE_TEXT = {
 };
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
+var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
 var SEC_BOUND = { sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
@@ -59358,61 +59378,10 @@ function verLt(a, b) {
 return view.extend({
 	load: function() {
 		zm.injectCss();
-		return Promise.resolve(null);
-	},
-
-	renderPending: function() {
-		var self = this, tries = 0, done = false, busy = false, gen = 0, tmr = 0, cur = null;
-		function wrap(node) { return E('div', { 'class': 'zm-wrap' }, [ node ]); }
-		var shell = wrap(E('div', { 'class': 'zm-card' }, [
-			E('h3', {}, 'Steer'),
-			E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
-			E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
-		]));
-		cur = shell;
-		function put(node) {
-			if (cur && cur.parentNode) { cur.parentNode.replaceChild(node, cur); cur = node; return; }
-			if (!node.parentNode) { if (tries++ < 40) setTimeout(function() { put(node); }, 50); return; }
-			cur = node;
-		}
-		function fail(text) {
-			done = true; clearTimeout(tmr);
-			put(wrap(E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Steer'),
-				E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ text ]),
-				E('div', { 'class': 'zm-actions' }, [
-					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { done = false; busy = false; tries = 0; put(shell); go(); } }, 'Повторить')
-				])
-			])));
-		}
-		function go() {
-			if (busy) return;
-			busy = true;
-			var g = ++gen;
-			clearTimeout(tmr);
-			tmr = setTimeout(function() {
-				if (g !== gen || done) return;
-				fail('Steer не ответил за 25 секунд. Обычно это значит, что ядро Steer или rpcd заняты: идёт установка, применение правил или зависла проверка. Подождите минуту и нажмите «Повторить». Если не поможет — откройте «Система» → «Журнал» и посмотрите, что пишет steer.');
-			}, 25000);
-			zm.steerStatus().then(function(res) {
-				if (g !== gen || done) return;
-				clearTimeout(tmr);
-				var node = null, err = null;
-				try { node = self.render(res || {}); } catch (e) { err = e; node = null; }
-				if (node) { done = true; put(node); return; }
-				fail('Steer ответил, но страница не собралась' + (err && err.message ? ': ' + String(err.message).slice(0, 200) : '') + '. Нажмите «Повторить»; если ошибка повторится — сообщите эту строку разработчику.');
-			}, function(e) {
-				if (g !== gen || done) return;
-				clearTimeout(tmr);
-				fail('Роутер не отдал состояние Steer' + (e && e.message ? ' (' + String(e.message).slice(0, 200) + ')' : '') + '. Проверьте, что rpcd запущен, и нажмите «Повторить».');
-			});
-		}
-		go();
-		return shell;
+		return zm.steerStatus();
 	},
 
 	render: function(data) {
-		if (!data) return this.renderPending();
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
@@ -62438,7 +62407,7 @@ return view.extend({
 			if (r.src) lines.push([ 'Устройство', r.src_mode === 'all' ? [ E('b', {}, srcName), ssn ? ' — весь трафик через секцию ' + ssn : ' — весь трафик через Steer' ] : r.src_mode === 'byp' ? [ E('b', {}, srcName), ' — мимо Steer' ]
 				: r.src_mode === 'only' ? [ E('b', {}, srcName), hasSecs() ? ' — для него работает секция ' + (ssn || '«' + secName('main') + '»') : ' — для него работают выбранные сервисы' ] : [ srcName, ' — общие правила' ] ]);
 			if (r.probe) lines.push([ 'Проверен', [ E('b', {}, r.probe), ' — у самого ' + r.target + ' нет адреса, а правило списка действует и на поддомены' ] ]);
-			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, ' (настоящий — домена нет в списках Steer)' ] ]);
+			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, (r.where || []).some(function(x) { return x && x.state === 'on'; }) ? ' (настоящий — домен есть в списках, ядро сопоставило по IP)' : ' (настоящий — домена нет в списках Steer)' ] ]);
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
 			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
 			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
@@ -62936,7 +62905,6 @@ return view.extend({
 					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
 					else secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name);
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
-				var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
 				if (to0 && to0.iface) {
 					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
 					var pl0 = PROBE_LABELS;
