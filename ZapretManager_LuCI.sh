@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.136
+# Version: 5.137
 ZM_VERSION_EOF
 set -e
 
@@ -22468,13 +22468,32 @@ _wgr_peer_conf() {
 	printf 'Endpoint = %s:%s\nAllowedIPs = %s\nPersistentKeepalive = 25\n' "$ep" "$port" "$allowed"
 }
 
+_wgr_b64() {
+	local s=""
+	if command -v base64 >/dev/null 2>&1; then s="$(base64 "$1" 2>/dev/null | tr -d '\r\n\t ')"; fi
+	if [ -z "$s" ] && command -v openssl >/dev/null 2>&1; then
+		s="$(openssl base64 -A -in "$1" 2>/dev/null | tr -d '\r\n\t ')"
+	fi
+	printf '%s' "$s"
+}
+# Почему не получился QR-код: noqrencode — на роутере нет пакета qrencode; nobase64 —
+# нечем перевести картинку в base64 (нет ни base64, ни openssl); toolong — конфиг
+# длиннее ёмкости QR-кода (уровень L: 2953 байта); qrfail — qrencode есть, но
+# картинку не построил (обычно битая зависимость libpng).
+_wgr_qr_why() {
+	_wgr_qrbin || { echo noqrencode; return 0; }
+	command -v base64 >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 || { echo nobase64; return 0; }
+	[ "${#1}" -gt 2953 ] && { echo toolong; return 0; }
+	echo qrfail
+}
+
 _wgr_qr_uri() {
 	local f q
 	_wgr_qrbin || return 1
 	f="/tmp/zm-wgr-qr.$$.png"
 	( umask 077; printf '%s\n' "$1" | qrencode -t PNG -s 6 -m 2 -o "$f" 2>/dev/null )
 	if [ -s "$f" ]; then
-		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		q="$(_wgr_b64 "$f")"
 		rm -f "$f"
 		[ -n "$q" ] && { printf 'data:image/png;base64,%s' "$q"; return 0; }
 	fi
@@ -22482,7 +22501,7 @@ _wgr_qr_uri() {
 	f="/tmp/zm-wgr-qr.$$.svg"
 	( umask 077; printf '%s\n' "$1" | qrencode -t SVG -s 6 -m 2 -o "$f" 2>/dev/null )
 	if [ -s "$f" ]; then
-		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		q="$(_wgr_b64 "$f")"
 		rm -f "$f"
 		[ -n "$q" ] && { printf 'data:image/svg+xml;base64,%s' "$q"; return 0; }
 	fi
@@ -22614,18 +22633,19 @@ _wgr_peer_del() {
 }
 
 _wgr_peer_info() {
-	local sec="$1" cfg qr="" name ip pub
+	local sec="$1" cfg qr="" qrwhy="" name ip pub
 	case "$sec" in ''|*[!A-Za-z0-9_]*) echo '{"error":"неверный профиль"}'; return 1 ;; esac
 	[ "$(uci -q get "network.$sec")" = "wireguard_$WGR_IF" ] || { echo '{"error":"профиль не найден"}'; return 1; }
 	[ -s "$WGR_PEERS/$sec.key" ] || { echo '{"error":"на роутере не осталось ключа этого профиля — удалите устройство и добавьте заново"}'; return 1; }
 	[ -n "$(_wgr_ep)" ] || { echo '{"error":"не определён адрес подключения — укажите белый IP или домен в настройках"}'; return 1; }
 	cfg="$(_wgr_peer_conf "$sec")" || { echo '{"error":"не удалось собрать конфиг — проверьте настройки и ключ интерфейса"}'; return 1; }
 	qr="$(_wgr_qr_uri "$cfg")"
+	[ -n "$qr" ] || qrwhy="$(_wgr_qr_why "$cfg")"
 	name="$(uci -q get "network.$sec.description" 2>/dev/null | tr -d '\r\n\t')"
 	ip="$(_wgr_peer_ip "$sec")"
 	pub="$(uci -q get "network.$sec.public_key" 2>/dev/null)"
-	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s","config":"%s","qr":"%s","has_qr":%s}\n' \
-		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$(esc_ml "$cfg")" "$qr" "$([ -n "$qr" ] && echo true || echo false)"
+	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s","config":"%s","qr":"%s","has_qr":%s,"qr_why":"%s"}\n' \
+		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$(esc_ml "$cfg")" "$qr" "$([ -n "$qr" ] && echo true || echo false)" "$qrwhy"
 }
 
 _wgr_set() {
@@ -22732,7 +22752,9 @@ do_wgr_install() {
 		echo "==> Пакеты WireGuard уже установлены"
 	fi
 	if ! _wgr_qrbin; then
-		_zm_pkg_add qrencode >/dev/null 2>&1 || echo "   ! QR-коды недоступны: пакет qrencode не установился — конфиги можно копировать текстом"
+		_zm_pkg_add qrencode >/dev/null 2>&1
+		if ! _wgr_qrbin; then _zm_pkg_update >/dev/null 2>&1; _zm_pkg_add qrencode >/dev/null 2>&1; fi
+		_wgr_qrbin || echo "   ! QR-коды недоступны: пакет qrencode не установился — конфиги можно копировать текстом"
 	fi
 	if _wgr_has; then subnet="$(_wgr_addr)"; else subnet="$(_wgr_default_subnet)"; fi
 	port="$(_wgr_port)"
@@ -36241,7 +36263,7 @@ stl_apply() {
 		elif [ -z "$ZM_STL_NOV6T" ] && grep -q '"kind":"tunnel"' "$new" && printf '%s' "$err" | grep -qi 'ipv6'; then ZM_STL_NOV6T=1
 		elif [ -z "$ZM_STL_NOCTTL" ] && grep -q '"cache_ttl"' "$new" && printf '%s' "$err" | grep -q 'cache_ttl'; then ZM_STL_NOCTTL=1; fx="$fx ct"
 		elif [ -z "$ZM_STL_NODNS" ] && grep -q '"zm_tun' "$new" && printf '%s' "$err" | grep -q 'zm_tun'; then ZM_STL_NODNS=1; fx="$fx dns"
-		elif [ -z "$tqok" ] && [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new" && printf '%s' "$err" | grep -qiE 'torrent|quic'; then ZM_STL_NOTQ=1; fx="$fx tq"
+		elif [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new" && printf '%s' "$err" | grep -qiE 'torrent|quic'; then ZM_STL_NOTQ=1; fx="$fx tq"
 		elif [ -z "$ZM_STL_NOFO" ] && grep -q '"zm_fo[0-9]' "$new" && printf '%s' "$err" | grep -qE 'zm_fo|group|members|групп'; then ZM_STL_NOFO=1; fx="$fx fo"
 		elif [ -z "$again" ]; then again=1; sleep 1; err="$(_stl_check "$new")" && ck=1; continue
 		elif [ -z "$tqok" ] && [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new"; then ZM_STL_NOTQ=1; fx="$fx tq"
@@ -36895,7 +36917,7 @@ _st_masque_json() {
 	[ -n "$a6" ] && t="$t,\"address6\":$(_stl_js "$a6")"
 	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port"
 	[ -n "$sni" ] && t="$t,\"sni\":$(_stl_js "$sni")"
-	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
+	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 	printf '%s' "$t"
 }
 
@@ -58542,10 +58564,22 @@ function wgrPane() {
 		]));
 		profCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 8px' }, 'В приложении WireGuard: «+» → «Импорт из QR-кода» (телефон) или импорт файла .conf. Адрес устройства в туннеле: ' + (profile.ip || '—') + '.'));
 		var body = E('div', { 'class': 'zm-wgr-prof' });
-		if (profile.has_qr && profile.qr) {
-			body.appendChild(E('div', { 'class': 'zm-wgr-qrbox' }, [ E('img', { 'class': 'zm-wgr-qr', 'src': profile.qr, 'alt': 'QR-код конфигурации WireGuard' }) ]));
-		} else {
-			body.appendChild(E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ 'QR-код не сформирован (нужен пакет qrencode или конфиг слишком длинный) — скопируйте конфиг кнопкой ниже.' ]));
+		var qrNode = null, qrsvg = '';
+		if (zm.qrSvg) {
+			try { qrsvg = zm.qrSvg(profile.config || '', 236) || ''; } catch (e) { qrsvg = ''; }
+		}
+		if (qrsvg) {
+			qrNode = E('div', { 'class': 'zm-wgr-qrbox zm-wgr-qrsvg' });
+			qrNode.innerHTML = qrsvg;
+		} else if (profile.has_qr && profile.qr) {
+			qrNode = E('div', { 'class': 'zm-wgr-qrbox' }, [ E('img', { 'class': 'zm-wgr-qr', 'src': profile.qr, 'alt': 'QR-код конфигурации WireGuard' }) ]);
+		}
+		if (qrNode) body.appendChild(qrNode);
+		else {
+			var qrmsg = zm.qrSvg
+				? 'QR-код не сформирован: конфиг длиннее 666 байт — в такой QR-код он не помещается. Скопируйте конфиг кнопкой ниже.'
+				: 'QR-код не сформирован: страница панели устарела (в common.js нет qrSvg). Запустите скрипт заново — и QR-код появится. Конфиг можно скопировать кнопкой ниже.';
+			body.appendChild(E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ qrmsg ]));
 		}
 		var ta = E('textarea', { 'class': 'cbi-input-text zm-wgr-conf', 'readonly': '', 'rows': '11', 'spellcheck': 'false', 'aria-label': 'Конфигурация WireGuard' });
 		ta.value = profile.config || '';
@@ -58594,7 +58628,7 @@ function wgrPane() {
 			} }, 'Сохранить настройки')
 		]));
 		if (dirty) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'После сохранения уже выданные QR-коды и конфиги нужно раздать заново' + (draft.subnet !== (d.subnet || '') ? ' (при смене подсети адреса устройств перенесутся автоматически).' : '.')));
-		if (!d.qrencode) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пакет qrencode не установлен — QR-коды не показываются. Установите его: opkg install qrencode (или apk add qrencode).'));
+		if (!d.qrencode) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пакет qrencode на роутере не установлен — и не нужен: QR-код рисуется прямо в браузере.'));
 	}
 
 	function renderAll() {
@@ -72936,6 +72970,7 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-wgr-prof { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin: 6px 0 4px; }
 .zm-wgr-qrbox { padding: 10px; border-radius: 14px; background: #fff; border: 1px solid rgba(127,127,127,.25); flex: none; }
 .zm-wgr-qr { display: block; width: 236px; height: 236px; max-width: 60vw; max-height: 60vw; image-rendering: pixelated; image-rendering: crisp-edges; }
+.zm-wgr-qrsvg svg { display: block; width: 236px; height: 236px; max-width: 60vw; max-height: 60vw; }
 .zm-wgr-conf { flex: 1 1 320px; width: 100%; min-width: 0; min-height: 210px; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12.5px; line-height: 1.45; resize: vertical; box-sizing: border-box; }
 .zm-wgr-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px 16px; margin: 4px 0 10px; }
 .zm-wgr-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
