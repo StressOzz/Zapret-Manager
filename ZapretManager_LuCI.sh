@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.137
+# Version: 5.138
 ZM_VERSION_EOF
 set -e
 
@@ -7102,7 +7102,7 @@ stl_version() {
 		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
 		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
 	fi
-	steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
+	_stl_t 5 steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
 }
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
@@ -10520,7 +10520,7 @@ _zm_multi_ok() {
 	return 1
 }
 _zm_multi() {
-	local d="$JOBS_DIR/multi.$$" i=0 n line m a f sep=""
+	local d="$JOBS_DIR/multi.$$" i=0 n line m a f sep="" tmo="${ZM_MULTI_TMO:-25}"
 	mkdir -p "$d" || { echo '{"error":"нет места в /tmp"}'; return 1; }
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
@@ -10528,8 +10528,8 @@ _zm_multi() {
 		m="${line%%	*}"; a=""
 		case "$line" in *"	"*) a="${line#*	}" ;; esac
 		if _zm_multi_ok "$m" && { [ -z "$a" ] || _zm_re "$a" '^[A-Za-z0-9_.:@-]{1,64}$'; }; then
-			if [ -n "$a" ]; then ( cmd="$m"; _zm_run_cmd "$a" ) < /dev/null > "$d/$i" 2>/dev/null &
-			else ( cmd="$m"; _zm_run_cmd ) < /dev/null > "$d/$i" 2>/dev/null &
+			if [ -n "$a" ]; then ( cmd="$m"; _zm_tmo "$tmo" _zm_run_cmd "$a" ) < /dev/null > "$d/$i" 2>/dev/null &
+			else ( cmd="$m"; _zm_tmo "$tmo" _zm_run_cmd ) < /dev/null > "$d/$i" 2>/dev/null &
 			fi
 		else
 			: > "$d/$i"
@@ -59362,21 +59362,52 @@ return view.extend({
 	},
 
 	renderPending: function() {
-		var self = this, tries = 0;
-		var shell = E('div', { 'class': 'zm-wrap' }, [
-			E('div', { 'class': 'zm-card' }, [
-				E('h3', {}, 'Steer'),
-				E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
-				E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
-			])
-		]);
-		function swap(res) {
-			if (!shell.parentNode) { if (tries++ < 40) setTimeout(function() { swap(res); }, 50); return; }
-			var node = null;
-			try { node = self.render(res || {}); } catch (e) { node = null; }
-			if (node) shell.parentNode.replaceChild(node, shell);
+		var self = this, tries = 0, done = false, busy = false, gen = 0, tmr = 0, cur = null;
+		function wrap(node) { return E('div', { 'class': 'zm-wrap' }, [ node ]); }
+		var shell = wrap(E('div', { 'class': 'zm-card' }, [
+			E('h3', {}, 'Steer'),
+			E('div', { 'class': 'zm-chk-bar' }, [ E('i', {}) ]),
+			E('p', { 'class': 'zm-hint' }, 'Читаю состояние Steer…')
+		]));
+		cur = shell;
+		function put(node) {
+			if (cur && cur.parentNode) { cur.parentNode.replaceChild(node, cur); cur = node; return; }
+			if (!node.parentNode) { if (tries++ < 40) setTimeout(function() { put(node); }, 50); return; }
+			cur = node;
 		}
-		zm.steerStatus().catch(function() { return {}; }).then(swap);
+		function fail(text) {
+			done = true; clearTimeout(tmr);
+			put(wrap(E('div', { 'class': 'zm-card' }, [
+				E('h3', {}, 'Steer'),
+				E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ text ]),
+				E('div', { 'class': 'zm-actions' }, [
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { done = false; busy = false; tries = 0; put(shell); go(); } }, 'Повторить')
+				])
+			])));
+		}
+		function go() {
+			if (busy) return;
+			busy = true;
+			var g = ++gen;
+			clearTimeout(tmr);
+			tmr = setTimeout(function() {
+				if (g !== gen || done) return;
+				fail('Steer не ответил за 25 секунд. Обычно это значит, что ядро Steer или rpcd заняты: идёт установка, применение правил или зависла проверка. Подождите минуту и нажмите «Повторить». Если не поможет — откройте «Система» → «Журнал» и посмотрите, что пишет steer.');
+			}, 25000);
+			zm.steerStatus().then(function(res) {
+				if (g !== gen || done) return;
+				clearTimeout(tmr);
+				var node = null, err = null;
+				try { node = self.render(res || {}); } catch (e) { err = e; node = null; }
+				if (node) { done = true; put(node); return; }
+				fail('Steer ответил, но страница не собралась' + (err && err.message ? ': ' + String(err.message).slice(0, 200) : '') + '. Нажмите «Повторить»; если ошибка повторится — сообщите эту строку разработчику.');
+			}, function(e) {
+				if (g !== gen || done) return;
+				clearTimeout(tmr);
+				fail('Роутер не отдал состояние Steer' + (e && e.message ? ' (' + String(e.message).slice(0, 200) + ')' : '') + '. Проверьте, что rpcd запущен, и нажмите «Повторить».');
+			});
+		}
+		go();
 		return shell;
 	},
 
