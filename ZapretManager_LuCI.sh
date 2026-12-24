@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.125
+# Version: 5.135
 ZM_VERSION_EOF
 set -e
 
@@ -256,6 +256,29 @@ ZAPRET_VER="72.20260307"
 JOBS_DIR="/tmp/zapret-manager-luci"
 ZM_STATE_DIR="/opt/zapret-manager-luci/state"
 CRON_FILE="/etc/crontabs/root"
+_zm_lock_dir() { [ -d /var/run ] && [ -w /var/run ] && echo /var/run || echo /tmp; }
+_zm_cron_add() {
+	# flock на время записи: cron и мы пишем в /etc/crontabs/root одновременно
+	local lk; lk="$(_zm_lock_dir)/zm-cron.lock"
+	if : >> "$lk" 2>/dev/null; then
+		( command -v flock >/dev/null 2>&1 && flock -x 9
+		  [ -s "$CRON_FILE" ] && [ -n "$(tail -c1 "$CRON_FILE" 2>/dev/null)" ] && echo >> "$CRON_FILE"
+		  printf '%s\n' "$1" >> "$CRON_FILE" ) 9>"$lk" 2>/dev/null
+	else
+		# lock-файл не открылся — пишем без блокировки, как раньше
+		[ -s "$CRON_FILE" ] && [ -n "$(tail -c1 "$CRON_FILE" 2>/dev/null)" ] && echo >> "$CRON_FILE"
+		printf '%s\n' "$1" >> "$CRON_FILE"
+	fi
+}
+_zm_fw_reload() {
+	local lk; lk="$(_zm_lock_dir)/zm-fw.lock"
+	if : >> "$lk" 2>/dev/null; then
+		( command -v flock >/dev/null 2>&1 && flock -x 8
+		  /etc/init.d/firewall reload ) 8>"$lk" 2>/dev/null
+	else
+		/etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+}
 ZM_EV_FILE="$ZM_STATE_DIR/events.log"
 ZM_EV_MAX=300
 ZM_OOM_FILE="$ZM_STATE_DIR/oom.last"
@@ -1045,7 +1068,7 @@ monitor_snapshot() {
 	if [ -n "$4" ]; then printf ',"zram":[%s,%s,%s,%s]' "$1" "$2" "$3" "$4"; else printf ',"zram":null'; fi
 	printf ',"fan":%s' "${fan:-null}"
 	printf ',"freq":%s,"leases":%s,"temps":[%s],"htop":{"inst":%s,"ttyd":%s,"open":%s},%s}\n' \
-		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null)" "$(_mon_temps)" \
+		"$((t / 1000))" "$(grep -c . /tmp/dhcp.leases 2>/dev/null | grep . || echo 0)" "$(_mon_temps)" \
 		"$([ -x /usr/bin/htop ] && echo true || echo false)" "$([ -x /usr/bin/ttyd ] && echo true || echo false)" \
 		"$([ -s "$JOBS_DIR/htop.pid" ] && kill -0 "$(cat "$JOBS_DIR/htop.pid" 2>/dev/null)" 2>/dev/null && echo true || echo false)" "$(_mon_static)"
 }
@@ -1163,6 +1186,8 @@ fs2_check() { _zmE zapret fs2 && fs2_check "$@"; }
 fs2_ulist() { _zmE zapret fs2 && fs2_ulist "$@"; }
 ws_toggle() { _zmE zapret fs2 && ws_toggle "$@"; }
 z2_blob_set() { _zmL zapret && z2_blob_set "$@"; }
+_z2_masque_on() { _zmL zapret 2>/dev/null && _z2_masque_on "$@"; }
+_z2_masque_only_on() { _zmL zapret 2>/dev/null && _z2_masque_only_on "$@"; }
 do_str_refresh() { _zmL zapret && do_str_refresh "$@"; }
 str_refresh() { _zmL zapret && str_refresh "$@"; }
 _v_ok() { _zmL zapret && _v_ok "$@"; }
@@ -1350,6 +1375,7 @@ doh_failover_set() { _zmL doh && doh_failover_set "$@"; }
 _doh_own_title() { _zmL doh && _doh_own_title "$@"; }
 _fk_dns_migrate() { _zmL forkozz && _fk_dns_migrate "$@"; }
 _hosts_geo_migrate() { _zmL zapret && _hosts_geo_migrate "$@"; }
+_hosts_ai_migrate() { _zmL zapret && _hosts_ai_migrate "$@"; }
 dns_presets_migrate() { _zmL doh && dns_presets_migrate "$@"; }
 _doh_legacy_fix() { _zmL doh && _doh_legacy_fix "$@"; }
 doh_own_set() { _zmL doh && doh_own_set "$@"; }
@@ -1431,6 +1457,13 @@ do_steer_warp_fix() { _zmL steer1 && do_steer_warp_fix "$@"; }
 _st_wfix_set() { _zmL steer1 && _st_wfix_set "$@"; }
 _st_wfix_cron() { _zmL steer1 && _st_wfix_cron "$@"; }
 _st_wfix_tick() { _zmL steer1 && _st_wfix_tick "$@"; }
+_st_mqfix_set() { _zmL steer1 && _st_mqfix_set "$@"; }
+_st_mqfix_tick() { _zmL steer1 && _st_mqfix_tick "$@"; }
+_st_mqfix_refresh() { _zmL steer1 && _st_mqfix_refresh "$@"; }
+do_steer_mqfix() { _zmL steer1 && do_steer_mqfix "$@"; }
+_st_mq_cron_set() { _zmL steer1 && _st_mq_cron_set "$@"; }
+_st_mq_cron_tick() { _zmL steer1 && _st_mq_cron_tick "$@"; }
+_st_mq_cron_refresh() { _zmL steer1 && _st_mq_cron_refresh "$@"; }
 _st_spec_quick() { _zmL steer1 && _st_spec_quick "$@"; }
 _st_spec_quick_warp() { _zmL steer1 && _st_spec_quick_warp "$@"; }
 do_steer_dnsopt() { _zmL steer1 && do_steer_dnsopt "$@"; }
@@ -1460,6 +1493,11 @@ _st_node_failover() { _zmL steer2 && _st_node_failover "$@"; }
 _st_vpn_watch() { _zmL steer2 && _st_vpn_watch "$@"; }
 do_steer_sub_remove() { _zmL steer2 && do_steer_sub_remove "$@"; }
 steer_sub_action() { _zmL steer2 && steer_sub_action "$@"; }
+stl_masque_action() { _zmL steer1 && stl_masque_action "$@"; }
+_stl_hist_json() { _zmL steer1 && _stl_hist_json "$@"; }
+_stl_hist_restore() { _zmL steer1 && _stl_hist_restore "$@"; }
+_st_masque_on() { _zmL steer1 && _st_masque_on "$@"; }
+_st_masque_zone() { _zmL steer1 && _st_masque_zone "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 do_steer_engine_ver() { _zmL steer2 && do_steer_engine_ver "$@"; }
@@ -1519,6 +1557,8 @@ do_tsc_install() { _zmL remote && do_tsc_install "$@"; }
 do_tsc_update() { _zmL remote && do_tsc_update "$@"; }
 do_tsc_remove() { _zmL remote && do_tsc_remove "$@"; }
 tsc_action() { _zmL remote && tsc_action "$@"; }
+wgr_status() { _zmL remote && wgr_status "$@"; }
+wgr_action() { _zmL remote && wgr_action "$@"; }
 _mon_htop_close() { _zmL monitor && _mon_htop_close "$@"; }
 do_htop_install() { _zmL monitor && do_htop_install "$@"; }
 do_htop_remove() { _zmL monitor && do_htop_remove "$@"; }
@@ -1660,6 +1700,10 @@ _zm_arch_accept() {
 ZM_NL='
 '
 _zm_re() { case "$1" in *"$ZM_NL"*) return 1 ;; esac; printf '%s\n' "$1" | grep -qE -- "$2"; }
+
+# Текст из буфера, Блокнота или Telegram: снимаем BOM и \r.
+# Иначе проверки вида «есть секция [Interface]?» не срабатывают — BOM ломает начало строки.
+_zm_paste_norm() { printf '%s' "$1" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//"; }
 
 ZM_TMO=""
 _zm_tmo_ok() {
@@ -1979,8 +2023,11 @@ _zm_cron_drop() {
 	local pat="$1" what="$2"
 	grep -qiE "$pat" "$CRON_FILE" 2>/dev/null || return 0
 	echo "   → Убираем задания $what из расписания (cron)"
-	grep -viE "$pat" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null
-	if [ $? -le 1 ] && [ -f "$CRON_FILE.zm" ]; then cat "$CRON_FILE.zm" > "$CRON_FILE"; fi
+	(
+		command -v flock >/dev/null 2>&1 && flock -x 9
+		grep -viE "$pat" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null
+		if [ $? -le 1 ] && [ -f "$CRON_FILE.zm" ]; then cat "$CRON_FILE.zm" > "$CRON_FILE"; fi
+	) 9>/var/run/zm-cron.lock 2>/dev/null
 	rm -f "$CRON_FILE.zm"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	echo "   ✓ Расписание очищено"
@@ -2576,7 +2623,7 @@ _zp_rsp_sync() {
 
 _strat_label() {
 	local s g
-	s=$(_nfq_names | sed 's/^#[[:space:]]*//; s/[[:space:]]*$//; /^udp443$/d; /^DoH$/d; /^gvideo[0-9][0-9]*$/d; /^[Nn][Oo][Cc][Hh][Aa][Nn][Gg][Ee]$/d' | tr '\n' ' ' | sed 's/ $//')
+	s=$(_nfq_names | sed 's/^#[[:space:]]*//; s/[[:space:]]*$//; /^udp443$/d; /^DoH$/d; /^MASQUE$/d; /^gvideo[0-9][0-9]*$/d; /^[Nn][Oo][Cc][Hh][Aa][Nn][Gg][Ee]$/d' | awk '!s[$0]++ { printf "%s%s", (n++ ? " " : ""), $0 }')
 	_yv_ipid_on && s="$(printf '%s' "$s" | sed -E 's/(^| )(Yv[0-9]+)( |$)/\1\2z\3/')"
 	_udp443_on && s="${s:+$s }QUIC"
 	_zo_doh_on && s="${s:+$s }DoH"
@@ -2585,6 +2632,7 @@ _strat_label() {
 	{ _zc_has || [ -s "$ZC_FILE" ]; } && s="${s:+$s }Custom"
 	[ -z "$s" ] && _nfq_opt_body | grep -q -- '^[[:space:]]*--' && s="своя"
 	_zo_wss_on && s="${s:+$s }wssize"
+	_zo_masque_on && s="${s:+$s }MASQUE"
 	printf '%s' "$s"
 }
 
@@ -2749,7 +2797,7 @@ status() {
 		fi
 	fi
 
-	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv=""
+	local zs_yv=false zs_qy=false zs_ex=false zs_rk=false zs_rko=false zs_rkf=false zs_ws=false zs_ul=false zs_ulo=false zs_ip=false zs_yt=false zs_zd=false zs_zdon=false zs_s2=false zs_pd=false zs_pw="" zs_hz=false zs_hzu=false zs_gv="" zs_mq=false zs_mqo=false z2m=false z2mo=false
 	[ -f /opt/zapret-manager-luci/yv_off ] && zs_yv=true
 	local zs_mo=false zs_mf=""
 	if [ -f "$MAIN_OFF_FLAG" ]; then
@@ -2768,6 +2816,8 @@ status() {
 		_zo_rkn_on && zs_rko=true
 		{ _zo_rkn_fits || _zo_rkn_on; } && zs_rkf=true
 		_zo_wss_on && zs_ws=true
+		_zo_masque_on && zs_mq=true
+		_zo_masque_only_on && zs_mqo=true
 		_zo_user_on && zs_ulo=true
 		_yv_ipid_on && zs_ip=true
 		[ "${ZM_YS%% *}" -gt 0 ] 2>/dev/null && zs_yt=true
@@ -2775,7 +2825,11 @@ status() {
 		_zl_used exclude && zs_hzu=true
 		zs_gv="$(_zo_gv_cur)"
 	fi
-	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s}\n' \
+	if [ -f "$Z2_CONF" ]; then
+		_z2_masque_on && z2m=true
+		_z2_masque_only_on && z2mo=true
+	fi
+	printf '{"pkg":"%s","zapret":"%s","zapret_running":%s,"zapret_version":"%s","zapret2":"%s","zapret2_running":%s,"strategy":"%s","flowseal":"%s","yv_off":%s,"quic_yt":%s,"expert":%s,"rkn":%s,"rkn_on":%s,"rkn_fits":%s,"rkn_count":%s,"rkn_src":"%s","wssize":%s,"ulist":%s,"ulist_on":%s,"ulist_count":%s,"testing":%s,"test_now":"%s","ipid":%s,"ipid_want":"%s","gv":"%s","gv_want":"%s","gv_list":"%s","yt_tcp":%s,"z2_luci":"%s","zdoh":%s,"zdoh_on":%s,"zdoh_doms":"%s","zdoh_own":%s,"s2":%s,"pending":%s,"pending_was":"%s","hdrezka":%s,"hdrezka_used":%s,"main_off":%s,"main_fam":"%s","vpnskip":%s,"vpnskip_ifs":"%s","zapret_boot":%s,"zapret2_boot":%s,"zapret2_ver":"%s","zapret2_latest":"%s","zapret2_upd":%s,"zmasque":%s,"zmasqueonly":%s,"z2masque":%s,"z2masqueonly":%s}\n' \
 		"$PKG" "$zr" "$zr_running" "$(esc "$zr_ver")" "$zr2" "$zr2_running" "$(esc "$strat")" "$(esc "$fs_marker")" \
 		"$zs_yv" "$zs_qy" "$zs_ex" "$zs_rk" "$zs_rko" "$zs_rkf" \
 		"$(_zo_rkn_count)" "$(_zo_rkn_src)" \
@@ -2784,7 +2838,7 @@ status() {
 		"$zs_yt" "$(esc "$zr2_luci")" "$zs_zd" "$zs_zdon" "$(esc "$zdd")" "$zdo" "$zs_s2" "$zs_pd" "$zs_pw" "$zs_hz" "$zs_hzu" "$zs_mo" "$zs_mf" \
 		"$(_zm_zskip_on && echo true || echo false)" "$(_zm_zskip_on && [ -f "$ZSKIP_NFT" ] && sed -n 's/^.*oifname "\([^"]*\)".*$/\1/p' "$ZSKIP_NFT" | tr '\n' ' ' | sed 's/ $//')" \
 		"$(_zm_boot zapret && echo true || echo false)" "$(_zm_boot zapret2 && echo true || echo false)" \
-		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)"
+		"$(esc "$(_z2_inst_ver)")" "$(esc "$(_z2_latest_cache)")" "$(_z2_upd_avail && echo true || echo false)" "$zs_mq" "$zs_mqo" "$z2m" "$z2mo"
 }
 _zm_boot() {
 	local f
@@ -2957,7 +3011,7 @@ _nfq_has_prof() { [ -s "$ZC_FILE" ] || _nfq_opt_body | sed '1d;$d' | grep -q '^-
 DISCORD_RX='^--filter-l7=discord,stun$|^--filter-udp=19294-19344,50000-50100$|^--filter-tcp=2053,2083,2087,2096,8443$|^--hostlist-domains=discord[.]media$|^#[ \t]*Dv[0-9]+$'
 
 YV_RX='^#[ \t]*Yv[0-9]+$|^--hostlist=/opt/zapret/ipset/zapret-hosts-google[.]txt$'
-NFQ_MARK_RX='^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$|gvideo[0-9]+[ \t]*$)'
+NFQ_MARK_RX='^[ \t]*#[ \t]*((Yv|Dv|Gv)[0-9]|udp443[ \t]*$|DoH[ \t]*$|MASQUE[ \t]*$|gvideo[0-9]+[ \t]*$)'
 UDP443_MARK_RX='^[ \t]*#[ \t]*udp443[ \t]*$'
 
 _nfq_drop_profiles() {
@@ -2987,6 +3041,10 @@ _nfq_drop_profiles_raw() {
 			if (drop && KP != "") {
 				for (i = 1; i <= np; i++) if (pc[i] ~ KP) drop = 0
 				for (i = 1; i <= n; i++) if (b[i] ~ KP) drop = 0
+			}
+			if (drop && RX !~ /MASQUE/) {
+				for (i = 1; i <= np; i++) if (pc[i] ~ /^#[ \t]*MASQUE[ \t]*$/ || pc[i] ~ /^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$/ || pc[i] ~ /^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$/) drop = 0
+				for (i = 1; i <= n; i++) if (b[i] ~ /^#[ \t]*MASQUE[ \t]*$/ || b[i] ~ /^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$/ || b[i] ~ /^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$/) drop = 0
 			}
 			if (drop) removed = 1
 			else if (real > 0) {
@@ -3120,7 +3178,24 @@ _zc_drop() {
 _nfq_names() {
 	_nfq_opt_body | awk -v S="$ZC_START_RX" -v E="$ZC_END_RX" 'tolower($0) ~ S { c = 1; next } c { if (tolower($0) ~ E) c = 0; next } /^#/ { print }'
 }
-_udp443_on() { case "$ZM_UDP" in 1) return 0 ;; 0) return 1 ;; esac; _nfq_opt_body | grep -qx -- '--filter-udp=443'; }
+# «блок QUIC для YouTube» — отдельный профиль UDP 443 без метки MASQUE.
+# У блока MASQUE свой UDP-профиль на 443 (и альтернативных портах), его считать нельзя.
+_udp443_on() {
+	case "$ZM_UDP" in 1) return 0 ;; 0) return 1 ;; esac
+	[ -n "${ZO_MASQUE_MK:-}" ] || ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
+	[ -n "${ZO_MASQUE_API:-}" ] || ZO_MASQUE_API='^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$'
+	[ -n "${ZO_MASQUE_MQ:-}" ] || ZO_MASQUE_MQ='^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$'
+	_nfq_opt_body | awk -v MK="$ZO_MASQUE_MK" -v API="$ZO_MASQUE_API" -v MQ="$ZO_MASQUE_MQ" '
+		function flush() { if (udp && !mq) hit = 1; udp = 0; mq = 0 }
+		$0 ~ MK || $0 ~ API || $0 ~ MQ { mq = 1 }
+		/^[ \t]*--filter-udp=/ {
+			v = $0; sub(/^[ \t]*--filter-udp=/, "", v); sub(/[ \t\r]+$/, "", v)
+			n = split(v, t, ",")
+			for (i = 1; i <= n; i++) if (t[i] == "443") udp = 1
+		}
+		$0 == "--new" { flush() }
+		END { flush(); exit !hit }'
+}
 
 youtube_quic_set() {
 	local mode="$1"
@@ -3163,7 +3238,7 @@ _ts_parts() {
 		$0 == pu || $0 == pt || /^--filter-(udp|tcp)=80,88,444-65535$/ { gm = 1 }
 		END { flush(); n = split("основная YouTube Discord игры", O, " "); for (i = 1; i <= n; i++) if (O[i] in seen) print O[i] }'
 }
-_ts_yv_text() { [ -s "$(_yv_file)" ] && awk -v n="#$1" '$0 == n { f = 1; next } /^#Yv[0-9]/ { f = 0 } f' "$(_yv_file)"; }
+_ts_yv_text() { local _yf; _yf="$(_yv_file)"; [ -s "$_yf" ] && awk -v n="#$1" '$0 == n { f = 1; next } /^#Yv[0-9]/ { f = 0 } f' "$_yf"; }
 
 _flowseal_file() { echo "$JOBS_DIR/flowseal_strategies.txt"; }
 
@@ -3385,54 +3460,32 @@ _hosts_block() {
 		librusec) printf '%s\n' \
 			"#lib.rus.ec" \
 			"185.39.18.98 lib.rus.ec www.lib.rus.ec" ;;
-		ai_openai) printf '%s\n' \
-			"#OpenAI" \
-			"45.155.204.190 chatgpt.com ab.chatgpt.com auth.openai.com auth0.openai.com platform.openai.com cdn.oaistatic.com" \
-			"45.155.204.190 tcr9i.chat.openai.com webrtc.chatgpt.com android.chat.openai.com api.openai.com operator.chatgpt.com" \
-			"45.155.204.190 sora.chatgpt.com sora.com videos.openai.com ios.chat.openai.com cdn.auth0.com files.oaiusercontent.com" ;;
-		ai_claude) printf '%s\n' \
-			"#Claude" \
-			"45.155.204.190 claude.ai console.anthropic.com api.anthropic.com" ;;
-		ai_gemini) printf '%s\n' \
-			"#Gemini" \
-			"45.155.204.190 gemini.google.com" ;;
-		ai_aistudio) printf '%s\n' \
-			"#AIStudio" \
-			"45.155.204.190 aistudio.google.com generativelanguage.googleapis.com aitestkitchen.withgoogle.com aisandbox-pa.googleapis.com" \
-			"45.155.204.190 webchannel-alkalimakersuite-pa.clients6.google.com alkalimakersuite-pa.clients6.google.com assistant-s3-pa.googleapis.com" \
-			"45.155.204.190 proactivebackend-pa.googleapis.com robinfrontend-pa.googleapis.com o.pki.goog labs.google labs.google.com notebooklm.google" \
-			"45.155.204.190 notebooklm.google.com jules.google.com stitch.withgoogle.com" ;;
-		ai_grok) printf '%s\n' \
-			"#Grok" \
-			"45.155.204.190 grok.com accounts.x.ai assets.grok.com" ;;
-		ai_copilot) printf '%s\n' \
-			"#Microsoft" \
-			"45.155.204.190 copilot.microsoft.com sydney.bing.com edgeservices.bing.com rewards.bing.com" \
-			"45.155.204.190 xsts.auth.xboxlive.com xgpuwebf2p.gssv-play-prod.xboxlive.com xgpuweb.gssv-play-prod.xboxlive.com" \
-			"45.155.204.190 xboxdesignlab.xbox.com" ;;
-		ai_deepl) printf '%s\n' \
-			"#DeepL" \
-			"45.155.204.190 deepl.com www.deepl.com www2.deepl.com login-wall.deepl.com w.deepl.com dict.deepl.com ita-free.www.deepl.com" \
-			"45.155.204.190 write-free.www.deepl.com experimentation.deepl.com experimentation-grpc.deepl.com ita-free.app.deepl.com" \
-			"45.155.204.190 ott.deepl.com api-free.deepl.com backend.deepl.com clearance.deepl.com errortracking.deepl.com" \
-			"45.155.204.190 oneshot-free.www.deepl.com checkout.www.deepl.com gtm.deepl.com auth.deepl.com shield.deepl.com" ;;
-		ai_elevenlabs) printf '%s\n' \
-			"#ElevenLabs" \
-			"45.155.204.190 elevenlabs.io api.us.elevenlabs.io elevenreader.io api.elevenlabs.io help.elevenlabs.io" ;;
-		ai_windsurf) printf '%s\n' \
-			"#Windsurf" \
-			"45.155.204.190 windsurf.com codeium.com server.codeium.com web-backend.codeium.com marketplace.windsurf.com" \
-			"45.155.204.190 unleash.codeium.com inference.codeium.com windsurf-stable.codeium.com" \
-			"144.31.14.104 windsurf-telemetry.codeium.com" ;;
-		ai_trae) printf '%s\n' \
-			"#Trae.ai" \
-			"45.155.204.190 trae-api-sg.mchost.guru api.trae.ai api-sg-central.trae.ai api16-normal-alisg.mchost.guru" ;;
-		ai_manus) printf '%s\n' \
-			"#Manus" \
-			"45.155.204.190 manus.im api.manus.im" ;;
-		ai_notion) printf '%s\n' \
-			"#Notion" \
-			"45.155.204.190 www.notion.so calendar.notion.so" ;;
+		discord) printf '%s\n' \
+			"#Discord" \
+			"162.159.138.232 discord.com" \
+			"162.159.137.232 discord.com" \
+			"162.159.128.233 discord.com" \
+			"162.159.135.232 discord.com" \
+			"162.159.138.232 updates.discord.com" \
+			"162.159.137.232 updates.discord.com" \
+			"162.159.128.233 updates.discord.com" \
+			"162.159.135.232 updates.discord.com" \
+			"162.159.138.232 media.discordapp.net" \
+			"162.159.137.232 media.discordapp.net" \
+			"162.159.128.233 media.discordapp.net" \
+			"162.159.135.232 media.discordapp.net" \
+			"162.159.138.232 images-ext-1.discordapp.net" \
+			"162.159.137.232 images-ext-1.discordapp.net" \
+			"162.159.128.233 images-ext-1.discordapp.net" \
+			"162.159.135.232 images-ext-1.discordapp.net" \
+			"162.159.138.232 images-ext-2.discordapp.net" \
+			"162.159.137.232 images-ext-2.discordapp.net" \
+			"162.159.128.233 images-ext-2.discordapp.net" \
+			"162.159.135.232 images-ext-2.discordapp.net" \
+			"162.159.138.232 cdn.discordapp.com" \
+			"162.159.137.232 cdn.discordapp.com" \
+			"162.159.128.233 cdn.discordapp.com" \
+			"162.159.135.232 cdn.discordapp.com" ;;
 		twitch) printf '%s\n' \
 			"#Twitch" \
 			"45.155.204.190 usher.ttvnw.net gql.twitch.tv" ;;
@@ -3529,6 +3582,60 @@ _hosts_block() {
 	esac
 }
 
+_hosts_legacy_ai() {
+	case "$1" in
+		ai_openai) printf '%s\n' \
+			"#OpenAI" \
+			"45.155.204.190 chatgpt.com ab.chatgpt.com auth.openai.com auth0.openai.com platform.openai.com cdn.oaistatic.com" \
+			"45.155.204.190 tcr9i.chat.openai.com webrtc.chatgpt.com android.chat.openai.com api.openai.com operator.chatgpt.com" \
+			"45.155.204.190 sora.chatgpt.com sora.com videos.openai.com ios.chat.openai.com cdn.auth0.com files.oaiusercontent.com" ;;
+		ai_claude) printf '%s\n' \
+			"#Claude" \
+			"45.155.204.190 claude.ai console.anthropic.com api.anthropic.com" ;;
+		ai_gemini) printf '%s\n' \
+			"#Gemini" \
+			"45.155.204.190 gemini.google.com" ;;
+		ai_aistudio) printf '%s\n' \
+			"#AIStudio" \
+			"45.155.204.190 aistudio.google.com generativelanguage.googleapis.com aitestkitchen.withgoogle.com aisandbox-pa.googleapis.com" \
+			"45.155.204.190 webchannel-alkalimakersuite-pa.clients6.google.com alkalimakersuite-pa.clients6.google.com assistant-s3-pa.googleapis.com" \
+			"45.155.204.190 proactivebackend-pa.googleapis.com robinfrontend-pa.googleapis.com o.pki.goog labs.google labs.google.com notebooklm.google" \
+			"45.155.204.190 notebooklm.google.com jules.google.com stitch.withgoogle.com" ;;
+		ai_grok) printf '%s\n' \
+			"#Grok" \
+			"45.155.204.190 grok.com accounts.x.ai assets.grok.com" ;;
+		ai_copilot) printf '%s\n' \
+			"#Microsoft" \
+			"45.155.204.190 copilot.microsoft.com sydney.bing.com edgeservices.bing.com rewards.bing.com" \
+			"45.155.204.190 xsts.auth.xboxlive.com xgpuwebf2p.gssv-play-prod.xboxlive.com xgpuweb.gssv-play-prod.xboxlive.com" \
+			"45.155.204.190 xboxdesignlab.xbox.com" ;;
+		ai_deepl) printf '%s\n' \
+			"#DeepL" \
+			"45.155.204.190 deepl.com www.deepl.com www2.deepl.com login-wall.deepl.com w.deepl.com dict.deepl.com ita-free.www.deepl.com" \
+			"45.155.204.190 write-free.www.deepl.com experimentation.deepl.com experimentation-grpc.deepl.com ita-free.app.deepl.com" \
+			"45.155.204.190 ott.deepl.com api-free.deepl.com backend.deepl.com clearance.deepl.com errortracking.deepl.com" \
+			"45.155.204.190 oneshot-free.www.deepl.com checkout.www.deepl.com gtm.deepl.com auth.deepl.com shield.deepl.com" ;;
+		ai_elevenlabs) printf '%s\n' \
+			"#ElevenLabs" \
+			"45.155.204.190 elevenlabs.io api.us.elevenlabs.io elevenreader.io api.elevenlabs.io help.elevenlabs.io" ;;
+		ai_windsurf) printf '%s\n' \
+			"#Windsurf" \
+			"45.155.204.190 windsurf.com codeium.com server.codeium.com web-backend.codeium.com marketplace.windsurf.com" \
+			"45.155.204.190 unleash.codeium.com inference.codeium.com windsurf-stable.codeium.com" \
+			"144.31.14.104 windsurf-telemetry.codeium.com" ;;
+		ai_trae) printf '%s\n' \
+			"#Trae.ai" \
+			"45.155.204.190 trae-api-sg.mchost.guru api.trae.ai api-sg-central.trae.ai api16-normal-alisg.mchost.guru" ;;
+		ai_manus) printf '%s\n' \
+			"#Manus" \
+			"45.155.204.190 manus.im api.manus.im" ;;
+		ai_notion) printf '%s\n' \
+			"#Notion" \
+			"45.155.204.190 www.notion.so calendar.notion.so" ;;
+		*) return 1 ;;
+	esac
+}
+
 _hosts_drop_lines() {
 	local tmp="$HOSTS_FILE.zmtmp" list="$HOSTS_FILE.zmdrop"
 	cat > "$list"
@@ -3538,7 +3645,7 @@ _hosts_drop_lines() {
 	rm -f "$tmp" "$list"
 }
 
-HOSTS_BLOCKS="nalog ntc instagram librusec ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics ytpicsplus githubraw github tapeop finland"
+HOSTS_BLOCKS="nalog ntc instagram librusec discord twitch telegram spotify spotifyext rutor rutracker scell roblox ytpics ytpicsplus githubraw github tapeop finland"
 _hosts_src() {
 	if grep -q '^### dns.malw.link: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then echo malw
 	elif grep -q '^### geohide.ru: hosts file' "${1:-$HOSTS_FILE}" 2>/dev/null; then
@@ -3898,7 +4005,7 @@ _ft_steer_sync() {
 	fi
 	_fw4_offload_set "$want" keep || return 0
 	logger -t zapret-manager "Flow Offloading: соединения Steer $([ "$want" = 1 ] && echo "исключены из выгрузки потоков" || echo "снова выгружаются")"
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -4139,7 +4246,7 @@ ZM_AC_LAST="$ZM_STATE_DIR/autoclean.last"
 ZM_AC_TAG="# zm-autoclean"
 ZM_AC_CMD="/opt/zapret-manager-luci/backend.sh zm_cleanup auto >/dev/null 2>&1"
 _zm_ac_hours() { case "$(cat "$ZM_AC_FILE" 2>/dev/null)" in 3) echo 3 ;; 6) echo 6 ;; 12) echo 12 ;; 24) echo 24 ;; *) echo 0 ;; esac; }
-_zm_ac_spec() { case "$(_zm_ac_hours)" in 3|6|12) echo "41 */$(_zm_ac_hours) * * *" ;; 24) echo "41 4 * * *" ;; esac; }
+_zm_ac_spec() { local _h; _h="$(_zm_ac_hours)"; case "$_h" in 3|6|12) echo "41 */$_h * * *" ;; 24) echo "41 4 * * *" ;; esac; }
 _zm_ghp_warn() {
 	local f=0
 	_zm_ghp_load
@@ -4156,7 +4263,7 @@ BK_KEEPD="/lib/upgrade/keep.d/zapret-manager"
 BK_AUTO_OFF="$BK_DIR/auto.off"
 BK_AUTO_N=5
 BK_KEEPD_KB=8192
-BK_ORDER="zapret zapret2 bytetube awg steer forkozz mixomo tgproxy stgws tailscale terminal htop doh adblock dnsnet hosts"
+BK_ORDER="zapret zapret2 bytetube awg steer forkozz mixomo tgproxy stgws tailscale podkoplite terminal htop doh adblock dnsnet hosts"
 BK_NET="network firewall dhcp"
 BK_UP="$JOBS_DIR/bk.upload"
 BK_RUN="$JOBS_DIR/bk"
@@ -4279,7 +4386,7 @@ _zs2_sync() {
 }
 _zs2_opt_check() {
 	local t="$1" bad
-	[ -n "$(printf '%s' "$t" | tr -d '[:space:]')" ] || { echo "стратегия пустая"; return 1; }
+	[ -n "$(printf '%s' "$t" | tr -d ' \t\r\n')" ] || { echo "стратегия пустая"; return 1; }
 	[ "$(printf '%s' "$t" | wc -c)" -le 32768 ] || { echo "стратегия слишком большая — не больше 32 КБ"; return 1; }
 	case "$t" in *"'"*) echo "одинарные кавычки ' в стратегии нельзя — они ломают запуск Zapret"; return 1 ;; esac
 	case "$t" in *'"'*|*'`'*|*'$'*|*'\'*) echo 'символы " ` $ \ в стратегии нельзя'; return 1 ;; esac
@@ -4388,7 +4495,7 @@ _zs2_build() {
 	rm -f "$D/w" "$D/w2" "$D/w3"
 }
 
-ZS2_XKEYS="doh rkn ul wss quic ipid xt"
+ZS2_XKEYS="doh rkn ul wss quic ipid xt masque"
 _zs2_tx() {
 	local f="$1" t
 	shift
@@ -4461,6 +4568,27 @@ _zs2_x() {
 			_zs2_tx "$f" _zs2_doh_conf "$v" || return 1
 			_zs2_kset "$D" dohd "$v" ;;
 		off) _zs2_tx "$f" _zo_doh_cut || return 1 ;;
+	esac
+	case "$(_zs2_kv "$D" masque)" in
+		on)
+			grep -qx '#MASQUE' "$f" || {
+				# блок MASQUE — всегда в самое начало стратегии секции, перед её профилями
+				{ printf '%s\n' '#MASQUE' \
+					"--filter-tcp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
+					'--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com' \
+					'--payload=tls_client_hello' \
+					'--blob=mq_stun:@/opt/zapret/files/fake/stun.bin' \
+					'--lua-desync=fake:blob=mq_stun:badsum:tcp_ack=-66000:repeats=8' \
+					'--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=mq_stun' \
+					'--new' \
+					"--filter-udp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
+					'--hostlist-domains=consumer-masque.cloudflareclient.com' \
+					'--ipset-ip=162.159.198.1,162.159.198.2' \
+					'--payload=quic_initial' \
+					'--blob=mq_quic:@/opt/zapret/files/fake/quic_initial_www_google_com.bin' \
+					'--lua-desync=fake:blob=mq_quic:repeats=8' \
+					'--new'; cat "$f"; } > "$f.n" && mv -f "$f.n" "$f"
+			} ;;
 	esac
 	return 0
 }
@@ -4805,10 +4933,16 @@ tg_status() {
 		rs_shost="$2"; rs_sport="$3"
 		case "$rs_shost" in 127.*|::1|localhost) ;; *) rs_slan=true ;; esac
 	fi
+	local rs_vpn=false rs_vpn_mark="" rs_vpn_ok=false
+	if [ "$rs" = installed ] && [ "$rs_uci" != true ]; then
+		_tg_args_mark_has "$(_tg_args_of rust)" && rs_vpn=true
+		rs_vpn_mark="$(_tg_vpn_mark 2>/dev/null)"
+		[ -n "$rs_vpn_mark" ] && _tg_rs_vpn_ok "$rs_ver" && rs_vpn_ok=true
+	fi
 	tx_nft="$(command -v nft >/dev/null 2>&1 && echo true || echo false)"
 	tx_land="$(set -- $(_zm_lan_devs); echo "$1")"
 	mt_l="$(_tg_latest mt)"; mt_l="$(_tg_mt_show "$(_tg_mt_base "${mt_l%% *}")" "${mt_l##* }")"; go_l="$(_ver_norm "$(_tg_latest go)")"; rs_l="$(_ver_norm "$(_tg_latest rs)")"
-	printf '{"mtproto":"%s","mtproto_running":%s,"mtproto_version":"%s","mtproto_latest":"%s","mtproto_newer":%s,"socks5":"%s","socks5_running":%s,"socks5_version":"%s","socks5_latest":"%s","socks5_newer":%s,"rust":"%s","rust_running":%s,"rust_version":"%s","rust_latest":"%s","rust_newer":%s,"rust_uci":%s,"rust_enabled":%s,"rust_port":"%s","rust_host":"%s","lan_ip":"%s","secret_mtproto":"%s","secret_rust":"%s","mtproto_port":"%s","mtproto_host":"%s","link_mtproto":"%s","socks5_port":"%s","rust_key":"%s","socks5_args":"%s","rust_args":"%s","args_def":{"socks5":"%s","rust":"%s"},"rust_socks":{"ok":%s,"on":%s,"host":"%s","port":"%s","lan":%s},"auto":%s,"ext":%s,"nft":%s,"lan_dev":"%s"}\n' \
+	printf '{"mtproto":"%s","mtproto_running":%s,"mtproto_version":"%s","mtproto_latest":"%s","mtproto_newer":%s,"socks5":"%s","socks5_running":%s,"socks5_version":"%s","socks5_latest":"%s","socks5_newer":%s,"rust":"%s","rust_running":%s,"rust_version":"%s","rust_latest":"%s","rust_newer":%s,"rust_uci":%s,"rust_enabled":%s,"rust_port":"%s","rust_host":"%s","lan_ip":"%s","secret_mtproto":"%s","secret_rust":"%s","mtproto_port":"%s","mtproto_host":"%s","link_mtproto":"%s","socks5_port":"%s","rust_key":"%s","socks5_args":"%s","rust_args":"%s","args_def":{"socks5":"%s","rust":"%s"},"rust_socks":{"ok":%s,"on":%s,"host":"%s","port":"%s","lan":%s},"auto":%s,"ext":%s,"nft":%s,"lan_dev":"%s","rust_vpn":%s,"rust_vpn_mark":"%s","rust_vpn_ok":%s}\n' \
 		"$mt" "$mt_running" "$(esc "$mt_ver")" "$(esc "$mt_l")" "$(_tg_newer "$mt_ver" "$mt_l" && echo true || echo false)" \
 		"$go" "$go_running" "$(esc "$go_ver")" "$(esc "$go_l")" "$(_tg_newer "$go_ver" "$go_l" && echo true || echo false)" \
 		"$rs" "$rs_running" "$(esc "$rs_ver")" "$(esc "$rs_l")" "$(_tg_newer "$rs_ver" "$rs_l" && echo true || echo false)" \
@@ -4817,7 +4951,8 @@ tg_status() {
 		"$(esc "$mt_port")" "$(esc "$mt_host")" "$(esc "$mt_link")" "$(esc "$go_port")" "$(_tg_rs_uci || esc "$(_tg_rs_init_secret)")" \
 		"$(esc "$(_tg_args_of socks5)")" "$(_tg_rs_uci || esc "$(_tg_args_of rust)")" "$(esc "$TG_ARGS_DEF_GO")" "$(esc "$TG_ARGS_DEF_RS")" \
 		"$rs_sok" "$rs_son" "$(esc "$rs_shost")" "$(esc "$rs_sport")" "$rs_slan" \
-		"$(_tg_auto_json)" "$(_tg_ext_json)" "$tx_nft" "$(esc "$tx_land")"
+		"$(_tg_auto_json)" "$(_tg_ext_json)" "$tx_nft" "$(esc "$tx_land")" \
+		"$rs_vpn" "$(esc "$rs_vpn_mark")" "$rs_vpn_ok"
 }
 
 TG_CONF_MT="/etc/tg-ws-proxy/config.conf"
@@ -4879,6 +5014,7 @@ TG_ARGS_DEF_RS="--default-domains --cf-balance --cf-priority --cf-disable-tls"
 TG_ARGS_OLD_RS="--default-domains --cf-balance --cf-priority"
 TG_RS_TLSOFF_MIN="2.4.2"
 TG_RS_TX_MIN="2.8.0"
+TG_RS_VPN_MIN="2.9.0"
 _tg_args_of() {
 	local init
 	init="$(_tg_auto_init "$1")" || return 0
@@ -4895,6 +5031,78 @@ _tg_args_of() {
 			}
 			print o
 		}' "$init"
+}
+
+_tg_args_mark_of() {
+	printf '%s\n' "$1" | tr ' ' '\n' | awk 'p { print; exit } $0 == "--outbound-mark" { p = 1; next } $0 ~ /^--outbound-mark=/ { sub(/^--outbound-mark=/, ""); print; exit }'
+}
+
+_tg_args_mark_has() {
+	[ -n "$(_tg_args_mark_of "$1")" ]
+}
+
+_tg_args_mark_strip() {
+	local out="" t skip=0
+	set -f
+	for t in $1; do
+		if [ "$skip" = 1 ]; then skip=0; continue; fi
+		case "$t" in
+			--outbound-mark) skip=1; continue ;;
+			--outbound-mark=*) continue ;;
+		esac
+		out="${out:+$out }$t"
+	done
+	set +f
+	printf '%s' "$out"
+}
+
+# Метка выхода VPN Steer (zm_vpn): из реестра ядра, иначе из ip rule по таблице,
+# которая маршрутизирует трафик в туннель.
+_tg_vpn_mark() {
+	local m="" t
+	if [ -s "$STL_STATE/registry" ]; then
+		m="$(awk '$1 == "zm_vpn" { print $2; exit }' "$STL_STATE/registry" 2>/dev/null)"
+		[ -n "$m" ] || m="$(awk '$1 ~ /^zm_vpn[2-9]$/ { print $2; exit }' "$STL_STATE/registry" 2>/dev/null)"
+	fi
+	if [ -z "$m" ]; then
+		for t in $(ip -4 rule show 2>/dev/null | sed -n 's/.*fwmark 0x[0-9a-fA-F]\{1,8\}\/0xff00000 lookup \([0-9][0-9]*\).*/\1/p' | awk '!s[$0]++'); do
+			ip -4 route show table "$t" 2>/dev/null | grep -qE 'dev zm_vpn[0-9]?( |$)' || continue
+			m="$(ip -4 rule show 2>/dev/null | sed -n "s/.*fwmark 0x\([0-9a-fA-F]\{1,8\}\)\/0xff00000 lookup $t\( \|$\).*/\1/p" | head -n1)"
+			[ -n "$m" ] && break
+		done
+	fi
+	[ -n "$m" ] || return 1
+	m="${m#0x}"; m="${m#0X}"
+	case "$m" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+	printf '0x%08x' "$((0x$m))"
+}
+
+_tg_rs_vpn_ok() {
+	local v
+	v="$(_ver_norm "${1:-$(cat "$TG_VER_RS_FILE" 2>/dev/null)}")"
+	[ -n "$v" ] && { ! _st_ver_lt "$v" "$TG_RS_VPN_MIN"; return; }
+	[ -x "$TG_BIN_RS" ] && "$TG_BIN_RS" --help 2>/dev/null | grep -q -- '--outbound-mark'
+}
+
+tg_vpn_set() {
+	local mode="$1" cur mark args v
+	case "$mode" in on|off) ;; *) echo '{"error":"допустимо: on или off"}'; return 1 ;; esac
+	[ -f "$TG_INIT_RS" ] || { echo '{"error":"Rust-прокси не установлен"}'; return 1; }
+	_tg_rs_uci && { echo '{"error":"Rust установлен пакетом luci-app-tg-ws-proxy-rs — параметры меняются в его настройках"}'; return 1; }
+	_tg_auto_busy rust && { echo '{"error":"Идёт установка или удаление Rust — дождитесь окончания"}'; return 1; }
+	cur="$(_tg_args_of rust)"
+	args="$(_tg_args_mark_strip "$cur")"
+	if [ "$mode" = on ]; then
+		mark="$(_tg_vpn_mark)" || { echo '{"error":"Выход VPN в Steer не найден — включите VPN в Steer и проверьте, что туннель поднят"}'; return 1; }
+		v="$(_ver_norm "$(cat "$TG_VER_RS_FILE" 2>/dev/null)")"
+		[ -n "$v" ] || v="$(_ver_norm "$("$TG_BIN_RS" --version 2>/dev/null | awk '{ print $2 }')")"
+		if [ -n "$v" ] && _st_ver_lt "$v" "$TG_RS_VPN_MIN"; then
+			printf '{"error":"%s"}\n' "$(esc "Нужен tg-ws-proxy-rs $TG_RS_VPN_MIN или новее — сейчас $v. Обновите прокси.")"; return 1
+		fi
+		args="${args:+$args }--outbound-mark $mark"
+	fi
+	[ "$args" = "$cur" ] && { printf '{"ok":true,"same":true}\n'; return 0; }
+	tg_args_set rust "$args"
 }
 
 TG_EXT_FILE="$ZM_STATE_DIR/tg.ext"
@@ -5071,6 +5279,147 @@ _zo_user_on() { [ -f "$ZO_USER_FLAG" ] && ! _zo_rkn_on && ! _zo_rkn_fits && _nfq
 _zo_user_count() { sed 's/#.*//' "$ZO_USER_FILE" 2>/dev/null | awk 'NF { n++ } END { print n + 0 }'; }
 
 _zo_wss_on() { _nfq_opt_body | grep -qxF -- "$ZO_WSS"; }
+ZO_MASQUE_FLAG="$ZM_STATE_DIR/zapret_masque"
+ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
+ZO_MASQUE_API='^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$'
+ZO_MASQUE_MQ='^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$'
+# Порты, на которых Cloudflare принимает MASQUE: 443 и альтернативные (как в usque/warpscout).
+# Они же должны стоять в NFQWS_PORTS_TCP/NFQWS_PORTS_UDP — nfqws смотрит только на эти списки.
+ZO_MASQUE_PORTS="443,500,1701,4500,4443,8443,8095"
+# шаблоны профилей MASQUE: пометка #MASQUE и TCP-профиль ключей api.cloudflareclient.com
+_zo_masque_rx() {
+	[ -n "${ZO_MASQUE_MK:-}" ] || ZO_MASQUE_MK='^#[ \t]*MASQUE[ \t]*$'
+	[ -n "${ZO_MASQUE_API:-}" ] || ZO_MASQUE_API='^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$'
+	[ -n "${ZO_MASQUE_MQ:-}" ] || ZO_MASQUE_MQ='^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$'
+	return 0
+}
+_zo_masque_on() { _zo_masque_rx; _nfq_opt_body | awk -v MK="$ZO_MASQUE_MK" -v API="$ZO_MASQUE_API" -v MQ="$ZO_MASQUE_MQ" '$0 ~ MK || $0 ~ API || $0 ~ MQ { f = 1 } END { exit !f }'; }
+_zo_masque_rx_all() { _zo_masque_rx; printf '%s|%s|%s' "$ZO_MASQUE_MK" "$ZO_MASQUE_API" "$ZO_MASQUE_MQ"; }
+# профили MASQUE: #MASQUE одной строкой в начале, TCP на портах MASQUE (ключи), --new,
+# UDP на тех же портах (туннель)
+_zo_masque_body() {
+	printf '%s\n' \
+		'#MASQUE' \
+		"--filter-tcp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
+		'--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com' \
+		'--dpi-desync=fake,multisplit' \
+		'--dpi-desync-split-seqovl=654' \
+		'--dpi-desync-split-pos=1' \
+		'--dpi-desync-fooling=badseq,badsum' \
+		'--dpi-desync-repeats=8' \
+		'--dpi-desync-split-seqovl-pattern=/opt/zapret/files/fake/stun.bin' \
+		'--dpi-desync-fake-tls=/opt/zapret/files/fake/stun.bin' \
+		'--dpi-desync-badseq-increment=0' \
+		'--new' \
+		"--filter-udp=${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" \
+		'--hostlist-domains=consumer-masque.cloudflareclient.com' \
+		'--ipset-ip=162.159.198.1,162.159.198.2' \
+		'--dpi-desync=fake' \
+		'--dpi-desync-repeats=8' \
+		'--dpi-desync-fake-quic=/opt/zapret/files/fake/quic_initial_www_google_com.bin'
+}
+# $1=prepend (в самое начало NFQWS_OPT, перед стратегией) | only (заменить всё содержимое NFQWS_OPT)
+_zo_masque_put() {
+	local f="$CONF.zmq" b="$CONF.zmqb" zl="" only="" pre=""
+	grep -q "^[[:space:]]*option NFQWS_OPT '[[:space:]]*$" "$CONF" 2>/dev/null || return 1
+	grep -q "^[[:space:]]*'[[:space:]]*$" "$CONF" 2>/dev/null || return 1
+	case "$1" in only) only=1 ;; *) pre=1 ;; esac
+	if [ -n "$only" ]; then
+		[ -s "$ZC_FILE" ] || ! _zc_has || { _zc_lift; zl=1; }
+	fi
+	_zo_masque_body > "$b" || { rm -f "$b"; return 1; }
+	awk -v B="$b" -v ONLY="$only" -v PRE="$pre" '
+		/^[[:space:]]*option NFQWS_OPT \047[[:space:]]*$/ {
+			print; inb = 1; have = 0
+			if (PRE != "") {
+				while ((getline l < B) > 0) print l
+				close(B)
+				if (ONLY == "") print "--new"
+			}
+			next
+		}
+		inb && /^[[:space:]]*\047[[:space:]]*$/ {
+			if (ONLY == "" && PRE == "" && have) print "--new"
+			if (PRE == "") { while ((getline l < B) > 0) print l; close(B) }
+			print
+			inb = 0
+			next
+		}
+		inb && $0 !~ /^[[:space:]]*$/ && $0 != "--new" { have = 1 }
+		inb { if (ONLY != "") next }
+		{ print }' "$CONF" > "$f" || { rm -f "$f" "$b"; [ -n "$zl" ] && _zc_drop; return 1; }
+	[ -s "$f" ] && cat "$f" > "$CONF"
+	rm -f "$f" "$b"
+	_zc_norm
+	[ -n "$zl" ] && _zc_drop
+	[ -n "$only" ] || return 0
+	_zo_masque_only_on
+}
+# порты MASQUE должны быть в NFQWS_PORTS_TCP/NFQWS_PORTS_UDP, иначе nfqws их не увидит
+_zo_masque_ports_add() {
+	[ -f "$CONF" ] || return 0
+	_add_ports_if_missing NFQWS_PORTS_UDP "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+	_add_ports_if_missing NFQWS_PORTS_TCP "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+	return 0
+}
+# убрать из NFQWS_PORTS_* порты MASQUE, которые больше не нужны ни одному профилю стратегии
+_zo_masque_ports_del() {
+	local p usedt usedu
+	[ -f "$CONF" ] || return 0
+	usedt=" $( ( ZM_NFQ_BODY=""; _nfq_opt_body ) | sed -n 's/^[[:space:]]*--filter-tcp=//p' | tr '\n,' '  ' ) "
+	usedu=" $( ( ZM_NFQ_BODY=""; _nfq_opt_body ) | sed -n 's/^[[:space:]]*--filter-udp=//p' | tr '\n,' '  ' ) "
+	for p in $(echo "${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}" | tr ',' ' '); do
+		# 443 — штатный порт zapret, его не трогаем; остальные убираем, если стратегия их не использует
+		[ "$p" = 443 ] && continue
+		case "$usedu" in *" $p "*) ;; *) _remove_ports_if_present NFQWS_PORTS_UDP "$p" ;; esac
+		case "$usedt" in *" $p "*) ;; *) _remove_ports_if_present NFQWS_PORTS_TCP "$p" ;; esac
+	done
+	return 0
+}
+_zo_masque_add() {
+	if _zo_masque_on; then
+		_zo_masque_ports_add
+		return 0
+	fi
+	_zo_masque_put prepend
+	_zo_masque_ports_add
+	_zo_masque_on
+}
+# в NFQWS_OPT остались только профили MASQUE
+_zo_masque_only_on() {
+	_zo_masque_rx
+	_zo_masque_on || return 1
+	_nfq_opt_body | awk -v MK="$ZO_MASQUE_MK" -v API="$ZO_MASQUE_API" -v MQ="$ZO_MASQUE_MQ" '
+		function flush(   i, mq, real) {
+			mq = 0; real = 0
+			for (i = 1; i <= n; i++) {
+				if (b[i] ~ MK || b[i] ~ API || b[i] ~ MQ) mq = 1
+				if (b[i] !~ /^[ \t]*#/ && b[i] !~ /^[ \t]*$/ && b[i] != "--new") real++
+			}
+			if (real > 0 && !mq) other = 1
+			n = 0
+		}
+		/^[ \t]*option NFQWS_OPT \047[ \t]*$/ { next }
+		/^[ \t]*\047[ \t]*$/ { flush(); next }
+		$0 == "--new" { flush(); next }
+		{ b[++n] = $0 }
+		END { flush(); exit (other ? 1 : 0) }'
+}
+# оставить в стратегии только MASQUE: всё остальное содержимое NFQWS_OPT стирается
+_zo_masque_only() {
+	_zo_masque_put only || return 1
+	# довески, которые возвращают свои блоки при каждом перезапуске (_zo_gv_sync, _zo_doh_sync),
+	# выключаем вместе с их блоками — иначе gVideo/DoH приезжают обратно сразу после применения
+	rm -f "$ZO_GV_FLAG" "$ZO_DOH_FLAG"
+	return 0
+}
+_zo_masque_del() {
+	_zo_masque_rx
+	_zo_masque_on || return 0
+	_nfq_drop_profiles "$(_zo_masque_rx_all)"
+	case $? in 0|3) _zo_masque_ports_del; return 0 ;; esac
+	return 1
+}
 
 ZO_DOH_FLAG="$ZM_STATE_DIR/zapret_doh"
 ZO_DOH_DEF="cloudflare-dns.com,dns.google,dns.comss.one,dns.quad9.net"
@@ -5548,7 +5897,7 @@ _mt_installed_ver() {
 	fi
 	printf '%s' "$v" | sed -E 's/-r?1$//; s/-r?([0-9]+)$/-rev\1/'
 }
-_tgws_latest() { curl -fsSL --connect-timeout 4 --max-time 6 "$TGWS_VERSION_URL" 2>/dev/null | tr -d '[:space:]' | grep -E '^[vV]?[0-9]+(\.[0-9]+)+$'; }
+_tgws_latest() { curl -fsSL --connect-timeout 4 --max-time 6 "$TGWS_VERSION_URL" 2>/dev/null | tr -d ' \t\r\n' | grep -E '^[vV]?[0-9]+(\.[0-9]+)+$'; }
 
 mixomo_status() {
 	local mihomo="not_installed" mihomo_running="false" mihomo_ver="" mihomo_latest=""
@@ -5821,6 +6170,8 @@ health() {
 					_st_vpn_dev >/dev/null && { _st_vpn_live; [ $? -ne 1 ] && sr=1; }
 				elif [ "$(_st_exit)" = iface ]; then
 					_zm_tun_up "$(_st_main_iface)" && sr=1
+				elif [ "$(_st_exit)" = masque ]; then
+					stl_state masque >/dev/null 2>&1 && sr=1
 				else
 					for w in $(awk '{print $1}' /etc/zm-steer/warp.up 2>/dev/null) zmwarp; do
 						[ -d "/sys/class/net/$w" ] && { sr=1; break; }
@@ -5983,7 +6334,7 @@ do_bytetube_uninstall() {
 		/etc/bytetube /lib/upgrade/keep.d/bytetube || rc=1
 	_zm_cron_drop 'bytetube' "ByeTube"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
 	/etc/init.d/rpcd reload >/dev/null 2>&1
 	[ "$ZM_NO_AFTER" = 1 ] && return "$rc"
@@ -6534,8 +6885,8 @@ ST_CAT_URL="$ST_DIR/catalog.url"
 ST_CAT_OFF="$ST_DIR/catalog.off"
 ST_TCH_SVC="$ST_DIR/tachyon.svc"
 ST_TCH_DIRECT="$ST_DIR/tachyon.direct"
-ST_TCH_PLUS="$ST_DIR/tachyon.plus"
 ST_TCH_IDX="$ST_DIR/tachyon.idx"
+ST_TCH_ALL="$ST_DIR/tachyon.all"
 ST_TCH_META="$ST_DIR/tachyon.meta"
 ST_TCH_OFF="$ST_DIR/tachyon.off"
 ST_TCH_ON="$ST_DIR/tachyon.on"
@@ -6626,12 +6977,49 @@ STL_NET1_SO="${STL_NET1_SO:-/usr/lib/libs2p-net.so.1}"
 _stl_net1_in_core() { [ -e "$STL_NET1_SO" ]; }
 STL_LIB_VER="2.2.0"
 STL_MODS="vless hysteria2 proxy xsteer obfs tgws warpbox awg net1"
+# Плагины, которые ядро 2.8 больше не собирает и не выпускает (warpbox, obfs, tgws, recheck).
+# В STL_MODS они остаются: на ядрах 2.1–2.7 они ещё есть, и панель должна их видеть.
+STL_MODS_GONE="obfs tgws warpbox recheck"
 STL_REL_URLS="${STL_REL_URLS:-https://raw.githubusercontent.com/splify2/releases/main/version.json https://cdn.jsdelivr.net/gh/splify2/releases@main/version.json https://splify2.github.io/releases/version.json}"
-STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@}"
+STL_PKG_URLS="${STL_PKG_URLS:-https://github.com/splify2/releases/releases/download/steer-v@V@ https://github.com/splify2/steer/releases/download/v@V@ https://gitlab.com/xyzmean/steer/-/raw/dist}"
 STL_WARP_OUT="zm_warp"
 STL_VPN_OUT="zm_vpn"
 STL_VPN_DEV="zm_vpn"
 STL_VPN_PFX="zmv"
+# MASQUE: WARP через HTTP/3 (CONNECT-IP). Выход kind: tunnel, protocol: masque
+# плагина proxy — без подписки и узлов: ключи P-256 и адреса туннеля лежат в выходе.
+STL_MASQUE_OUT="zm_masque"
+STL_MASQUE_API="https://api.cloudflareclient.com/v0a4471/reg"
+STL_MASQUE_CFV="a-6.35-4471"
+STL_MASQUE_SRV="162.159.198.1"
+STL_MASQUE_SNI="google.com"
+STL_MASQUE_PORT=443
+ST_MASQUE_DIR="$ST_DIR/masque"
+ST_MASQUE_CRED="$ST_MASQUE_DIR/creds"
+ST_MASQUE_ON="$ST_MASQUE_DIR/on"
+# Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
+# там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
+ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
+# Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать»): отдельная cron-строка со своим тегом.
+ST_MQ_CRON_TAG="# zm-masque"
+ST_MQ_CRON_CMD="/opt/zapret-manager-luci/backend.sh steer_action masque_cron x >/dev/null 2>&1"
+ST_MQ_CRON_KEEP="$ST_MASQUE_DIR/recreate"
+# Сторож MASQUE: раз в 10 минут проверяет связь через туннель и, если её нет, пересоздаёт ключи (как кнопка «Пересоздать»).
+ST_MQFIX="$ST_DIR/mqfix"
+ST_MQFIX_STATE="$ST_DIR/mqfix.state"
+ST_MQFIX_LOG="$ST_DIR/mqfix.log"
+ST_MQFIX_TAG="# zm-mqfix"
+ST_MQFIX_CMD="/opt/zapret-manager-luci/backend.sh steer_action mqfix_tick x >/dev/null 2>&1"
+ST_MQFIX_TRIES=3
+ST_MQFIX_ACT=600
+# Порты, которые Cloudflare слушает для MASQUE. 443 провайдеры режут чаще всего (QUIC), 500/1701/4500 — запасные.
+STL_MASQUE_PORTS="443 500 1701 4500 4443 8443 8095"
+# Устройство туннеля MASQUE создаёт ядро steer, а не netifd: имя = имя выхода (zm_masque).
+# В firewall его добавляем списком device в свою зону (как туннели VPN), с masq=1: у вида masque
+# нет умения self-nat (см. caps), без маскарадинга ответы из туннеля не вернутся — ядро steer
+# так и пишет в проверке: «zm_masque вне зоны фаервола — фаервол отбросит ответы».
+ST_MASQUE_DEV="$STL_MASQUE_OUT"
+ST_MASQUE_ZONE="$STL_MASQUE_OUT"
 ST_SEC=""
 
 _st_onfail() { [ "$(cat /etc/zm-steer/onfail 2>/dev/null)" = drop ] && echo drop || echo direct; }
@@ -6652,7 +7040,39 @@ _stl_tq() {
 }
 _st_cttl() { local v; v="$(cat /etc/zm-steer/dns.ttlmin 2>/dev/null)"; case "$v" in 300|900|3600) echo "$v" ;; *) echo 0 ;; esac; }
 _stl_t() { _zm_tmo "$@"; }
-_stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
+# steer ctl --socket <команда> — быстрый путь через сокет демона (как в SteerUI);
+# без сокета (или если ответ не разобрался) — обычный CLI.
+_stl_ctl() {
+	local t="$1"; shift
+	if [ -S "$STL_SOCK" ]; then _stl_t "$t" steer ctl --socket "$STL_SOCK" "$@"; return $?; fi
+	_stl_t "$t" steer "$@"
+}
+_stl_json_ok() {
+	# Ответ ctl --socket принимаем, только если в нём есть ожидаемые поля.
+	case "$1" in
+		status) case "$2" in *'"outputs"'*) return 0 ;; esac; return 1 ;;
+		diag) case "$2" in *'"checks"'*) return 0 ;; esac; return 1 ;;
+		*) return 0 ;;
+	esac
+}
+_stl_ctl_json() {
+	local t="$1" o; shift
+	o="$(_stl_ctl "$t" "$@" 2>/dev/null)"
+	case "$o" in '{'*) _stl_json_ok "$1" "$o" && { printf '%s' "$o"; return 0; } ;; esac
+	o="$(_stl_t "$t" steer "$@" 2>/dev/null)"
+	case "$o" in '{'*) printf '%s' "$o"; return 0 ;; esac
+	return 1
+}
+_stl_steer_explain() {
+	# explain через сокет: берём ответ, только если он похож на разбор (есть «-> »), иначе CLI.
+	local t="$1" o; shift
+	if [ -S "$STL_SOCK" ] && [ "$#" -eq 1 ]; then
+		o="$(_stl_t "$t" steer ctl --socket "$STL_SOCK" explain "$1" 2>&1)"
+		case "$o" in *' -> '*) printf '%s\n' "$o"; return 0 ;; esac
+	fi
+	_stl_t "$t" steer explain "$@"
+}
+_stl_out() { case "$1" in vpn) echo "$STL_VPN_OUT" ;; masque) echo "$STL_MASQUE_OUT" ;; iface) echo "zm_if${ST_SEC#s}" ;; *) echo "$STL_WARP_OUT" ;; esac; }
 _stl_ver_norm() {
 	printf '%s' "$1" | awk '{
 		v = $0
@@ -6674,7 +7094,16 @@ _stl_ver_ok() {
 }
 
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
-stl_version() { steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'; }
+stl_version() {
+	local o v=""
+	if [ -S "$STL_SOCK" ]; then
+		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
+		case "$o" in '{'*) v="$(printf '%s' "$o" | jsonfilter -e '@.core' 2>/dev/null)" ;; esac
+		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
+		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
+	fi
+	steer --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }'
+}
 stl_v2() { _stl_ver_ok "$(stl_version)"; }
 _stl_mod_x() {
 	local d="$STL_PLUG/$1" b
@@ -6721,6 +7150,7 @@ _stl_off_load() {
 
 _stl_mod_on() {
 	_stl_mod_x "$1" || return 1
+	[ "$1" = "$STL_LIB_MODS" ] && _stl_net1_in_core && return 0
 	_stl_off_load
 	case "$_STL_OFF" in *" $1 "*) return 1 ;; esac
 	return 0
@@ -6753,7 +7183,7 @@ stl_busy_by() {
 	for b in podkop; do [ -e "${i%/*}/$b" ] && by="${by:+$by, }$b"; done
 	echo "${by:-steer-box-connector}"
 }
-_stl_mods_present() { local m; for m in $STL_MODS; do _stl_mod_x "$m" && printf '%s ' "$m"; done; }
+_stl_mods_present() { local m; for m in $STL_MODS; do [ "$m" = "$STL_LIB_MODS" ] && _stl_net1_in_core && continue; _stl_mod_x "$m" && printf '%s ' "$m"; done; }
 
 _stl_rel() {
 	local f="$STL_TMP/version.json" u
@@ -6864,7 +7294,7 @@ stl_state() {
 	STL_UP=false; STL_FAILED=false; STL_DEV=""; STL_PSTATE=""; STL_PNODE=""; STL_PTOTAL=""; STL_NODE=""; STL_NWHY=""
 	STL_KIND=""; STL_SEL=""; STL_PROTO=""; STL_PIDX=""
 	stl_present || return 1
-	if [ -n "$ZM_STL_CACHE" ] && [ -n "$STL_ST_J" ]; then j="$STL_ST_J"; else j="$(_stl_t 10 steer status 2>/dev/null)"; fi
+	if [ -n "$ZM_STL_CACHE" ] && [ -n "$STL_ST_J" ]; then j="$STL_ST_J"; else j="$(_stl_ctl_json 10 status)"; fi
 	case "$j" in '{'*) ;; *) return 1 ;; esac
 	eval "$(printf '%s' "$j" | jsonfilter -e "STL_KIND=@.outputs.$o.kind" -e "STL_SEL=@.outputs.$o.group.selected" \
 		-e "STL_UP=@.outputs.$o.up" -e "STL_FAILED=@.outputs.$o.failed" -e "STL_DEV=@.outputs.$o.device" \
@@ -6895,7 +7325,7 @@ stl_state() {
 
 stl_diag() {
 	local d
-	d="$(_stl_t 30 steer diag 2>/dev/null | tr '\n' ' ')"
+	d="$(_stl_ctl_json 30 diag | tr '\n' ' ')"
 	case "$d" in '{'*'}'*) printf '%s' "$d" ;; *) echo null ;; esac
 }
 _stl_diag_tsv() {
@@ -7006,11 +7436,11 @@ _st_diag_hjson() {
 _stl_explain_run() {
 	local t="" x="$STL_ETC/.zm-explain.$$.json"
 	if [ -s "$STL_SPEC" ] && grep -q '"scope":"device"' "$STL_SPEC" 2>/dev/null; then
-		sed 's/"scope":"device"/"scope":"device","enabled":false/g' "$STL_SPEC" > "$x" 2>/dev/null && t="$(_stl_t 20 steer explain --spec "$x" "$1" 2>&1)"
+		sed 's/"scope":"device"/"scope":"device","enabled":false/g' "$STL_SPEC" > "$x" 2>/dev/null && t="$(_stl_t 30 steer explain --spec "$x" "$1" 2>&1)"
 		rm -f "$x"
 		case "$t" in *' -> '*) printf '%s\n' "$t"; return 0 ;; esac
 	fi
-	_stl_t 20 steer explain "$1" 2>&1
+	_stl_steer_explain 30 "$1"
 }
 
 stl_explain() {
@@ -7025,7 +7455,7 @@ stl_explain() {
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
 		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
 		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^ ]*\).*/\1/p')"
-		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
+		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
 			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
 			*) STL_X_VERDICT=other ;; esac
 		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -q -- '-> direct' && STL_X_VERDICT=direct
@@ -7088,6 +7518,32 @@ stl_probe() {
 }
 
 _st_phase() { printf '%s\n' "$1" > "$ST_PHASE_FILE"; }
+_fw_commit() {
+	# Как steer-ui-fw-zone: чужие незакоммиченные правки firewall в свой коммит не забираем.
+	# Наши секции — с префиксом zm (zmwarp, zmsec_*, zmlan_*, zmvpn, zm_tg_*, zmawg_*) и анонимные,
+	# которые создаём сами (uci add); чужими считаем именованные секции не из zm.
+	local ch s foreign="" ours="" anon=""
+	ch="$(uci -q changes firewall 2>/dev/null)"
+	[ -n "$ch" ] || return 0
+	for s in $(printf '%s\n' "$ch" | sed -n 's/^firewall\.\([^.=+]*\)[.=+].*/\1/p' | sort -u); do
+		case "$s" in
+			zm*) ours="$ours $s" ;;
+			@*) anon="$anon $s" ;;
+			*) foreign="$foreign $s" ;;
+		esac
+	done
+	if [ -z "$foreign" ]; then
+		uci -q commit firewall
+		return 0
+	fi
+	for s in $ours; do uci -q commit "firewall.$s"; done
+	for s in $anon; do uci -q commit "firewall.$s" 2>/dev/null; done
+	if [ -z "${ZM_FW_FOREIGN:-}" ]; then
+		ZM_FW_FOREIGN=1
+		_rb_warn "В firewall есть чужие незакоммиченные правки (${foreign# }) — их не трогаем, сохранили только правила Zapret Manager"
+	fi
+	return 0
+}
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
 _st_running() { _job_alive steer; }
@@ -7159,9 +7615,20 @@ do_steer_devs() {
 
 [ -d "$ST_RUN" ] || mkdir -p "$ST_RUN" 2>/dev/null
 
+_st_steerui() {
+	# Панель SteerUI (luci-app-steer) — тоже менеджер ядра steer: её takeover.uc перехватывает
+	# управление у Zapret Manager (переносит наш spec.json в свой формат и сносит splify2).
+	[ -d /etc/steer-ui ] && return 0
+	[ -x /usr/libexec/steer-ui-fw-zone ] && return 0
+	_pkg_is_installed luci-app-steer && return 0
+	command -v ubus >/dev/null 2>&1 && ubus list 2>/dev/null | grep -qx 'steer-ui' && return 0
+	return 1
+}
+
 _st_blocker() {
 	local b
 	if _pkg_is_installed podkop-exp; then echo podkoplite; return; fi
+	if _st_steerui; then echo luci-app-steer; return; fi
 	if _st_splify2 && [ "$(stl_spec_whose)" != zm ]; then echo splify2; return; fi
 	if b="$(stl_busy_by)"; then echo "Ядро steer ведёт $b — Zapret Manager его не трогает."; return; fi
 	if _st_spec_foreign; then echo steer; return; fi
@@ -7378,8 +7845,8 @@ _st_warp_zone() {
 	if [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = "zone" ] && [ "$(uci -q get "firewall.$ST_WARP_ZONE.network")" != "$want" ]; then
 		uci -q delete "firewall.$ST_WARP_ZONE.network"
 		for i in $want; do uci add_list "firewall.$ST_WARP_ZONE.network=$i"; done
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	if [ "$(uci -q get "firewall.$ST_WARP_ZONE")" != "zone" ]; then
 		uci set "firewall.$ST_WARP_ZONE=zone"
@@ -7393,11 +7860,12 @@ _st_warp_zone() {
 		uci set "firewall.${ST_WARP_ZONE}_fwd=forwarding"
 		uci set "firewall.${ST_WARP_ZONE}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.${ST_WARP_ZONE}_fwd.dest=$ST_WARP_ZONE"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_WARP_ZONE"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	_zm_fwd_fix "${ST_WARP_ZONE}_fwd"
+	_st_fw_check $want
 }
 
 ST_EXT_FWD="zmwarp_ext"
@@ -7435,7 +7903,8 @@ _st_secs_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
+	_st_fw_check $(_st_tun_ifaces)
 	if [ -n "$zl" ] || [ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ]; then _st_warp_zone; fi
 	_st_lan_fw
 	return 0
@@ -7454,10 +7923,34 @@ _zm_fwd_fix() {
 	lz="$(_zm_lan_zone)"
 	[ "$(uci -q get "firewall.$1.src")" = "$lz" ] && return 0
 	uci set "firewall.$1.src=$lz"
-	uci commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_fw_commit
+	_zm_fw_reload >/dev/null 2>&1
 }
 
+_st_fw_live() {
+	# Устройства выходов должны быть в живых правилах fw4 — иначе они не выйдут в туннель.
+	local chain d
+	command -v nft >/dev/null 2>&1 || return 0
+	chain="$(nft list chain inet fw4 input 2>/dev/null)" || return 0
+	[ -n "$chain" ] || return 0
+	for d in "$@"; do
+		[ -n "$d" ] || continue
+		case "$chain" in *"\"$d\""*) ;; *) return 1 ;; esac
+	done
+	return 0
+}
+_st_fw_check() {
+	# Как steer-ui-fw-zone: устройства нет в цепочках fw4 — перечитываем firewall.
+	_st_fw_live "$@" && return 0
+	_zm_fw_reload >/dev/null 2>&1
+	sleep 1
+	_st_fw_live "$@" && return 0
+	_zm_fw_reload >/dev/null 2>&1
+	sleep 1
+	_st_fw_live "$@" && return 0
+	_rb_warn "Устройства выходов не появились в правилах firewall — выполните /etc/init.d/firewall reload"
+	return 0
+}
 _st_warp_is_ru() { case " $ST_RU_COLOS " in *" $1 "*) return 0 ;; esac; [ "$2" = RU ] && return 0; return 1; }
 
 _st_wif() { [ "$1" = 1 ] && echo "$ST_WIF1" || echo "zmwarp$1"; }
@@ -7603,7 +8096,6 @@ _st_cat_refresh() {
 }
 
 _st_tch_on() {
-	[ -f "$ST_TCH_PLUS" ] && _st_tch_unplus
 	[ -f "$ST_TCH_ON" ] && return 0
 	[ -f "$ST_TCH_OFF" ] && return 1
 	_st_tch_mig
@@ -7626,18 +8118,6 @@ _st_tch_mig() {
 	[ -d "$ST_DIR" ] || return 0
 	if _st_tch_steer_used || _st_tch_fk_used; then : > "$ST_TCH_ON"; else : > "$ST_TCH_OFF"; fi
 }
-_st_tch_unplus() {
-	local k r n
-	k="$(cut -d'|' -f1 "$ST_TCH_PLUS" 2>/dev/null | grep -E '^[a-z0-9_]+$' | tr '\n' '|')"
-	if [ -f "$FK_UC" ] && [ -f /etc/config/netshift ]; then
-		r="$(_fk_uc tchstrip plus 2>/dev/null)"
-		n="$(printf '%s' "$r" | sed -n 's/.*"dropped":\([0-9][0-9]*\).*/\1/p')"
-		[ "${n:-0}" -gt 0 ] && : > "$ST_RB_FK"
-	fi
-	if [ -n "$k" ] && _st_installed && cat "$ST_SEL" "$ST_SEC_DIR"/*/services 2>/dev/null | tr ' ,' '\n\n' | grep -qxE "(${k%|})"; then : > "$ST_RB_STEER"; fi
-	rm -f "$ST_TCH_PLUS"
-}
-
 _st_age() { echo $(( $(date +%s) - $(date -r "$1" +%s 2>/dev/null || echo 0) )); }
 
 _st_tch_idx_merge() {
@@ -7686,11 +8166,11 @@ _st_tch_busy() {
 }
 
 _st_tch_json() {
-	local d="" n=0 x=0 p=0 k=0 t=0 g=0
-	[ -s "$ST_TCH_META" ] && { d="$(sed -n 's/^version=//p' "$ST_TCH_META")"; n="$(sed -n 's/^lists=//p' "$ST_TCH_META")"; x="$(sed -n 's/^direct=//p' "$ST_TCH_META")"; p="$(sed -n 's/^plus=//p' "$ST_TCH_META")"
+	local d="" n=0 x=0 k=0 t=0 g=0
+	[ -s "$ST_TCH_META" ] && { d="$(sed -n 's/^version=//p' "$ST_TCH_META")"; n="$(sed -n 's/^lists=//p' "$ST_TCH_META")"; x="$(sed -n 's/^direct=//p' "$ST_TCH_META")"
 		k="$(sed -n 's/^block=//p' "$ST_TCH_META")"; t="$(sed -n 's/^total=//p' "$ST_TCH_META")"; g="$(sed -n 's/^big=//p' "$ST_TCH_META")"; }
-	printf '{"on":%s,"version":"%s","lists":%s,"direct":%s,"plus":%s,"block":%s,"big":%s,"total":%s,"age":%s,"error":%s,"busy":%s,"url":"%s","rb_steer":%s,"rb_fk":%s}' \
-		"$(_st_tch_on && echo true || echo false)" "$(esc "$d")" "${n:-0}" "${x:-0}" "${p:-0}" "${k:-0}" "${g:-0}" "${t:-0}" "$([ -s "$ST_TCH_META" ] && _st_age "$ST_TCH_META" || echo -1)" \
+	printf '{"on":%s,"version":"%s","lists":%s,"direct":%s,"block":%s,"big":%s,"total":%s,"age":%s,"error":%s,"busy":%s,"url":"%s","rb_steer":%s,"rb_fk":%s}' \
+		"$(_st_tch_on && echo true || echo false)" "$(esc "$d")" "${n:-0}" "${x:-0}" "${k:-0}" "${g:-0}" "${t:-0}" "$([ -s "$ST_TCH_META" ] && _st_age "$ST_TCH_META" || echo -1)" \
 		"$([ -f "$ST_TCH_ERR" ] && echo true || echo false)" "$(_st_tch_busy && echo true || echo false)" "$ST_TCH_REPO" \
 		"$([ -f "$ST_RB_STEER" ] && echo true || echo false)" "$([ -f "$ST_RB_FK" ] && echo true || echo false)"
 }
@@ -8063,10 +8543,12 @@ do_steer_apply() {
 	_st_nopq_sync || :
 	_st_ifs_up
 	_st_apply || return 1
+	_st_quic_nft_sync
 	_st_lists_cron_sync >/dev/null 2>&1
 	_st_phase check
 	sleep 2
 	_st_selfcheck
+	_st_masque_heal
 	_rb_say "Готово"
 }
 
@@ -8101,12 +8583,14 @@ _st_exit() {
 		case "$(_st_sec_kind "$ST_SEC")" in
 			vpn) if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; else echo none; fi ;;
 			iface) if _st_sec_live "$ST_SEC"; then echo iface; else echo none; fi ;;
+			masque) if _st_sec_live "$ST_SEC"; then echo masque; else echo none; fi ;;
 			*) if _st_warp_on; then echo warp; else echo none; fi ;;
 		esac
 		return
 	fi
 	e="$(cat "$ST_EXIT" 2>/dev/null)"
 	if [ "$e" = iface ] && _st_tun_live "$(_st_main_iface)"; then echo iface; return; fi
+	if [ "$e" = masque ] && _st_masque_on; then echo masque; return; fi
 	if [ "$e" = vpn ] && [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; return; fi
 	if _st_warp_on; then echo warp; return; fi
 	if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn; return; fi
@@ -8207,7 +8691,7 @@ _st_vpn_node_probe() {
 	[ -n "$p" ] || return 1
 	m="$(_stl_mod_of "$p")"
 	_stl_mod_x "$m" || return 1
-	j="$(_stl_t 10 steer status 2>/dev/null)"
+	j="$(_stl_ctl_json 10 status)"
 	idx="$(printf '%s' "$j" | jsonfilter -e "@.outputs.$o.$m.active[0].index" 2>/dev/null)"
 	i2="$(printf '%s' "$j" | jsonfilter -e "@.outputs.$o.$m.active[1].index" 2>/dev/null)"
 	case "$idx" in ''|*[!0-9]*) idx=-1 ;; esac
@@ -8405,8 +8889,29 @@ _st_sec_with() {
 	return $_sw_rc
 }
 _st_secs() { local s; for s in $(_st_list); do [ "$s" = main ] || echo "$s"; done; }
-_st_sec_kind() { local k=""; [ -f "$ST_SEC_DIR/$1/kind" ] && read -r k < "$ST_SEC_DIR/$1/kind"; case "$k" in vpn|iface) echo "$k" ;; *) echo warp ;; esac; }
+_st_sec_kind() { local k=""; [ -f "$ST_SEC_DIR/$1/kind" ] && read -r k < "$ST_SEC_DIR/$1/kind"; case "$k" in vpn|iface|masque) echo "$k" ;; *) echo warp ;; esac; }
 _st_sec_iface() { local k=""; [ -f "$ST_SEC_DIR/$1/iface" ] && read -r k < "$ST_SEC_DIR/$1/iface"; printf '%s' "$k"; }
+# Метод проверки живости iface-туннеля: icmp (по умолчанию), tcp/http (сайт через туннель),
+# none (только факт поднятия интерфейса) — для L3-туннелей без ICMP вроде AdGuard VPN CLI.
+_st_main_probe() { local p=""; [ -f "$ST_DIR/exit.probe" ] && read -r p < "$ST_DIR/exit.probe"; case "$p" in icmp|tcp|http|none) printf '%s' "$p" ;; *) echo icmp ;; esac; }
+_st_sec_probe() { local p=""; [ -f "$ST_SEC_DIR/$1/probe" ] && read -r p < "$ST_SEC_DIR/$1/probe"; case "$p" in icmp|tcp|http|none) printf '%s' "$p" ;; *) echo icmp ;; esac; }
+_st_probe_for_if() {
+	local s p
+	[ "$(cat "$ST_DIR/exit.iface" 2>/dev/null)" = "$1" ] && [ ! -f "$ST_SEC_DIR/main.off" ] && { p="$(_st_main_probe)"; case "$p" in tcp|http|none) echo "$p"; return 0 ;; esac; }
+	for s in $(_st_secs); do
+		[ -f "$ST_SEC_DIR/$s/off" ] && continue
+		[ "$(_st_sec_iface "$s")" = "$1" ] || continue
+		p="$(_st_sec_probe "$s")"
+		case "$p" in tcp|http|none) echo "$p"; return 0 ;; esac
+	done
+	return 1
+}
+_st_probes_json() {
+	local s p out
+	out="\"main\":\"$(_st_main_probe)\""
+	for s in $(_st_secs); do p="$(_st_sec_probe "$s")"; out="$out,\"$s\":\"$p\""; done
+	printf '{%s}' "$out"
+}
 _st_sec_over() { local k="" f="$ST_SEC_DIR/$1/over"; [ "$1" = main ] && f="$ST_DIR/over"; [ -f "$f" ] && read -r k < "$f"; case "$k" in warp|main) printf '%s' "$k" ;; s[2-9]) [ -d "$ST_SEC_DIR/$k" ] && printf '%s' "$k" ;; esac; }
 _st_over_drop() {
 	local i n=0
@@ -8512,11 +9017,13 @@ _st_sec_live() {
 	case "$(_st_sec_kind "$1")" in
 		vpn) [ -s "$ST_SEC_DIR/$1/sub.txt" ] && _st_vpn_ok ;;
 		iface) _st_tun_live "$(_st_sec_iface "$1")" ;;
+		masque) _st_masque_on ;;
 		*) _st_warp_on ;;
 	esac
 }
 _st_secs_work() { local s; for s in $(_st_secs); do _st_sec_live "$s" && _st_sec_work "$s" && return 0; done; return 1; }
 _st_secs_vpn() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && _st_sec_live "$s" && _st_sec_work "$s" && echo "$s"; done; }
+_st_secs_masque() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = masque ] && _st_sec_live "$s" && _st_sec_work "$s" && echo "$s"; done; }
 _st_secs_warp() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = warp ] && _st_sec_work "$s" && return 0; done; return 1; }
 _st_secs_url() { local s; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && [ -s "$ST_SEC_DIR/$s/sub.url" ] && echo "$s"; done; }
 _st_vpn_devs_all() { local s; _st_sec_with main eval 'echo $STL_VPN_DEVS'; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = vpn ] && _st_sec_with "$s" eval 'echo $STL_VPN_DEVS'; done; }
@@ -8567,6 +9074,7 @@ _st_checkall() {
 		warp)  printf 'net\tok\tГлавный выход — WARP\t\t\n' >> "$f" ;;
 		vpn)   printf 'net\tok\tГлавный выход — подписка (VPN)\t\t\n' >> "$f" ;;
 		iface) printf 'net\tok\tГлавный выход — туннель-интерфейс\t\t\n' >> "$f" ;;
+		masque) printf 'net\tok\tГлавный выход — MASQUE (WARP через HTTP/3)\t\t\n' >> "$f" ;;
 		*)     printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f" ;;
 	esac
 	if pidof dnsmasq >/dev/null 2>&1; then
@@ -8638,6 +9146,7 @@ steer_action() {
 			esac
 			case "$action" in
 				warp_own)
+					mode="$(_zm_paste_norm "$mode")"
 					if [ -n "$mode" ]; then
 						printf '%s\n' "$mode" | grep -qi '^[[:space:]]*\[interface\]' || { echo '{"error":"в конфиге нет секции [Interface]"}'; return 1; }
 						printf '%s\n' "$mode" | grep -qi '^[[:space:]]*\[peer\]' || { echo '{"error":"в конфиге нет секции [Peer]"}'; return 1; }
@@ -8804,7 +9313,7 @@ steer_action() {
 			printf '{"links":"%s"}\n' "$(esc_ml "$(grep -iE "$STL_LINK_RE" "$ST_SUB")")"
 			;;
 		sub_ping_tick) steer_ping_tick; _st_secs_ping_tick; printf '{"ok":true}\n' ;;
-		sub_set|sub_links|sub_update|sub_remove|sub_exit|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_pick|sub_ping|sub_insecure|sub_happ|iface_forget)
+		sub_set|sub_links|sub_update|sub_remove|sub_exit|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_pick|sub_ping|sub_insecure|sub_happ|iface_forget|tun_probe)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
 			steer_sub_action "$action" "$mode"
@@ -8920,7 +9429,16 @@ steer_action() {
 			printf '{"ok":true}\n'
 			;;
 		autorestart) _st_cron_set "$mode" ;;
+		masque_recreate) _st_mq_cron_set "$mode" ;;
+		masque_cron) _st_mq_cron_tick ;;
 		lan_list) steer_lan_list ;;
+		masque_status|masque_register|masque_remove|masque_set|masque_autoport) stl_masque_action "$action" "$mode" ;;
+		spec_history) _stl_hist_json ;;
+		spec_restore) _stl_hist_restore "$mode" ;;
+		fw_check)
+			[ -n "$mode" ] || { printf '{"ok":true}\n'; return 0; }
+			_st_fw_check "$mode"
+			printf '{"ok":true}\n' ;;
 		tun_list) steer_tun_list ;;
 		tun_up)
 			printf '%s' "$mode" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"неверное имя туннеля"}'; return 1; }
@@ -8964,6 +9482,8 @@ steer_action() {
 			rm -f "$ST_SUB_VIA"; _st_sub_via_clear
 			printf '{"ok":true}\n' ;;
 		wfix) _st_wfix_set "$mode" ;;
+		mqfix) _st_mqfix_set "$mode" ;;
+		mqfix_tick) _st_mqfix_tick; printf '{"ok":true}\n' ;;
 		wfix_tick) _st_wfix_tick; printf '{"ok":true}\n' ;;
 		conns)
 			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
@@ -8982,6 +9502,8 @@ steer_action() {
 			printf '%s\n' "$w" > "$ST_RUN/dnslog.$$"
 			_st_dnslog_fix "$ST_RUN/dnslog.$$" 2>/dev/null | grep . || printf '%s\n' "$w"
 			rm -f "$ST_RUN/dnslog.$$" ;;
+		mqfix_reset)
+			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
 			rm -f "$ST_WFIX_STATE"; printf '{"ok":true}\n' ;;
 		engine_latest)
@@ -9040,7 +9562,7 @@ steer_action() {
 						tup=true
 						tip="$(curl -s --interface "$td" --connect-timeout 4 --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"
 					fi
-					itj="$itj$isep{\"name\":\"$(esc "$ti")\",\"label\":\"$(esc "$(_zm_tun_label "$(_zm_tun_kind "$ti")")")\",\"kind\":\"$(_zm_tun_kind "$ti")\",\"up\":$tup,\"ip\":\"$(esc "$tip")\"}"
+					_tk="$(_zm_tun_kind "$ti")"; itj="$itj$isep{\"name\":\"$(esc "$ti")\",\"label\":\"$(esc "$(_zm_tun_label "$_tk")")\",\"kind\":\"$_tk\",\"up\":$tup,\"ip\":\"$(esc "$tip")\"}"
 					isep=","
 				done
 			fi
@@ -9064,6 +9586,8 @@ steer_action() {
 		cron_restart) _st_cron_restart ;;
 		sync)
 			_st_cron_refresh
+			_st_mq_cron_refresh
+			_st_mqfix_refresh
 			_st_ping_cron
 			_st_owns "steer-spec" && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] && stl_reload
 			printf '{"ok":true}\n'
@@ -9232,6 +9756,8 @@ TSC_DEV="tailscale0"
 TSC_NET="tailscale"
 TSC_FW_RULE="zm_tailscale"
 TSC_NFT="/usr/share/nftables.d/chain-pre/forward/30-zm-tailscale.nft"
+TSC_DNS_NFT="/usr/share/nftables.d/ruleset-post/50-zm-tailscale-steer-dns.nft"
+TSC_DNS_NFT="/usr/share/nftables.d/ruleset-post/50-zm-tailscale-steer-dns.nft"
 TSC_HOOK="/usr/libexec/zm-tailscale-tgws"
 TSC_SYSCTL="/etc/sysctl.d/90-zm-tailscale.conf"
 TSC_UPLOG="$JOBS_DIR/tsc.up.log"
@@ -9292,7 +9818,7 @@ _st_lan_fw_drop() {
 	for r in $(sed -n 's/^fw \(zmlan_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do
 		uci -q delete "firewall.$r"; sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null; ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -9333,7 +9859,7 @@ _watch_label() {
 	case "$u" in
 		m) [ "$n" = 1 ] && echo "каждую минуту" || echo "раз в $n $(_zm_plural "$n" минуту минуты минут)" ;;
 		h) [ "$n" = 1 ] && echo "раз в час" || echo "раз в $n $(_zm_plural "$n" час часа часов)" ;;
-		d) [ "$n" = 1 ] && echo "раз в сутки, в $(_watch_at)" || echo "раз в $n $(_zm_plural "$n" день дня дней), в $(_watch_at)" ;;
+		d) local _wa; _wa="$(_watch_at)"; [ "$n" = 1 ] && echo "раз в сутки, в $_wa" || echo "раз в $n $(_zm_plural "$n" день дня дней), в $_wa" ;;
 	esac
 }
 _zm_plural() {
@@ -9480,7 +10006,7 @@ _fk_blocker_text() {
 		doh) echo "Стоит DNS over HTTPS — Forkozz шифрует DNS сам. Удалите DoH на его вкладке." ;;
 		podkoplite) echo "Стоит PodKapot — он тоже перехватывает трафик. Удалите его на вкладке PodKapot." ;;
 		podkop) echo "Стоит Podkop — он тоже перехватывает трафик. Удалите его." ;;
-		foreign) echo "Стоит $(_zm_px_foreign) — он работает на том же sing-box и тоже перехватывает трафик и DNS. Вместе с Forkozz они сломают друг друга: удалите $(_zm_px_foreign) или не ставьте Forkozz." ;;
+		foreign) _zpf="$(_zm_px_foreign)"; echo "Стоит $_zpf — он работает на том же sing-box и тоже перехватывает трафик и DNS. Вместе с Forkozz они сломают друг друга: удалите $_zpf или не ставьте Forkozz." ;;
 		passwall) echo "Стоит PassWall — он тоже перехватывает трафик. Удалите его." ;;
 		nextdns) echo "Стоит NextDNS — он тоже перехватывает DNS. Удалите его." ;;
 		mixomo) echo "Стоит Mixomo — он тоже перехватывает трафик и DNS. Удалите его на вкладке Mixomo." ;;
@@ -10062,10 +10588,10 @@ case "$cmd" in
 		[ "$1" = apply ] && [ -f "$CONF" ] && { _nochange_guard || exit 1; }
 		[ "$1" = auto_run ] && [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;;
 	zapret_opt_set)
-		case "$1" in rkn:*|wssize:*|ipid:*) [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;; esac ;;
+		case "$1" in rkn:*|wssize:*|ipid:*|masque:*) [ -f "$CONF" ] && { _nochange_guard || exit 1; } ;; esac ;;
 esac
 case "$cmd:$1" in
-	zapret_opt_set:hdrezka:*|zapret_opt_set:vpnskip:*) ;;
+	zapret_opt_set:hdrezka:*|zapret_opt_set:vpnskip:*|zapret_opt_set:z2masque:*|zapret_opt_set:z2masqueonly:*) ;;
 	*)
 case "$cmd" in
 	strategy_set_v|strategy_set_flowseal|strategy_set_youtube|youtube_quic_set|discord_set_dv|discord_set_fake|game_set|game_set_fake|game_toggle_xtreme|zapret_opt_set)
@@ -10236,6 +10762,8 @@ case "$cmd" in
 	term_action)                          term_action "$1" "$2" ;;
 	tsc_status)                           tsc_status ;;
 	tsc_action)                           tsc_action "$1" "$2" ;;
+	wgr_status)                           wgr_status ;;
+	wgr_action)                           wgr_action "$1" "$2" ;;
 	tsc_watch)                            tsc_watch ;;
 	tsc_lan_ip)                           _zm_lan_ip ;;
 	monitor)                              monitor_snapshot ;;
@@ -11003,8 +11531,8 @@ _tg_fw_set() {
 		uci -q get "firewall.$s" >/dev/null || return 1
 		uci delete "firewall.$s"
 	fi
-	uci commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_fw_commit
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -11170,7 +11698,7 @@ tg_ext_set() {
 	_tg_ext_put "$id" host "$host"
 	_tg_ext_put "$id" hmode "$hmode"
 	if [ "$open" = 1 ]; then
-		_tg_fw_set "$id" "$(_tg_port_of "$id")" && { fw=opened; logger -t zapret-manager "TG WS Proxy ($id): порт $(_tg_port_of "$id") открыт из интернета"; }
+		_tp="$(_tg_port_of "$id")"; _tg_fw_set "$id" "$_tp" && { fw=opened; logger -t zapret-manager "TG WS Proxy ($id): порт $_tp открыт из интернета"; }
 	else
 		_tg_fw_set "$id" "" && { fw=closed; logger -t zapret-manager "TG WS Proxy ($id): порт закрыт для интернета"; }
 	fi
@@ -11220,7 +11748,7 @@ tg_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$TG_AUTO_TAG-$id=|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh tg_auto_tick $id >/dev/null 2>&1 $TG_AUTO_TAG-$id=$v" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh tg_auto_tick $id >/dev/null 2>&1 $TG_AUTO_TAG-$id=$v"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true,"auto":%s}\n' "$(_tg_auto_json)"
@@ -11465,6 +11993,7 @@ tg_action() {
 		rust:socks=*) tg_socks_set "${action#socks=}"; return ;;
 		*:conf=*) tg_conf_set "$variant" "${action#conf=}"; return ;;
 		*:args=*) tg_args_set "$variant" "${action#args=}"; return ;;
+		rust:vpn=*) tg_vpn_set "${action#vpn=}"; return ;;
 		*:ext=*) tg_ext_set "$variant" "${action#ext=}"; return ;;
 		*:chk=*) tg_ext_check "$variant" "${action#chk=}"; return ;;
 		*:site=*) tg_site_check "${action#site=}"; return ;;
@@ -11767,7 +12296,7 @@ system_toggle_steer_offload_fix() {
 		_ft_steer_applied || { echo '{"error":"в шаблоне firewall4 нет ожидаемой строки flow offload — поправка не применилась, ничего не изменено"}'; return 1; }
 		logger -t zapret-manager "Flow Offloading: поправка для Steer применена"
 	fi
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	printf '{"ok":true,"steer_offload_fix":%s,"native":%s}\n' "$(_ft_steer_applied && echo true || echo false)" "$(_stl_fo_native && echo true || echo false)"
 }
 
@@ -11800,7 +12329,7 @@ _sys_quic_flip() {
 				uci -q delete "firewall.$idx" >/dev/null 2>&1 || break
 			done
 		done
-		uci commit firewall >/dev/null 2>&1
+		_fw_commit >/dev/null 2>&1
 		/etc/init.d/firewall restart >/dev/null 2>&1
 		printf '{"ok":true,"quic_blocked":false}\n'
 		return
@@ -11821,7 +12350,7 @@ _sys_quic_flip() {
 	uci set "firewall.@rule[-1].dest=$wz" >/dev/null 2>&1
 	uci set firewall.@rule[-1].dest_port='443' >/dev/null 2>&1
 	uci set firewall.@rule[-1].target='REJECT' >/dev/null 2>&1
-	uci commit firewall >/dev/null 2>&1
+	_fw_commit >/dev/null 2>&1
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	printf '{"ok":true,"quic_blocked":true}\n'
 }
@@ -11948,10 +12477,9 @@ _zm_junk_raw() {
 		fi
 	fi
 	if [ -d "$ST_DIR/lists" ] && [ -s "$RB_SHARE/services.conf" ] && [ -z "$foreign" ] && ! _st_running; then
-		ls "$ST_DIR/lists" 2>/dev/null | awk -F'|' -v sels="$ST_DIR/services $(ls "$ST_SEC_DIR"/*/services 2>/dev/null | tr '\n' ' ')" -v conf="$RB_SHARE/services.conf" -v rem="$ST_CAT_SVC" -v tch="$ST_TCH_SVC" -v own="$ST_OWN_SVC" -v ownc="$ST_OWN_CSVC" -v pls="$ST_TCH_PLUS" -v xs="$ST_TCH_XSETS" -v dir="$ST_DIR/lists" '
+		ls "$ST_DIR/lists" 2>/dev/null | awk -F'|' -v sels="$ST_DIR/services $(ls "$ST_SEC_DIR"/*/services 2>/dev/null | tr '\n' ' ')" -v conf="$RB_SHARE/services.conf" -v rem="$ST_CAT_SVC" -v tch="$ST_TCH_SVC" -v own="$ST_OWN_SVC" -v ownc="$ST_OWN_CSVC" -v xs="$ST_TCH_XSETS" -v dir="$ST_DIR/lists" '
 			function load(file,    l, a, c, m, i) { while ((getline l < file) > 0) { if (l ~ /^#/) continue; split(l, a, "|"); if (!(a[1] in on)) continue; m = split(a[8], c, ","); for (i = 1; i <= m; i++) if (c[i] != "") keep[c[i]] = 1 } close(file) }
 			BEGIN { ns = split(sels, sl, " "); for (k = 1; k <= ns; k++) { while ((getline l < sl[k]) > 0) if (l != "") { on[l] = 1; keep[l] = 1 } close(sl[k]) } load(conf); load(rem); load(tch); load(own); load(ownc)
-				while ((getline l < pls) > 0) { i = index(l, "|"); if (i > 1 && (substr(l, 1, i - 1) in on)) { m = split(substr(l, i + 1), c, ","); for (j = 1; j <= m; j++) if (c[j] != "") keep[c[j]] = 1 } } close(pls)
 				while ((getline l < xs) > 0) if (l != "") { keep[l] = 1; keep[l "_ip"] = 1 } close(xs) }
 			{ n = $0; sub(/\..*$/, "", n); if (n == "" || (n in keep)) next; print dir "/" $0 }' | while IFS= read -r f; do
 			echo "$f"
@@ -12280,7 +12808,7 @@ _zm_ac_cron() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ZM_AC_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -12594,7 +13122,7 @@ _pg_inst() {
 }
 
 _pg_st_dir() {
-	if [ ! -s "$ST_OWNED" ] && _fk_installed && [ -z "$(ls -A "$ST_DIR" 2>/dev/null | grep -vxE 'services\.remote|catalog\.(idx|meta|url|off|err)|tachyon\.(svc|idx|meta|plus|direct|off|on|err)|rebuild\.(steer|fk)|own\.(svc|idx|cats|cat\.svc|cat\.idx)')" ]; then return 0; fi
+	if [ ! -s "$ST_OWNED" ] && _fk_installed && [ -z "$(ls -A "$ST_DIR" 2>/dev/null | grep -vxE 'services\.remote|catalog\.(idx|meta|url|off|err)|tachyon\.(all|svc|idx|meta|direct|off|on|err)|rebuild\.(steer|fk)|own\.(svc|idx|cats|cat\.svc|cat\.idx)')" ]; then return 0; fi
 	echo "$ST_DIR"
 }
 
@@ -12605,7 +13133,7 @@ _pg_trace() {
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
-		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
+		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
 		forkozz)
 			echo "pkg:luci-i18n-netshift-ru pkg:luci-app-netshift pkg:netshift $FK_FILES $(_fk_naive_own) $FK_MARK $FK_EXT_FAIL $FK_NAIVE_FAIL $FK_DEPS_OWN $ZM_STATE_DIR/fk.zash.fail $ZM_STATE_DIR/fk.watch $ZM_STATE_DIR/fk.dnsfo $ZM_STATE_DIR/latest.netshift $FK_SB_OWN nft:$FK_NFT cronrx:netshift"
 			[ -z "$(_fk_sb_users)" ] && echo "pkg:sing-box-tiny pkg:sing-box pkg:sing-box-extended /usr/bin/sing-box /usr/bin/.sing-box.zm-keep /etc/init.d/sing-box /etc/rc.d/*sing-box /etc/sing-box /etc/config/sing-box /etc/config/sing-box-opkg /etc/config/sing-box.apk-new /var/run/sing-box /tmp/sing-box /usr/share/sing-box /usr/lib/libcronet.so /usr/libexec/sing-box-core /etc/sing-box-version.cache" ;;
@@ -12614,8 +13142,8 @@ _pg_trace() {
 		awg) echo "pkg:luci-i18n-amneziawg-ru pkg:luci-app-amneziawg pkg:luci-proto-amneziawg pkg:amneziawg-tools pkg:kmod-amneziawg $AWG_DIR /usr/bin/awg /usr/bin/awg-quick /lib/netifd/proto/amneziawg.sh /lib/modules/*/amneziawg.ko /etc/modules.d/*amneziawg* $AWG_KMOD_MANUAL $(_zm_luci_files amneziawg) $AWF_MODE $AWF_SKIP $AWF_STATE $AWF_LOG cron:zm-awgfix" ;;
 		tgproxy) echo "pkg:tg-ws-proxy /usr/bin/tg-ws-proxy /etc/init.d/tg-ws-proxy /etc/tg-ws-proxy /etc/tg-ws-proxy.conf /etc/config/tg-ws-proxy $TG_BIN_GO $TG_BIN_GO.new $TG_INIT_GO $TG_BIN_RS $TG_INIT_RS $TG_SECRET_RS_FILE $TG_VER_GO_FILE $TG_VER_RS_FILE /etc/config/tg-ws-proxy-rs $TG_WATCH_FLAG $TG_EXT_FILE uci:firewall.zm_tg_mtproto uci:firewall.zm_tg_rust /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /etc/rc.d/*tg-ws-proxy* cron:zm-tg-auto cronrx:tg-ws-proxy" ;;
 		stgws) echo "pkg:tgws /etc/init.d/tgws /usr/sbin/tgws /usr/sbin/stgws /etc/config/tgws /etc/rc.d/*tgws* /var/lib/tgws /var/lib/stgws nft:tgws nft:stgws cronrx:tgws" ;;
-		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
-		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced /etc/podkoplite /tmp/podkoplite /usr/libexec/podkoplite /usr/libexec/rpcd/podkoplite /www/luci-static/resources/view/zapret-manager/podkoplite.js" ;;
+		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_DNS_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
+		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced /etc/podkoplite /tmp/podkoplite /usr/libexec/podkoplite /usr/libexec/rpcd/podkoplite /www/luci-static/resources/view/zapret-manager/podkoplite.js" ;;
 		terminal) echo "pkg:luci-i18n-ttyd-ru pkg:luci-app-ttyd pkg:ttyd /usr/bin/ttyd /etc/config/ttyd /etc/config/ttyd-opkg /etc/config/ttyd.apk-new /etc/init.d/ttyd /etc/rc.d/*ttyd $(_zm_luci_files ttyd)" ;;
 		htop) echo "pkg:htop /usr/bin/htop /etc/htoprc /root/.config/htop $MON_TTYD_OWN" ;;
 		adblock) echo "$AB_DIR $AB_STATS_DIR $AB_STATS_LOG dnsconf:zm-adblock.conf dnsconf:zm-adblock-stats.conf nft:zm_adblock_free nft:zm_adblock_ip /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs cron:zm-adblock cron:zm-abstats" ;;
@@ -12701,6 +13229,7 @@ _pg_sweep() {
 # Одна правда: пакеты podkop-exp, /etc/config/podkop, /etc/podkoplite, /tmp/podkoplite.
 do_podkoplite_remove() {
 	local rc=0 out
+	_bk_auto do_podkoplite_remove
 	[ -x /usr/libexec/podkoplite/core.sh ] || { echo "   · PodKapot: ядро не найдено — пропускаем"; return 0; }
 	out=$(/usr/libexec/podkoplite/core.sh pl_remove 2>/dev/null)
 	case "$out" in *'"ok":true'*) echo "   ✓ PodKapot: пакеты, подписка и настройки удалены" ;; *) rc=1; echo "   · PodKapot: $out" ;; esac
@@ -12782,7 +13311,7 @@ do_purge() {
 	echo ""
 	[ -n "$PG_CRON" ] && /etc/init.d/cron restart >/dev/null 2>&1
 	if [ "$total" -gt 0 ]; then
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 		rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 		_zm_net_recover || rc=1
@@ -12807,7 +13336,7 @@ _bk_kb() { local k="${1:-0}"; if [ "$k" -lt 1024 ]; then echo "$k КБ"; else ec
 _bk_name() {
 	case "$1" in
 		zapret) echo Zapret ;; zapret2) echo Zapret2 ;; bytetube) echo ByeTube ;; steer) echo Steer ;; forkozz) echo Forkozz ;;
-		mixomo) echo Mixomo ;; awg) echo AmneziaWG ;; tgproxy) echo "TG WS Proxy" ;; stgws) echo sTGWS ;; tailscale) echo Tailscale ;;
+		mixomo) echo Mixomo ;; awg) echo AmneziaWG ;; tgproxy) echo "TG WS Proxy" ;; stgws) echo sTGWS ;; tailscale) echo Tailscale ;; podkoplite) echo PodKapot ;;
 		terminal) echo "Терминал" ;; htop) echo htop ;; doh) echo "DNS over HTTPS" ;; adblock) echo "Блокировка рекламы" ;;
 		dnsnet) echo "Записи DNS для браузеров" ;; hosts) echo "Hosts" ;; panel) echo "Настройки панели" ;; *) echo "$1" ;;
 	esac
@@ -12833,6 +13362,10 @@ _bk_chip() {
 			[ -x "$TG_BIN_GO" ] && s="${s:+$s, }SOCKS5"
 			[ -x "$TG_BIN_RS" ] && s="${s:+$s, }Rust"
 			echo "TG WS Proxy${s:+ · $s}" ;;
+		podkoplite)
+			s="$(uci -q show podkop 2>/dev/null | grep -c "\.type='subscription'")"
+			[ "${s:-0}" -gt 0 ] && s=" · подписка" || s=""
+			echo "PodKapot$s" ;;
 		*) _bk_name "$1" ;;
 	esac
 }
@@ -12850,6 +13383,7 @@ _bk_svcs() {
 
 _bk_skip() {
 	case "$1" in
+		/usr/share/podkop/subscriptions|/usr/share/podkop/subscriptions/*) return 1 ;;
 		/tmp/*|/var/*|/usr/*|/lib/*|/www/*|/proc/*|/sys/*|/dev/*|/etc/init.d/*|/etc/rc.d/*|/etc/hotplug.d/*|/etc/uci-defaults/*|/etc/modules.d/*|/etc/modules-boot.d/*) return 0 ;;
 		"$BK_DIR"|"$BK_DIR"/*) return 0 ;;
 		"$AB_DIR"/src|"$AB_DIR"/src/*) return 0 ;;
@@ -13078,6 +13612,7 @@ _bk_auto_why() {
 		do_awg_install) [ "$2" = update ] && echo "перед обновлением AmneziaWG" || echo "перед установкой AmneziaWG" ;; do_awg_remove) echo "перед удалением AmneziaWG" ;;
 		do_tg_install_*) echo "перед установкой TG WS Proxy" ;; do_tg_remove_*) echo "перед удалением TG WS Proxy" ;;
 		do_tgws_install) echo "перед установкой sTGWS" ;; do_tgws_remove) echo "перед удалением sTGWS" ;;
+		do_podkoplite_remove) echo "перед удалением PodKapot" ;;
 		do_tsc_install) echo "перед установкой Tailscale" ;; do_tsc_update) echo "перед обновлением Tailscale" ;; do_tsc_remove) echo "перед удалением Tailscale" ;;
 		do_term_install) echo "перед установкой терминала" ;; do_term_remove) echo "перед удалением терминала" ;;
 		do_htop_install) echo "перед установкой htop" ;; do_htop_remove) echo "перед удалением htop" ;;
@@ -13145,7 +13680,7 @@ _bk_info() {
 	printf '{"chips":[%s],"est_kb":%s,"free_kb":%s,"pkgs":%s,"secrets":{"warp":%s,"subs":%s,"tsc":%s,"awg":%s},"busy":"%s"}\n' \
 		"$chips" "$((raw / 3 + 8))" "$(_bk_free_kb "$BK_DIR")" "$np" \
 		"$({ [ -s "$ST_WARP_CONF" ] || [ -s "$ST_WARP_OWN" ] || ls "$ST_SEC_DIR"/*/warp.conf >/dev/null 2>&1; } && echo true || echo false)" \
-		"$({ [ -s "$ST_SUB" ] || ls "$ST_SEC_DIR"/*/sub.txt >/dev/null 2>&1 || [ -d /etc/netshift ]; } && echo true || echo false)" \
+		"$({ [ -s "$ST_SUB" ] || ls "$ST_SEC_DIR"/*/sub.txt >/dev/null 2>&1 || [ -d /etc/netshift ] || grep -q "type='subscription'" /etc/config/podkop 2>/dev/null; } && echo true || echo false)" \
 		"$({ [ -d /etc/tailscale ] && [ -n "$(ls -A /etc/tailscale 2>/dev/null)" ]; } && echo true || echo false)" \
 		"$([ -n "$(_awg_ifaces 2>/dev/null)" ] && echo true || echo false)" \
 		"$(esc "$(_zm_busy_job)")"
@@ -13184,7 +13719,7 @@ _bk_open() {
 
 _bk_board() { cat /tmp/sysinfo/board_name 2>/dev/null; }
 
-_bk_samehw() { local b; b="$(_bk_m board)"; [ -z "$b" ] || [ -z "$(_bk_board)" ] || [ "$b" = "$(_bk_board)" ]; }
+_bk_samehw() { local b bd; b="$(_bk_m board)"; bd="$(_bk_board)"; [ -z "$b" ] || [ -z "$bd" ] || [ "$b" = "$bd" ]; }
 
 _bk_close() { [ -n "$BK_W" ] && rm -rf "$BK_W"; BK_W=""; }
 
@@ -13258,6 +13793,19 @@ backup_diff() {
 	_bk_close
 }
 
+# PodKapot при восстановлении на роутер, где его нет: тем же ядром podkoplite, что и кнопка «Установить».
+# Настройки и подписка после установки вернутся из файлов копии.
+_bk_pl_install() {
+	local core=/usr/libexec/podkoplite/core.sh st
+	{ _pkg_is_installed podkop-exp || [ -x /usr/bin/podkop ]; } && return 0
+	[ -x "$core" ] || return 1
+	mkdir -p /tmp/podkoplite
+	printf 'running' > /tmp/podkoplite/job.state
+	"$core" --install >/dev/null 2>&1
+	st="$(cat /tmp/podkoplite/job.state 2>/dev/null)"
+	[ "$st" = ok ] || [ -x /usr/bin/podkop ]
+}
+
 _bk_install() {
 	case "$1" in
 		zapret) do_install_zapret_full ;;
@@ -13277,6 +13825,9 @@ _bk_install() {
 		terminal) do_term_install ;;
 		htop) do_htop_install ;;
 		doh) do_doh_install ;;
+		podkoplite)
+			if _bk_pl_install; then echo "==> PodKapot установлен"
+			else echo "==> PodKapot установить не получилось"; fi ;;
 		*) return 0 ;;
 	esac
 }
@@ -14029,6 +14580,7 @@ exclusions_set() {
 	[ -f /etc/init.d/zapret ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	for ip in $(printf '%s' "$1" | tr ',;\r\n\t' '     '); do
 		if _zm_re "$ip" '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' && printf '%s' "$ip" | awk -F. '$1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 { ok = 1 } END { exit !ok }'; then
+			ip="$(printf '%s' "$ip" | awk -F. '{ printf "%d.%d.%d.%d", $1, $2, $3, $4 }')"
 			ips="$ips$ip
 "
 		elif _excl_v6_ok "$ip"; then
@@ -14101,7 +14653,7 @@ _zm_stats_id() {
 	[ -s "$ZM_STATS_IDF" ] && id="$(head -c 80 "$ZM_STATS_IDF" | tr -cd '0-9a-f')"
 	if [ "${#id}" -lt 32 ]; then
 		id="$(head -c 16 /dev/urandom 2>/dev/null | hexdump -v -e '1/1 "%02x"' 2>/dev/null)"
-		[ "${#id}" -ge 32 ] || id="$(tr -cd '0-9a-f' < /proc/sys/kernel/random/uuid 2>/dev/null)"
+		[ "${#id}" -ge 32 ] || id="$({ tr -cd '0-9a-f' < /proc/sys/kernel/random/uuid; } 2>/dev/null)"
 		[ "${#id}" -ge 32 ] || return 1
 		printf '%s\n' "$id" > "$ZM_STATS_IDF" 2>/dev/null || return 1
 	fi
@@ -15093,7 +15645,7 @@ download_to_file() {
 		return 0
 	fi
 	if zm_download_to_file_gh "$@"; then
-		zm_sz="$(wc -c < "$2" 2> /dev/null)"
+		zm_sz="$({ wc -c < "$2"; } 2>/dev/null)"
 		zm_fr="$(df -k /tmp 2> /dev/null | awk 'NR == 2 { print $4 + 0 }')"
 		if zm_dlc_good "$2" && [ "${zm_sz:-0}" -le 3145728 ] && [ "${zm_fr:-0}" -ge 24576 ]; then
 			( umask 077; mkdir -p "$zm_d" && cp -f "$2" "$zm_c.$$" && mv -f "$zm_c.$$" "$zm_c" ) 2> /dev/null || rm -f "$zm_c.$$"
@@ -16236,12 +16788,10 @@ ZM_FK_DESYNC_EOF
 _fk_serial_patch() {
 	local f=/usr/bin/netshift tmp
 	[ -f "$f" ] || return 0
-	grep -q '^# ZM_SERIAL 1$' "$f" && return 0
-	[ "$(grep -c '^case "\$1" in$' "$f")" = 1 ] && [ "$(grep -c '^reload_sing_box_config_in_place() {$' "$f")" = 1 ] &&
-		[ "$(grep -c '^    /etc/init.d/sing-box start$' "$f")" = 1 ] || return 0
+	grep -q '^# ZM_SERIAL 2$' "$f" && return 0
 	tmp="$f.zm-serial"
 	cat > "$tmp.blk" << 'ZM_FK_SERIAL_EOF'
-# ZM_SERIAL 1
+# ZM_SERIAL 2
 ZM_SERIAL_DIR="/var/run/netshift-zm-serial"
 
 zm_serial_me() {
@@ -16341,6 +16891,52 @@ zm_rulesets_ensure() {
             rm -f "$zm_path.zm-tmp"
         fi
     done
+    zm_bypass_inbounds_fix "$zm_conf"
+    return 0
+}
+
+zm_bypass_inbounds_fix() {
+    local zm_conf="$1" zm_tmp zm_mode zm_own
+    [ -n "$zm_conf" ] || config_get zm_conf "settings" "config_path"
+    [ -n "$zm_conf" ] && [ -s "$zm_conf" ] || return 0
+    command -v jq > /dev/null 2>&1 || return 0
+    # NetShift (Forkozz) puts the "Исключения" (exclusion/bypass section) rules on
+    # inbound "tproxy-in" only. A local HTTP/SOCKS proxy inbound (mixed, socks, http -
+    # e.g. main-mixed-in :2080) never reaches those rules and falls through to the
+    # section outbound, so the exclusions are ignored. Add every local proxy inbound
+    # to the direct-out route rules that already listen on tproxy-in.
+    jq -e '
+        def inb: ((.inbound // []) | if type == "array" then . else [.] end | map(select(. != null)));
+        ([ (.inbounds // [])[] | select((.type // "") == "mixed" or (.type // "") == "socks" or (.type // "") == "http") | .tag // empty ] | unique) as $lp
+        | ($lp | length) > 0
+          and any(.route.rules[]?;
+                (.action // "") == "route"
+                and (.outbound // "") == "direct-out"
+                and ((inb | index("tproxy-in")) != null)
+                and ((($lp - inb) | length) > 0))' "$zm_conf" > /dev/null 2>&1 || return 0
+    zm_tmp="$zm_conf.zm-byp"
+    jq '
+        def inb: ((.inbound // []) | if type == "array" then . else [.] end | map(select(. != null)));
+        ([ (.inbounds // [])[] | select((.type // "") == "mixed" or (.type // "") == "socks" or (.type // "") == "http") | .tag // empty ] | unique) as $lp
+        | .route.rules |= map(
+            if (.action // "") == "route"
+               and (.outbound // "") == "direct-out"
+               and ((inb | index("tproxy-in")) != null)
+               and ((($lp - inb) | length) > 0)
+            then .inbound = (((inb + $lp) | unique))
+            else . end)' "$zm_conf" > "$zm_tmp" 2> /dev/null || { rm -f "$zm_tmp"; return 0; }
+    if command -v sing-box > /dev/null 2>&1; then
+        sing-box check -c "$zm_tmp" > /dev/null 2>&1 || { rm -f "$zm_tmp"; return 0; }
+    fi
+    zm_mode="$(stat -c '%a' "$zm_conf" 2> /dev/null)"
+    zm_own="$(stat -c '%u:%g' "$zm_conf" 2> /dev/null)"
+    [ -z "$zm_mode" ] || chmod "$zm_mode" "$zm_tmp" 2> /dev/null
+    [ -z "$zm_own" ] || chown "$zm_own" "$zm_tmp" 2> /dev/null
+    if mv -f "$zm_tmp" "$zm_conf"; then
+        log "Исключения: direct-out правила распространены на локальные прокси-входы ($zm_conf)" "info"
+    else
+        rm -f "$zm_tmp"
+    fi
     return 0
 }
 
@@ -16359,6 +16955,24 @@ esac
 # ZM_SERIAL_END
 
 ZM_FK_SERIAL_EOF
+	if grep -q '^# ZM_SERIAL 1$' "$f"; then
+		awk -v bf="$tmp.blk" '
+			BEGIN { while ((getline l < bf) > 0) blk = blk l "\n" }
+			$0 == "# ZM_SERIAL 1" { printf "%s", blk; r = 1; skip = 1; next }
+			skip && $0 == "# ZM_SERIAL_END" { skip = 0; blank = 1; next }
+			skip { next }
+			blank { blank = 0; if ($0 == "") next }
+			$0 ~ /^    hash_after=/ { print "    zm_bypass_inbounds_fix \"$config_path\""; ha++ }
+			{ print }
+			END { exit (r == 1 && ha == 1) ? 0 : 1 }' "$f" > "$tmp" || { rm -f "$tmp" "$tmp.blk"; return 0; }
+		if sh -n "$tmp" && chmod 0755 "$tmp"; then
+			mv -f "$tmp" "$f"
+		fi
+		rm -f "$tmp" "$tmp.blk"
+		return 0
+	fi
+	[ "$(grep -c '^case "\$1" in$' "$f")" = 1 ] && [ "$(grep -c '^reload_sing_box_config_in_place() {$' "$f")" = 1 ] &&
+		[ "$(grep -c '^    /etc/init.d/sing-box start$' "$f")" = 1 ] && [ "$(grep -c '^    hash_after=' "$f")" = 1 ] || { rm -f "$tmp.blk"; return 0; }
 	awk -v bf="$tmp.blk" '
 		BEGIN { while ((getline l < bf) > 0) blk = blk l "\n" }
 		/^monitor_sing_box\(\) \{$/ { m = 1 }
@@ -16367,6 +16981,7 @@ ZM_FK_SERIAL_EOF
 		$0 == "reload_sing_box_config_in_place() {" { print "zm_reload_sing_box_config_in_place_unlocked() {"; r++; next }
 		$0 == "    if ! kill -HUP \"$sing_box_pid\" 2>/dev/null; then" { print "    zm_rulesets_ensure \"$config_path\""; h++ }
 		$0 == "    /etc/init.d/sing-box start" { print "    zm_rulesets_ensure"; s++ }
+		$0 ~ /^    hash_after=/ { print "    zm_bypass_inbounds_fix \"$config_path\""; ha++ }
 		m && !mb && $0 == "        config_load \"$NETSHIFT_CONFIG\"" {
 			print "        # ZM_SERIAL: sing-box is down because another NetShift operation is restarting it, not a crash"
 			print "        zm_serial_busy && continue"
@@ -16398,7 +17013,7 @@ ZM_FK_SERIAL_EOF
 		}
 		m && $0 == "            log \"Recovery restart failed, will retry\" \"error\"" { mu++ }
 		{ print }
-		END { exit (bad || d != 1 || r != 1 || h != 1 || s != 1 || mb != 1 || ml != 2 || mu != 2) ? 1 : 0 }' "$f" > "$tmp" ||
+		END { exit (bad || d != 1 || r != 1 || h != 1 || s != 1 || mb != 1 || ml != 2 || mu != 2 || ha != 1) ? 1 : 0 }' "$f" > "$tmp" ||
 		{ rm -f "$tmp" "$tmp.blk"; return 0; }
 	if sh -n "$tmp" && chmod 0755 "$tmp"; then
 		mv -f "$tmp" "$f"
@@ -17800,7 +18415,7 @@ _fk_sbext_report() {
 			echo "   Остался каталог загрузки: $d"
 			for f in "$d"/*; do
 				if [ -f "$f" ]; then
-					n="$(wc -c < "$f" 2> /dev/null | tr -d ' ')"
+					n="$({ wc -c < "$f"; } 2>/dev/null | tr -d ' ')"
 					note=""
 					case "$n" in
 						15943867) note=" — архив обычной сборки, целый" ;;
@@ -17814,7 +18429,7 @@ _fk_sbext_report() {
 		fi
 	done
 	if [ -f /usr/bin/sing-box ]; then
-		sz="$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')"
+		sz="$({ wc -c < /usr/bin/sing-box; } 2>/dev/null | tr -d ' ')"
 		ver="$(/usr/bin/sing-box version 2> /dev/null | head -n1 | awk '{print $NF}')"
 		if [ -n "$ver" ]; then
 			echo "   Сейчас на месте: sing-box $ver, ${sz:-?} байт"
@@ -17895,8 +18510,8 @@ _fk_sb_snapshot() {
 	[ -n "$v" ] || { echo "   · Снимок не делаем: текущее ядро не запускается"; return 0; }
 	rm -f "$dst"
 	if cp -p /usr/bin/sing-box "$dst" 2> /dev/null && sync 2> /dev/null; then
-		if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" = "$(wc -c < /usr/bin/sing-box 2> /dev/null | tr -d ' ')" ]; then
-			echo "   · Снимок прежнего ядра: sing-box $v ($(wc -c < "$dst" 2> /dev/null | tr -d ' ') байт)"
+		if [ "$({ wc -c < "$dst"; } 2>/dev/null | tr -d ' ')" = "$({ wc -c < /usr/bin/sing-box; } 2>/dev/null | tr -d ' ')" ]; then
+			echo "   · Снимок прежнего ядра: sing-box $v ($({ wc -c < "$dst"; } 2>/dev/null | tr -d ' ') байт)"
 			return 0
 		fi
 	fi
@@ -17942,7 +18557,7 @@ _fk_sb_install_from_archive() {
 		[ -f "$tg" ] && tgz="$tg"
 	done
 	[ -n "$tgz" ] || { echo "   ! Скачанного архива не осталось — ставить напрямую не из чего"; return 1; }
-	tn="$(wc -c < "$tgz" 2> /dev/null | tr -d ' ')"
+	tn="$({ wc -c < "$tgz"; } 2>/dev/null | tr -d ' ')"
 	echo "   → Ставим ядро сами из скачанного архива ($tn байт), движок не участвует"
 	tar -tzf "$tgz" > /dev/null 2>&1 || { echo "   ✗ Архив повреждён — распаковать нельзя"; return 1; }
 	xd="/tmp/zm-sb-direct.$$"
@@ -17960,7 +18575,7 @@ _fk_sb_install_from_archive() {
 	fi
 	b="$xd/sing-box"
 	[ -f "$b" ] || { echo "   ✗ В архиве нет файла sing-box"; rm -rf "$xd"; return 1; }
-	sz="$(wc -c < "$b" 2> /dev/null | tr -d ' ')"
+	sz="$({ wc -c < "$b"; } 2>/dev/null | tr -d ' ')"
 	case "$sz" in ''|*[!0-9]*) echo "   ✗ Не удалось определить размер распакованного файла"; rm -rf "$xd"; return 1 ;; esac
 	mag="$(_fk_hex_at "$b" 4 0)"
 	if [ -n "$mag" ] && [ "$mag" != "7f454c46" ]; then
@@ -18024,7 +18639,7 @@ _fk_sb_install_from_archive() {
 	fi
 	sync
 	rm -rf "$xd"
-	if [ "$(wc -c < "$dst" 2> /dev/null | tr -d ' ')" != "$sz" ]; then
+	if [ "$({ wc -c < "$dst"; } 2>/dev/null | tr -d ' ')" != "$sz" ]; then
 		echo "   ✗ После записи размер не совпал — файл обрезан"
 		return 1
 	fi
@@ -19009,7 +19624,7 @@ _ow_flow_set() {
 		sw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q delete firewall.@defaults[0].flow_offloading_hw ;;
 		hw) uci -q set firewall.@defaults[0].flow_offloading=1; uci -q set firewall.@defaults[0].flow_offloading_hw=1 ;;
 	esac
-	uci -q commit firewall
+	_fw_commit
 	if [ "$m" != off ] && [ -f "$FW4_TPL" ]; then
 		if { [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && [ ! -f "$FT_ZAPRET_OFF" ] && [ "$(_flow_offloading_fix_applied)" = false ]; then
 			_fw4_offload_set keep 1 && logger -t zapret-manager "Flow Offloading: поправка для Zapret применена"
@@ -19018,18 +19633,18 @@ _ow_flow_set() {
 			_fw4_offload_set 1 keep && logger -t zapret-manager "Flow Offloading: поправка для Steer применена"
 		fi
 	fi
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	if [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! nft list table inet fw4 >/dev/null 2>&1; then
 		if [ -n "$o1" ]; then uci -q set firewall.@defaults[0].flow_offloading="$o1"; else uci -q delete firewall.@defaults[0].flow_offloading; fi
 		if [ -n "$o2" ]; then uci -q set firewall.@defaults[0].flow_offloading_hw="$o2"; else uci -q delete firewall.@defaults[0].flow_offloading_hw; fi
-		uci -q commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 		echo '{"error":"файрвол не принял этот режим — возвращён прежний"}'
 		return 1
 	fi
 	if [ "$m" = hw ] && [ -f "$FW4_TPL" ] && command -v nft >/dev/null 2>&1 && ! _ow_flow_hw_active; then
 		uci -q delete firewall.@defaults[0].flow_offloading_hw
-		uci -q commit firewall
+		_fw_commit
 		note="Чип роутера не умеет аппаратное ускорение — включено программное"
 		m=sw
 	fi
@@ -19788,8 +20403,8 @@ _pc_offload_off() {
 	if [ "$hw" = 1 ]; then uci -q set firewall.@defaults[0].flow_offloading_hw='0'; ch=1; fi
 	if [ "$sw" = 1 ]; then uci -q set firewall.@defaults[0].flow_offloading='0'; ch=1; fi
 	[ -n "$ch" ] || return 0
-	uci -q commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_fw_commit
+	_zm_fw_reload >/dev/null 2>&1
 	logger -t zapret-manager "Родительский контроль: аппаратное ускорение потока выключено — без этого уже открытые соединения обходят блокировку"
 	return 0
 }
@@ -19803,8 +20418,8 @@ _pc_offload_restore() {
 	if [ "$hw" = 1 ] || [ "$sw" = 1 ]; then
 		[ "$hw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading_hw='1'
 		[ "$sw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading='1'
-		uci -q commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 		logger -t zapret-manager "Родительский контроль: ускорение потока снова включено"
 		{ [ -x /etc/init.d/zapret ] || [ -x /etc/init.d/zapret2 ]; } && _ft_zapret_sync >/dev/null 2>&1
 	fi
@@ -20061,7 +20676,7 @@ _zao_off() {
 			_z2_stop >/dev/null 2>&1
 			"$i" disable >/dev/null 2>&1
 			if pgrep -f '^/opt/zapret2/' >/dev/null 2>&1 || pidof nfqws2 >/dev/null 2>&1; then
-				echo "!! $(_zao_name "$n") не остановился"; bad="$bad $(_zao_name "$n")"
+				_zn="$(_zao_name "$n")"; echo "!! $_zn не остановился"; bad="$bad $_zn"
 			else echo "   ✓ Остановлен и убран из автозапуска"; fi
 			continue
 		fi
@@ -20737,7 +21352,14 @@ _tsc_start() {
 	local t=0
 	[ -f "$TSC_STOP" ] && { echo "ОШИБКА: Tailscale остановлен кнопкой «Остановить» — запустите его кнопкой «Запустить»"; return 1; }
 	/etc/init.d/tailscale enable >/dev/null 2>&1
-	/etc/init.d/tailscale restart >/dev/null 2>&1
+	# tailscaled распаковывается из UPX (~0.5-1 с) и выполняет --cleanup при остановке.
+	# Немедленный restart часто вводит procd в respawn-loop — ждём фактического выхода.
+	/etc/init.d/tailscale stop >/dev/null 2>&1
+	local _w=0
+	while pgrep -f "[t]ailscaled" >/dev/null 2>&1 && [ "$_w" -lt 10 ]; do
+		sleep 1; _w=$((_w + 1))
+	done
+	/etc/init.d/tailscale start >/dev/null 2>&1
 	while [ "$t" -lt 20 ]; do
 		[ -n "$(_tsc_json | jsonfilter -e '@.BackendState' 2>/dev/null)" ] && { _tsc_prefs >/dev/null 2>&1; return 0; }
 		sleep 1; t=$((t + 1))
@@ -20882,6 +21504,55 @@ _tsc_fk() {
 	return 0
 }
 
+# DNS tailscaled для Exit Node: свежие сборки tailscale умеют procd_set_param group,
+# поэтому демону даём группу tsdns (GID 65533) и в nft заворачиваем только его DNS
+# на steerd (:5300). Клиенты Exit Node получают Fake-IP и попадают в туннели Steer
+# по доменным спискам, а dnsmasq роутера не трогаем совсем.
+_tsc_dns_group_setup() {
+	local gname=tsdns gid=65533
+	_tsc_installed || return 1
+	[ -x /etc/init.d/tailscale ] || return 1
+	grep -q "procd_set_param group" /etc/init.d/tailscale 2>/dev/null || return 1
+	if ! grep -q "^$gname:" /etc/group 2>/dev/null; then
+		grep -q ":$gid:" /etc/group 2>/dev/null && return 1
+		printf '%s:x:%s:\n' "$gname" "$gid" >> /etc/group
+	fi
+	uci -q set tailscale.settings.group="$gname"
+	uci -q commit tailscale
+	return 0
+}
+
+# Пишем/убираем nft-файл редиректа: только когда tailscaled жив, группа назначена
+# и Steer активен — иначе tailscaled остался бы вообще без DNS.
+_tsc_dns_nft_sync() {
+	local f="$TSC_DNS_NFT" want=0 new old
+	command -v nft >/dev/null 2>&1 || return 0
+	[ -d /usr/share/nftables.d ] || return 0
+	if _tsc_installed && _tsc_running && [ -f "$TSC_ON" ] \
+		&& _st_installed && [ ! -f "$ST_OFF" ] \
+		&& { _st_work || _st_owns "steer-spec"; } \
+		&& [ "$(uci -q get tailscale.settings.group 2>/dev/null)" = tsdns ]; then
+		want=1
+	fi
+	if [ "$want" = 1 ]; then
+		mkdir -p "${f%/*}"
+		new='chain tailscale_steer_dns_out {
+	type nat hook output priority dstnat - 2; policy accept;
+	meta skgid 65533 ip daddr 127.0.0.1 udp dport 53 counter redirect to :5300
+	meta skgid 65533 ip daddr 127.0.0.1 tcp dport 53 counter redirect to :5300
+}'
+		old="$(cat "$f" 2>/dev/null)"
+		[ "$old" = "$new" ] && return 0
+		printf '%s\n' "$new" > "$f"; chmod 644 "$f"
+		_zm_fw_reload >/dev/null 2>&1
+	else
+		[ -f "$f" ] || return 0
+		rm -f "$f"
+		_zm_fw_reload >/dev/null 2>&1
+	fi
+	return 0
+}
+
 _tsc_kick_bypass() {
 	local l="$TSC_DIR/kick.lock" w=0
 	mkdir -p "$TSC_DIR"
@@ -20957,18 +21628,18 @@ _tsc_setup() {
 		ch=1
 		echo "   ✓ Открыт порт UDP $p — для прямого соединения с телефоном"
 	fi
-	[ "$ch" = 1 ] && uci commit firewall
+	[ "$ch" = 1 ] && _fw_commit
 	t="$TSC_NFT.zmtmp"
 	mkdir -p "${TSC_NFT%/*}"
 	_tsc_nft_text > "$t"
 	if cmp -s "$t" "$TSC_NFT"; then rm -f "$t"; else mv -f "$t" "$TSC_NFT"; ch=1; echo "   ✓ IPv6 из Tailscale отклоняется сразу, размер пакетов подогнан под туннель"; fi
 	if [ "$ch" = 1 ]; then
 		if fw4 check >/dev/null 2>&1 || ! command -v fw4 >/dev/null 2>&1; then
-			/etc/init.d/firewall reload >/dev/null 2>&1
+			_zm_fw_reload >/dev/null 2>&1
 		else
 			rm -f "$TSC_NFT"
 			echo "!! firewall не принял правила IPv6 и MSS — они отключены, остальное работает"
-			/etc/init.d/firewall reload >/dev/null 2>&1
+			_zm_fw_reload >/dev/null 2>&1
 		fi
 	fi
 	if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" != 1 ]; then
@@ -21008,9 +21679,9 @@ _tsc_unsetup() {
 		case " $(uci -q get "firewall.$z.network") " in *" $TSC_NET "*) uci del_list "firewall.$z.network=$TSC_NET"; ch=1 ;; esac
 	fi
 	uci -q get "firewall.$TSC_FW_RULE" >/dev/null && { uci delete "firewall.$TSC_FW_RULE"; ch=1; }
-	[ "$ch" = 1 ] && uci commit firewall
+	[ "$ch" = 1 ] && _fw_commit
 	[ -f "$TSC_NFT" ] && { rm -f "$TSC_NFT"; ch=1; }
-	[ "$ch" = 1 ] && /etc/init.d/firewall reload >/dev/null 2>&1
+	[ "$ch" = 1 ] && _zm_fw_reload >/dev/null 2>&1
 	if uci -q get "network.$TSC_NET" >/dev/null; then
 		uci delete "network.$TSC_NET"; uci commit network
 		ubus call network reload >/dev/null 2>&1
@@ -21119,7 +21790,7 @@ _tsc_cron() {
 		grep -qF "$TSC_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
 	fi
 	sed -i "\\|$TSC_CRON_TAG|d" "$CRON_FILE" 2>/dev/null
-	[ "$1" = on ] && echo "$l" >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$l"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -21387,6 +22058,8 @@ do_tsc_install() {
 	_tsc_say "Запускаем службу Tailscale"
 	_tsc_start || return 1
 	echo "   ✓ Служба работает"
+	# Настраиваем DNS-редирект для Exit Node (tailscale ≥ 1.106.5)
+	_tsc_dns_group_setup && _tsc_dns_nft_sync || true
 	_tsc_setup
 	_tsc_say "Готово. Осталось войти в аккаунт Tailscale — кнопка «Войти» на этой странице"
 }
@@ -21435,6 +22108,11 @@ do_tsc_remove() {
 	_tsc_running && _zm_tmo 10 tailscale logout >/dev/null 2>&1
 	pkill -f 'tailscale (up|login)' >/dev/null 2>&1
 	if [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale stop >/dev/null 2>&1; /etc/init.d/tailscale disable >/dev/null 2>&1; fi
+	# Убираем DNS-редирект и uci-группу
+	_tsc_dns_nft_sync
+	uci -q delete tailscale.settings.group 2>/dev/null; uci -q commit tailscale 2>/dev/null || true
+	_tsc_dns_nft_sync
+	uci -q delete tailscale.settings.group 2>/dev/null; uci -q commit tailscale 2>/dev/null || true
 	killall tailscaled >/dev/null 2>&1
 	echo "   ✓ Служба остановлена"
 	_tsc_ip_rules_clean
@@ -21450,8 +22128,8 @@ do_tsc_remove() {
 
 _tsc_server_set() {
 	local srv key old st
-	srv="$(printf '%s' "$1" | head -n1 | cut -f1 | tr -d '\r ')"
-	key="$(printf '%s' "$1" | head -n1 | cut -s -f2 | tr -d '\r ')"
+	srv="$(printf '%s' "$(_zm_paste_norm "$1")" | head -n1 | cut -f1 | tr -d ' ')"
+	key="$(printf '%s' "$(_zm_paste_norm "$1")" | head -n1 | cut -s -f2 | tr -d ' ')"
 	srv="${srv%/}"
 	case "$srv" in
 		'') ;;
@@ -21597,6 +22275,539 @@ do_tsc_leftovers_clean() {
 	fi
 	echo "==> Готово: остатков нет"
 }
+# ===== WireGuard: удалённый доступ по белому IP =====
+# Свой WG-сервер на роутере: интерфейс zmwg, пиры — устройства (телефон, ноутбук),
+# входят в домашнюю зону firewall, поэтому видят роутер и локальную сеть.
+WGR_DIR="$ZM_STATE_DIR/wgrem"
+WGR_IF="zmwg"
+WGR_SET="$WGR_DIR/settings"
+WGR_PEERS="$WGR_DIR/peers"
+WGR_DEF_PORT="51820"
+
+_wgr_has() { [ "$(uci -q get "network.$WGR_IF")" = interface ]; }
+_wgr_tools() { command -v wg >/dev/null 2>&1; }
+_wgr_qrbin() { command -v qrencode >/dev/null 2>&1; }
+_wgr_kmod() { [ -d /sys/module/wireguard ] || grep -q '^wireguard ' /proc/modules 2>/dev/null || _pkg_is_installed kmod-wireguard; }
+_wgr_installed() { _wgr_tools && _wgr_kmod; }
+_wgr_genkey() { wg genkey 2>/dev/null; }
+
+_wgr_rid() {
+	local r i=0
+	while [ "$i" -lt 8 ]; do
+		r="$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+		case "$r" in
+			[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+			*) r="$(printf '%x' "$(( ($$ * 7919 + $(date +%s) + i * 104729) % 16777216 ))" 2>/dev/null)"; case "$r" in ''|*[!0-9a-f]*) r="a$$" ;; esac ;;
+		esac
+		[ -z "$(uci -q get "network.wgr_$r" 2>/dev/null)" ] && { printf '%s\n' "$r"; return 0; }
+		i=$((i + 1))
+	done
+	printf 'a%s%s\n' "$$" "$i"
+}
+
+# IPv4: четыре октета 0-255 без ведущих нулей (inet_pton такое не принимает)
+_wgr_v4() {
+	printf '%s' "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^[0-9]+$/) exit 1
+				if (length($i) > 3) exit 1
+				if (length($i) > 1 && substr($i, 1, 1) == "0") exit 1
+				if ($i + 0 > 255) exit 1
+			}
+			exit 0
+		}'
+}
+# то же, но с запретом «служебных» диапазонов (0/8, 127/8, 224+)
+_wgr_v4ok() {
+	_wgr_v4 "$1" || return 1
+	printf '%s' "$1" | awk -F. '$1 == 0 || $1 == 127 || $1 >= 224 { exit 1 }'
+}
+# первые три октета («/24-префикс») из адреса или CIDR
+_wgr_pfx() { printf '%s' "$1" | awk -F'[./]' '{ print $1 "." $2 "." $3 }'; }
+_wgr_port() {
+	local p
+	p="$(uci -q get "network.$WGR_IF.listen_port" 2>/dev/null)"
+	case "$p" in ''|*[!0-9]*) p="$WGR_DEF_PORT" ;; esac
+	[ "$p" -ge 1 ] && [ "$p" -le 65535 ] 2>/dev/null || p="$WGR_DEF_PORT"
+	echo "$p"
+}
+_wgr_addr() {
+	local a
+	a="$(uci -q get "network.$WGR_IF.addresses" 2>/dev/null | awk '{ print $1 }')"
+	[ -n "$a" ] || a="$(uci -q get "network.$WGR_IF.address" 2>/dev/null | awk '{ print $1 }')"
+	[ -n "$a" ] || a="10.77.0.1/24"
+	echo "$a"
+}
+_wgr_netof() { printf '%s' "$1" | awk -F/ '{ split($1, o, "."); print o[1] "." o[2] "." o[3] ".0/" (($2 == "" || $2 == 32) ? 24 : $2) }'; }
+_wgr_net() { _wgr_netof "$(_wgr_addr)"; }
+_wgr_get() { local v=""; [ -s "$WGR_SET" ] && v="$(sed -n "s/^$1=//p" "$WGR_SET" 2>/dev/null | head -n1)"; printf '%s' "$v"; }
+_wgr_ep() { local e; e="$(_wgr_get endpoint)"; [ -n "$e" ] || e="$(_zm_wan_ip 2>/dev/null)"; printf '%s' "$e"; }
+_wgr_ep_auto() { [ -z "$(_wgr_get endpoint)" ]; }
+_wgr_dns() { local d; d="$(_wgr_get dns)"; [ -n "$d" ] || d="$(_zm_lan_ip 2>/dev/null)"; [ -n "$d" ] || d="1.1.1.1"; printf '%s' "$d"; }
+_wgr_dns_auto() { [ -z "$(_wgr_get dns)" ]; }
+_wgr_full() { [ "$(_wgr_get full)" = 1 ]; }
+_wgr_lan_on() { [ "$(_wgr_get lan)" != 0 ]; }
+_wgr_enabled() { [ "$(uci -q get "network.$WGR_IF.auto")" != 0 ]; }
+_wgr_srv_pub() { local k; k="$(uci -q get "network.$WGR_IF.private_key" 2>/dev/null)"; [ -n "$k" ] || return 1; printf '%s' "$k" | wg pubkey 2>/dev/null; }
+_wgr_secs() { uci -q -X show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)=wireguard_$WGR_IF\$/\1/p"; }
+_wgr_peer_ip() { uci -q get "network.$1.allowed_ips" 2>/dev/null | awk '{ print $1 }' | sed 's|/[0-9]*$||'; }
+
+_wgr_lan_cidr() {
+	local d a=""
+	for d in $(_zm_lan_devs); do
+		[ "$d" = "$WGR_IF" ] && continue
+		a="$(ip -4 -o addr show dev "$d" 2>/dev/null | awk '{ split($4, p, "/"); if (p[2] != "" && p[2] + 0 < 32) { print $4; exit } }')"
+		[ -n "$a" ] && break
+	done
+	[ -n "$a" ] || return 1
+	_wgr_netof "$a"
+}
+_wgr_up() { ifstatus "$WGR_IF" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null | grep -qx true && echo 1; }
+_wgr_ifup() { ifup "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" up >/dev/null 2>&1; }
+_wgr_ifdown() { ifdown "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" down >/dev/null 2>&1; }
+# применить изменённый конфиг: netifd подхватывает новых пиров и порт только после перезапуска интерфейса
+_wgr_ifreload() { _wgr_ifdown; sleep 1; _wgr_ifup; }
+_wgr_default_subnet() {
+	local lan wan i
+	lan="$(_wgr_lan_cidr 2>/dev/null)"
+	wan="$(_zm_wan_ip 2>/dev/null)"
+	i=77
+	while [ "$i" -le 89 ]; do
+		case " ${lan:-x} ${wan:-x} " in *" 10.$i."*) i=$((i + 1)); continue ;; esac
+		echo "10.$i.0.1/24"; return 0
+	done
+	echo "10.90.0.1/24"
+}
+_wgr_next_ip() {
+	local base own y used p
+	own="$(_wgr_addr)"; base="${own%/*}"; own="${base##*.}"; base="${base%.*}"
+	used=" $own "
+	for p in $(_wgr_secs); do used="$used$(_wgr_peer_ip "$p") "; done
+	y=2
+	while [ "$y" -le 254 ]; do
+		case "$used" in
+			*" $base.$y "*) y=$((y + 1)) ;;
+			*) echo "$base.$y"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+_wgr_zone_sec() { _zm_zone_sec "$(_zm_lan_zone)"; }
+_wgr_zone_ok() { local zs; zs="$(_wgr_zone_sec)" || return 1; case " $(uci -q get "firewall.$zs.network") " in *" $WGR_IF "*) return 0 ;; esac; return 1; }
+_wgr_rule_ok() {
+	[ "$(uci -q get firewall.zm_wgr_allow.enabled)" != 0 ] || return 1
+	[ "$(uci -q get firewall.zm_wgr_allow.proto)" = udp ] || return 1
+	[ "$(uci -q get firewall.zm_wgr_allow.dest_port)" = "$(_wgr_port)" ] || return 1
+	[ "$(uci -q get firewall.zm_wgr_allow.src)" = "$(_zm_wan_zone)" ] || return 1
+	[ "$(uci -q get firewall.zm_wgr_allow.target)" = ACCEPT ]
+}
+
+# 0 — что-то поправили (нужен reload firewall), 1 — менять нечего
+_wgr_fw_apply() {
+	local zs p ch=0
+	zs="$(_wgr_zone_sec)"
+	if [ -n "$zs" ] && ! _wgr_zone_ok; then
+		uci -q add_list "firewall.$zs.network=$WGR_IF"
+		ch=1
+	fi
+	if ! _wgr_rule_ok; then
+		p="$(_wgr_port)"
+		uci -q set firewall.zm_wgr_allow=rule
+		uci -q set firewall.zm_wgr_allow.name='WireGuard (Zapret Manager)'
+		uci -q set firewall.zm_wgr_allow.family='ipv4'
+		uci -q set firewall.zm_wgr_allow.proto='udp'
+		uci -q set firewall.zm_wgr_allow.src="$(_zm_wan_zone)"
+		uci -q set firewall.zm_wgr_allow.dest_port="$p"
+		uci -q set firewall.zm_wgr_allow.target='ACCEPT'
+		uci -q delete firewall.zm_wgr_allow.enabled 2>/dev/null
+		ch=1
+	fi
+	[ "$ch" = 1 ] || return 1
+	uci -q commit firewall 2>/dev/null
+	return 0
+}
+_wgr_fw_reload() { [ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1; }
+
+_wgr_if_apply() {
+	local port="$1" subnet="$2" k
+	[ "$(uci -q get "network.$WGR_IF")" = interface ] || uci -q set "network.$WGR_IF=interface"
+	uci -q set "network.$WGR_IF.proto=wireguard"
+	k="$(uci -q get "network.$WGR_IF.private_key" 2>/dev/null)"
+	[ -n "$k" ] || uci -q set "network.$WGR_IF.private_key=$(_wgr_genkey)"
+	uci -q set "network.$WGR_IF.listen_port=$port"
+	uci -q delete "network.$WGR_IF.addresses" 2>/dev/null
+	uci -q add_list "network.$WGR_IF.addresses=$subnet"
+	uci -q set "network.$WGR_IF.address=$subnet"
+	uci commit network 2>/dev/null
+}
+
+_wgr_peer_conf() {
+	local sec="$1" kf="$WGR_PEERS/$1.key" priv="" psk="" ip="" spub ep port dns allowed cidr
+	spub="$(_wgr_srv_pub)" || return 1
+	[ -n "$spub" ] || return 1
+	[ -s "$kf" ] || return 1
+	priv="$(sed -n 's/^priv=//p' "$kf" | head -n1)"
+	psk="$(sed -n 's/^psk=//p' "$kf" | head -n1)"
+	[ -n "$priv" ] || return 1
+	ip="$(_wgr_peer_ip "$sec")"
+	[ -n "$ip" ] || return 1
+	ep="$(_wgr_ep)"; port="$(_wgr_port)"; dns="$(_wgr_dns)"
+	[ -n "$ep" ] || return 1
+	if _wgr_full; then
+		allowed="0.0.0.0/0"
+	else
+		allowed="$(_wgr_net)"
+		cidr="$(_wgr_lan_cidr 2>/dev/null)"
+		_wgr_lan_on && [ -n "$cidr" ] && allowed="$allowed, $cidr"
+	fi
+	printf '[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n\n[Peer]\nPublicKey = %s\n' "$priv" "$ip" "$dns" "$spub"
+	[ -n "$psk" ] && printf 'PresharedKey = %s\n' "$psk"
+	printf 'Endpoint = %s:%s\nAllowedIPs = %s\nPersistentKeepalive = 25\n' "$ep" "$port" "$allowed"
+}
+
+_wgr_qr_uri() {
+	local f q
+	_wgr_qrbin || return 1
+	f="/tmp/zm-wgr-qr.$$.png"
+	( umask 077; printf '%s\n' "$1" | qrencode -t PNG -s 6 -m 2 -o "$f" 2>/dev/null )
+	if [ -s "$f" ]; then
+		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		rm -f "$f"
+		[ -n "$q" ] && { printf 'data:image/png;base64,%s' "$q"; return 0; }
+	fi
+	rm -f "$f"
+	f="/tmp/zm-wgr-qr.$$.svg"
+	( umask 077; printf '%s\n' "$1" | qrencode -t SVG -s 6 -m 2 -o "$f" 2>/dev/null )
+	if [ -s "$f" ]; then
+		q="$(base64 "$f" 2>/dev/null | tr -d '\r\n')"
+		rm -f "$f"
+		[ -n "$q" ] && { printf 'data:image/svg+xml;base64,%s' "$q"; return 0; }
+	fi
+	rm -f "$f"
+	return 1
+}
+
+_wgr_dump() { _wgr_up >/dev/null && wg show "$WGR_IF" dump 2>/dev/null; }
+
+_wgr_peer_json() {
+	local sec="$1" dump="$2" name tid ip pub hs=0 rx=0 tx=0 pep="" hk=false line
+	name="$(uci -q get "network.$sec.description" 2>/dev/null)"
+	name="$(printf '%s' "$name" | tr -d '\r\n\t')"
+	[ -n "$name" ] || name="$sec"
+	pub="$(uci -q get "network.$sec.public_key" 2>/dev/null)"
+	ip="$(_wgr_peer_ip "$sec")"
+	[ -f "$WGR_PEERS/$sec.key" ] && hk=true
+	if [ -n "$dump" ] && [ -n "$pub" ]; then
+		line="$(printf '%s\n' "$dump" | awk -v pk="$pub" 'NR > 1 && $1 == pk { print; exit }')"
+		if [ -n "$line" ]; then
+			hs="$(printf '%s' "$line" | awk '{ print $5 }')"
+			rx="$(printf '%s' "$line" | awk '{ print $6 }')"
+			tx="$(printf '%s' "$line" | awk '{ print $7 }')"
+			pep="$(printf '%s' "$line" | awk '{ print $3 }')"
+		fi
+	fi
+	case "$hs" in ''|*[!0-9]*) hs=0 ;; esac
+	case "$rx" in ''|*[!0-9]*) rx=0 ;; esac
+	case "$tx" in ''|*[!0-9]*) tx=0 ;; esac
+	printf '{"id":"%s","name":"%s","ip":"%s","pub":"%s","hs":%s,"rx":%s,"tx":%s,"ep":"%s","has_key":%s}' \
+		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$hs" "$rx" "$tx" "$(esc "$pep")" "$hk"
+}
+
+_wgr_peers_json() {
+	local dump secs p sep="" out=""
+	dump="$(_wgr_dump)"
+	secs="$(for p in $(_wgr_secs); do echo "$(_wgr_peer_ip "$p" | awk -F. '{ print $4 }') $p"; done | sort -n | awk '{ print $2 }')"
+	for p in $secs; do
+		out="$out$sep$(_wgr_peer_json "$p" "$dump")"; sep=","
+	done
+	printf '%s' "$out"
+}
+
+# есть ли пересылка «домашняя зона → WAN» (нужна для режима «весь интернет через роутер»)
+_wgr_fwd_ok() {
+	local lz wz f
+	lz="$(_zm_lan_zone)"; wz="$(_zm_wan_zone)"
+	for f in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding\$/\1/p"); do
+		[ "$(uci -q get "firewall.$f.src")" = "$lz" ] && [ "$(uci -q get "firewall.$f.dest")" = "$wz" ] && return 0
+	done
+	return 1
+}
+wgr_status() {
+	local installed=false tools=false kmod=false qr=false have=false up=false en=true zone=false rule=false fwd=false
+	local port subnet addr lanip lancidr wip grey=true ep="" epauto=true dns="" dnsauto=true full=false lan=true
+	local job=false pcount=0 peers p
+	_wgr_tools && tools=true
+	_wgr_kmod && kmod=true
+	_wgr_qrbin && qr=true
+	$tools && $kmod && installed=true
+	_wgr_has && have=true
+	$have && _wgr_up >/dev/null && up=true
+	$have && _wgr_enabled || en=false
+	$have && _wgr_zone_ok && zone=true
+	$have && _wgr_rule_ok && rule=true
+	_wgr_fwd_ok && fwd=true
+	port="$(_wgr_port)"
+	subnet="$(_wgr_addr)"
+	addr="${subnet%/*}"
+	lanip="$(_zm_lan_ip 2>/dev/null)"
+	lancidr="$(_wgr_lan_cidr 2>/dev/null)"
+	wip="$(_zm_wan_ip 2>/dev/null)"
+	[ -n "$wip" ] && { _zm_ip_grey "$wip" && grey=true || grey=false; }
+	ep="$(_wgr_ep)"; _wgr_ep_auto && epauto=true || epauto=false
+	dns="$(_wgr_dns)"; _wgr_dns_auto && dnsauto=true || dnsauto=false
+	_wgr_full && full=true
+	_wgr_lan_on && lan=true || lan=false
+	_job_alive wgr && job=true
+	peers="$(_wgr_peers_json)"
+	for p in $(_wgr_secs); do pcount=$((pcount + 1)); done
+	printf '{"installed":%s,"tools":%s,"kmod":%s,"qrencode":%s,"have":%s,"up":%s,"enabled":%s,' "$installed" "$tools" "$kmod" "$qr" "$have" "$up" "$en"
+	printf '"port":%s,"subnet":"%s","address":"%s","lan_ip":"%s","lan_cidr":"%s",' "$port" "$(esc "$subnet")" "$(esc "$addr")" "$(esc "$lanip")" "$(esc "$lancidr")"
+	printf '"wan_ip":"%s","wan_grey":%s,"endpoint":"%s","endpoint_auto":%s,"dns":"%s","dns_auto":%s,' "$(esc "$wip")" "$grey" "$(esc "$ep")" "$epauto" "$(esc "$dns")" "$dnsauto"
+	printf '"full":%s,"lan":%s,"fwd":%s,"zone":%s,"rule_ok":%s,"up_state":"%s","job":%s,"peers":[%s],"peers_count":%s}\n' \
+		"$full" "$lan" "$fwd" "$zone" "$rule" "$([ "$up" = true ] && echo up || { $have && echo down || echo none; })" "$job" "$peers" "$pcount"
+}
+
+_wgr_peer_add() {
+	local name="$1" sec pub priv psk ip
+	_wgr_installed && _wgr_has || { echo '{"error":"WireGuard не установлен"}'; return 1; }
+	name="$(printf '%s' "$name" | tr -d '\r\n\t' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+	[ -n "$name" ] || name="Устройство"
+	[ "${#name}" -le 80 ] || { echo '{"error":"слишком длинное имя устройства — до 40 символов"}'; return 1; }
+	ip="$(_wgr_next_ip)" || { echo '{"error":"в подсети туннеля закончились свободные адреса"}'; return 1; }
+	priv="$(_wgr_genkey)"; [ -n "$priv" ] || { echo '{"error":"не удалось создать ключ WireGuard"}'; return 1; }
+	pub="$(printf '%s' "$priv" | wg pubkey 2>/dev/null)"; [ -n "$pub" ] || { echo '{"error":"не удалось создать ключ WireGuard"}'; return 1; }
+	psk="$(wg genpsk 2>/dev/null)"
+	sec="wgr_$(_wgr_rid)"
+	uci -q set "network.$sec=wireguard_$WGR_IF"
+	uci -q set "network.$sec.description=$name"
+	uci -q set "network.$sec.public_key=$pub"
+	[ -n "$psk" ] && uci -q set "network.$sec.preshared_key=$psk"
+	uci -q add_list "network.$sec.allowed_ips=$ip/32"
+	uci -q set "network.$sec.persistent_keepalive=25"
+	uci -q set "network.$sec.route_allowed_ips=1"
+	uci commit network 2>/dev/null
+	mkdir -p "$WGR_PEERS" 2>/dev/null; chmod 700 "$WGR_DIR" "$WGR_PEERS" 2>/dev/null
+	if ! printf 'priv=%s\npsk=%s\n' "$priv" "$psk" > "$WGR_PEERS/$sec.key" 2>/dev/null; then
+		rm -f "$WGR_PEERS/$sec.key" 2>/dev/null
+		uci -q delete "network.$sec"
+		uci commit network 2>/dev/null
+		echo '{"error":"не удалось сохранить ключ устройства на роутере — проверьте свободное место"}'
+		return 1
+	fi
+	chmod 600 "$WGR_PEERS/$sec.key" 2>/dev/null
+	_wgr_enabled && { _wgr_ifreload; sleep 1; }
+	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s"}\n' "$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")"
+}
+
+_wgr_peer_del() {
+	local sec="$1"
+	case "$sec" in ''|*[!A-Za-z0-9_]*) echo '{"error":"неверный профиль"}'; return 1 ;; esac
+	[ "$(uci -q get "network.$sec")" = "wireguard_$WGR_IF" ] || { echo '{"error":"профиль не найден"}'; return 1; }
+	uci -q delete "network.$sec"
+	uci commit network 2>/dev/null
+	rm -f "$WGR_PEERS/$sec.key"
+	_wgr_enabled && { _wgr_ifreload; sleep 1; }
+	printf '{"ok":true}\n'
+}
+
+_wgr_peer_info() {
+	local sec="$1" cfg qr="" name ip pub
+	case "$sec" in ''|*[!A-Za-z0-9_]*) echo '{"error":"неверный профиль"}'; return 1 ;; esac
+	[ "$(uci -q get "network.$sec")" = "wireguard_$WGR_IF" ] || { echo '{"error":"профиль не найден"}'; return 1; }
+	[ -s "$WGR_PEERS/$sec.key" ] || { echo '{"error":"на роутере не осталось ключа этого профиля — удалите устройство и добавьте заново"}'; return 1; }
+	[ -n "$(_wgr_ep)" ] || { echo '{"error":"не определён адрес подключения — укажите белый IP или домен в настройках"}'; return 1; }
+	cfg="$(_wgr_peer_conf "$sec")" || { echo '{"error":"не удалось собрать конфиг — проверьте настройки и ключ интерфейса"}'; return 1; }
+	qr="$(_wgr_qr_uri "$cfg")"
+	name="$(uci -q get "network.$sec.description" 2>/dev/null | tr -d '\r\n\t')"
+	ip="$(_wgr_peer_ip "$sec")"
+	pub="$(uci -q get "network.$sec.public_key" 2>/dev/null)"
+	printf '{"ok":true,"id":"%s","name":"%s","ip":"%s","pub":"%s","config":"%s","qr":"%s","has_qr":%s}\n' \
+		"$(esc "$sec")" "$(esc "$name")" "$(esc "$ip")" "$(esc "$pub")" "$(esc_ml "$cfg")" "$qr" "$([ -n "$qr" ] && echo true || echo false)"
+}
+
+_wgr_set() {
+	local j="$1" port subnet ep dns full lan cursub curport err="" sn lo lan_cidr wip
+	port="$(printf '%s' "$j" | jsonfilter -e '@.port' 2>/dev/null)"
+	subnet="$(printf '%s' "$j" | jsonfilter -e '@.subnet' 2>/dev/null)"
+	ep="$(printf '%s' "$j" | jsonfilter -e '@.endpoint' 2>/dev/null)"
+	dns="$(printf '%s' "$j" | jsonfilter -e '@.dns' 2>/dev/null)"
+	full="$(printf '%s' "$j" | jsonfilter -e '@.full' 2>/dev/null)"
+	lan="$(printf '%s' "$j" | jsonfilter -e '@.lan' 2>/dev/null)"
+	case "$full" in true|false) ;; *) full=false ;; esac
+	case "$lan" in true|false) ;; *) lan=true ;; esac
+
+	case "$port" in ''|*[!0-9]*) err="Порт должен быть числом от 1 до 65535" ;; esac
+	if [ -z "$err" ]; then [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || err="Порт должен быть числом от 1 до 65535"; fi
+
+	if [ -z "$err" ]; then
+		case "$subnet" in
+			*/24) sn="${subnet%/24}" ;;
+			*/*) sn="" ;;
+			*) sn="$subnet" ;;
+		esac
+		if [ -z "$sn" ]; then err="Подсеть — адрес роутера в туннеле с маской /24, например 10.77.0.1/24"
+		elif ! _wgr_v4ok "$sn"; then err="Подсеть — адрес роутера в туннеле вида 10.77.0.1/24"
+		else
+			lo="${sn##*.}"
+			[ "$lo" -ge 1 ] && [ "$lo" -le 254 ] || err="Подсеть — последний октет адреса роутера от 1 до 254"
+		fi
+		if [ -z "$err" ]; then
+			lan_cidr="$(_wgr_lan_cidr 2>/dev/null)"
+			if [ -n "$lan_cidr" ] && [ "$(_wgr_pfx "$sn")" = "$(_wgr_pfx "$lan_cidr")" ]; then
+				err="Подсеть пересекается с домашней сетью $lan_cidr — выберите другую, например 10.77.0.1/24"
+			fi
+		fi
+		if [ -z "$err" ]; then
+			wip="$(_zm_wan_ip 2>/dev/null)"
+			if [ -n "$wip" ] && [ "$(_wgr_pfx "$sn")" = "$(_wgr_pfx "$wip")" ]; then
+				err="Подсеть пересекается с адресом WAN $wip — выберите другую, например 10.77.0.1/24"
+			fi
+		fi
+	fi
+
+	if [ -z "$err" ] && [ -n "$ep" ]; then
+		case "$ep" in
+			*[!0-9.]*) printf '%s' "$ep" | grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' && [ "${#ep}" -le 253 ] || err="Адрес подключения — домен DDNS (например, house.ddns.net) или IPv4 без порта и схемы" ;;
+			*) _wgr_v4ok "$ep" || err="Адрес подключения — некорректный IPv4" ;;
+		esac
+	fi
+
+	if [ -z "$err" ] && [ -n "$dns" ]; then
+		local d out="" ok=1
+		for d in $(printf '%s' "$dns" | tr ',;' '  '); do
+			if _wgr_v4ok "$d"; then out="$out${out:+, }$d"; else ok=0; break; fi
+		done
+		[ "$ok" = 1 ] && [ -n "$out" ] || err="DNS — укажите IPv4-адреса через запятую, например 1.1.1.1, 8.8.8.8"
+		dns="$out"
+	fi
+
+	[ -n "$err" ] && { printf '{"error":"%s"}\n' "$(esc "$err")"; return 1; }
+
+	mkdir -p "$WGR_DIR" 2>/dev/null
+	local tmp="$WGR_SET.$$"
+	if ! { printf 'endpoint=%s\n' "$ep"; printf 'dns=%s\n' "$dns"; printf 'full=%s\n' "$([ "$full" = true ] && echo 1 || echo 0)"; printf 'lan=%s\n' "$([ "$lan" = false ] && echo 0 || echo 1)"; } > "$tmp" 2>/dev/null ||
+		! mv -f "$tmp" "$WGR_SET" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null
+		echo '{"error":"не удалось сохранить настройки на роутере"}'; return 1
+	fi
+	chmod 600 "$WGR_SET" 2>/dev/null
+
+	if _wgr_has; then
+		local ch=0 s h nip sub="$sn/24"
+		curport="$(_wgr_port)"; cursub="$(_wgr_addr)"
+		[ "$port" != "$curport" ] && { uci -q set "network.$WGR_IF.listen_port=$port"; ch=1; }
+		if [ "$sn" != "${cursub%/*}" ]; then
+			for s in $(_wgr_secs); do
+				h="$(_wgr_peer_ip "$s")"; h="${h##*.}"
+				case "$h" in ''|*[!0-9]*|0) continue ;; esac
+				nip="${sn%.*}.$h"
+				uci -q delete "network.$s.allowed_ips" 2>/dev/null
+				uci -q add_list "network.$s.allowed_ips=$nip/32"
+			done
+			uci -q delete "network.$WGR_IF.addresses" 2>/dev/null
+			uci -q add_list "network.$WGR_IF.addresses=$sub"
+			uci -q set "network.$WGR_IF.address=$sub"
+			ch=1
+		fi
+		if [ "$ch" = 1 ]; then uci -q commit network 2>/dev/null; fi
+		if _wgr_fw_apply; then _wgr_fw_reload; fi
+		if [ "$ch" = 1 ] && _wgr_enabled; then _wgr_ifreload; sleep 1; fi
+	fi
+	printf '{"ok":true}\n'
+}
+
+do_wgr_install() {
+	local subnet port
+	echo "==> Ставим WireGuard (удалённый доступ по белому IP)"
+	if ! _wgr_tools || ! _wgr_kmod; then
+		_zm_pkg_update
+		_zm_pkg_add kmod-wireguard wireguard-tools
+		_wgr_tools || { echo "ОШИБКА: не установился wireguard-tools — нет команды wg"; return 1; }
+		[ -d /sys/module/wireguard ] || modprobe wireguard >/dev/null 2>&1
+		_wgr_kmod || { echo "ОШИБКА: модуль ядра wireguard не загрузился — проверьте пакет kmod-wireguard"; return 1; }
+	else
+		echo "==> Пакеты WireGuard уже установлены"
+	fi
+	if ! _wgr_qrbin; then
+		_zm_pkg_add qrencode >/dev/null 2>&1 || echo "   ! QR-коды недоступны: пакет qrencode не установился — конфиги можно копировать текстом"
+	fi
+	if _wgr_has; then subnet="$(_wgr_addr)"; else subnet="$(_wgr_default_subnet)"; fi
+	port="$(_wgr_port)"
+	_wgr_if_apply "$port" "$subnet"
+	echo "==> Интерфейс $WGR_IF: адрес $subnet, порт UDP $port"
+	if _wgr_fw_apply; then _wgr_fw_reload; fi
+	echo "==> Интерфейс в домашней зоне firewall, UDP $port открыт с WAN"
+	_wgr_enabled && _wgr_ifreload
+	sleep 2
+	if [ -n "$(_wgr_up)" ]; then
+		echo "==> Готово: WireGuard работает"
+	else
+		echo "!! Интерфейс $WGR_IF пока не поднялся — подождите или нажмите «Перезапустить»"
+	fi
+	return 0
+}
+
+do_wgr_remove() {
+	local p zs others
+	echo "==> Удаляем WireGuard"
+	_wgr_ifdown
+	for p in $(_wgr_secs); do uci -q delete "network.$p"; done
+	[ "$(uci -q get "network.$WGR_IF")" = interface ] && uci -q delete "network.$WGR_IF"
+	uci -q delete firewall.zm_wgr_allow
+	zs="$(_wgr_zone_sec)"
+	[ -n "$zs" ] && uci -q del_list "firewall.$zs.network=$WGR_IF"
+	uci commit network 2>/dev/null
+	uci commit firewall 2>/dev/null
+	_wgr_fw_reload
+	rm -rf "$WGR_DIR"
+	others="$(uci -q show network 2>/dev/null | grep -c "\.proto='wireguard'")"
+	if [ "${others:-0}" = 0 ]; then
+		_zm_pkg_del kmod-wireguard wireguard-tools qrencode
+	fi
+	echo "==> Готово: WireGuard удалён"
+	return 0
+}
+
+wgr_action() {
+	local a="${1:-}" m="${2:-}" j
+	case "$a" in
+		install|remove)
+			_job_alive wgr && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			if j="$(_zm_busy_job)"; then printf '{"error":"%s"}\n' "$(esc "Сейчас идёт операция: $j — дождитесь её окончания")"; return 1; fi
+			if [ "$a" = install ]; then job_start wgr do_wgr_install; else job_start wgr do_wgr_remove; fi
+			return 0 ;;
+	esac
+	_wgr_tools || { echo '{"error":"WireGuard не установлен"}'; return 1; }
+	case "$a" in
+		start|stop|restart)
+			_wgr_has || { echo '{"error":"интерфейс WireGuard ещё не создан"}'; return 1; } ;;
+	esac
+	case "$a" in
+		start)
+			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
+			_wgr_ifreload; sleep 2
+			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
+			printf '{"ok":true}\n' ;;
+		stop)
+			uci -q set "network.$WGR_IF.auto=0"; uci commit network 2>/dev/null
+			_wgr_ifdown
+			printf '{"ok":true}\n' ;;
+		restart)
+			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
+			_wgr_ifreload; sleep 2
+			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
+			printf '{"ok":true}\n' ;;
+		set) _wgr_set "$m" ;;
+		peer_add) _wgr_peer_add "$m" ;;
+		peer_del) _wgr_peer_del "$m" ;;
+		peer_info) _wgr_peer_info "$m" ;;
+		*) echo '{"error":"неизвестное действие"}' ;;
+	esac
+}
+
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/zapret.sh" << 'ZM_INSTALLER_EOF'
 zapret_pending() {
@@ -22012,7 +23223,7 @@ do_remove_zapret() {
 	_ft_zapret_gone
 	echo "   ✓ Задания Zapret убраны из расписания"
 	_zm_rm_listed zapret || rc=1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	_zm_rm_done "$rc" "Zapret"
 }
 
@@ -22632,8 +23843,9 @@ do_remove_zapret2() {
 	_zm_wipe /etc/config/zapret2 /etc/config/zapret2-opkg /etc/config/zapret2.apk-new /opt/zapret2 /etc/init.d/zapret2 /etc/rc.d/*zapret2 /etc/hotplug.d/*/*zapret2 /tmp/zapret2* &&
 		echo "   ✓ Файлы удалены, остатков нет" || rc=1
 	_zm_cron_drop 'zapret2' 'Zapret2'
+	rm -f "$Z2_MASQUE_FLAG"
 	_zm_rm_listed zapret2 || rc=1
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	_ft_zapret_gone
 	_zm_rm_done "$rc" "Zapret2"
 }
@@ -22853,6 +24065,9 @@ _z2c_put() {
 		src="$wsfix"
 		echo "   · секция WS-профиля приведена к рабочему виду Flowseal (ipcache-hostname=1 и домен googlevideo.com в начале, без filter_l7 и без list_hosts_youtube, ip_id=seq:ip_id_conn)" >&2
 	fi
+	if [ -f "$Z2_MASQUE_FLAG" ]; then
+		_z2_masque_inject "$src" || echo "   · стратегия MASQUE: не удалось вернуть секции в конфиг" >&2
+	fi
 	_z2_exclude_refresh || true
 	_z2c_up && run=true
 	cp "$Z2_CONF" "$prev" 2>/dev/null || { echo '{"error":"не удалось сохранить резервную копию"}'; return 1; }
@@ -22885,7 +24100,7 @@ z2_conf_set() {
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	[ -n "$1" ] || { echo '{"error":"файл пустой — сохранять нечего"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s' "$1" > "$new"
+	_zm_paste_norm "$1" > "$new"
 	_z2c_valid "$new" || { rm -f "$new"; echo '{"error":"это не похоже на конфиг Zapret2: нет секции zapret2 main или не закрыты кавычки"}'; return 1; }
 	_z2c_put "$new" || rc=1
 	rm -f "$new"
@@ -22960,7 +24175,7 @@ z2_strat_set() {
 	local in="$ZM_STATE_DIR/zapret2.strat.in" names="$ZM_STATE_DIR/zapret2.strat.names" cur="$ZM_STATE_DIR/zapret2.strat.cur" new="$ZM_STATE_DIR/zapret2.strat.new" rc=0
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' > "$in"
+	printf '%s\n' "$(_zm_paste_norm "$1")" | sed '/^[[:space:]]*$/d' > "$in"
 	[ -s "$in" ] || { rm -f "$in"; echo '{"error":"список стратегий пустой"}'; return 1; }
 	if grep -qvE '^[A-Za-z0-9_.-]+ [01]$' "$in"; then rm -f "$in"; echo '{"error":"неверный формат списка стратегий"}'; return 1; fi
 	cut -d' ' -f1 "$in" | LC_ALL=C sort > "$names"
@@ -22986,6 +24201,257 @@ z2_strat_set() {
 	_z2c_put "$new" || rc=1
 	rm -f "$in" "$names" "$cur" "$new"
 	return $rc
+}
+
+# --- стратегия MASQUE для Zapret2 -------------------------------------------------
+# То же, что блок MASQUE в Zapret: две секции strategy в самое начало конфига —
+# TCP (получение ключей api.cloudflareclient.com) и UDP (сам туннель consumer-masque).
+# Нужно, чтобы Zapret2 не мешал Steer получить ключи и поднять туннель.
+Z2_MASQUE_FLAG="$ZM_STATE_DIR/zapret2_masque"
+Z2_MASQUE_SEC_TCP="MASQUE"
+Z2_MASQUE_SEC_UDP="MASQUE_UDP"
+Z2_MASQUE_PORTS="${ZO_MASQUE_PORTS:-443,500,1701,4500,4443,8443,8095}"
+# 443 уже есть в nfqws_ports_* — добавляем только альтернативные порты
+Z2_MASQUE_PORTS_ADD="500,1701,4500,4443,8443,8095"
+
+# $1 — имя секции strategy: секция есть и включена (option enabled '1'; строки нет — включена)
+_z2_sec_enabled() {
+	[ -f "$Z2_CONF" ] && [ -n "$1" ] || return 1
+	tr -d '\r' < "$Z2_CONF" | awk -F"'" -v S="$1" '
+		/^config strategy / { if (cur == S) found = en; cur = $2; en = 1; next }
+		/^config / { if (cur == S) found = en; cur = ""; next }
+		cur != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		END { if (cur == S) found = en; exit !(found == 1) }'
+}
+
+_z2_masque_on() { _z2_sec_enabled "$Z2_MASQUE_SEC_TCP" && _z2_sec_enabled "$Z2_MASQUE_SEC_UDP"; }
+
+# $1 — файл конфига: обе секции MASQUE на месте, независимо от enabled
+_z2_masque_has() {
+	[ -f "$1" ] || return 1
+	tr -d '\r' < "$1" | awk -F"'" -v A="$Z2_MASQUE_SEC_TCP" -v B="$Z2_MASQUE_SEC_UDP" '
+		/^config strategy / { if ($2 == A) a = 1; if ($2 == B) b = 1 }
+		END { exit !(a && b) }'
+}
+
+# в конфиге остались только включённые секции MASQUE
+_z2_masque_only_on() {
+	_z2_masque_on || return 1
+	if tr -d '\r' < "$Z2_CONF" | awk -F"'" -v A="$Z2_MASQUE_SEC_TCP" -v B="$Z2_MASQUE_SEC_UDP" '
+		/^config strategy / { if (cur != "" && en && cur != A && cur != B) other = 1; cur = $2; en = 1; next }
+		/^config / { if (cur != "" && en && cur != A && cur != B) other = 1; cur = ""; next }
+		cur != "" && /^[ \t]*option enabled / { en = ($2 == "1") }
+		END { if (cur != "" && en && cur != A && cur != B) other = 1; exit (other ? 0 : 1) }'; then
+		return 1
+	fi
+	return 0
+}
+
+# две секции strategy: TCP (ключи) и UDP (туннель). Формат zapret2: --lua-desync, --payload.
+_z2_masque_body() {
+	printf '%s\n' \
+		"config strategy '$Z2_MASQUE_SEC_TCP'" \
+		"	option enabled '1'" \
+		"	option port '$Z2_MASQUE_PORTS'" \
+		"	list protocol 'tcp'" \
+		"	list filter_l3 'ipv4'" \
+		"	option script '--hostlist-domains=api.cloudflareclient.com,cloudflareclient.com" \
+		"--payload=tls_client_hello" \
+		"--lua-desync=fake:blob=blob_stun:tcp_seq=0:tcp_ack=-66000:badsum:repeats=8" \
+		"--lua-desync=multisplit:pos=1:seqovl=654:seqovl_pattern=blob_stun'" \
+		"" \
+		"config strategy '$Z2_MASQUE_SEC_UDP'" \
+		"	option enabled '1'" \
+		"	option port '$Z2_MASQUE_PORTS'" \
+		"	list protocol 'udp'" \
+		"	list filter_l3 'ipv4'" \
+		"	option script '--hostlist-domains=consumer-masque.cloudflareclient.com" \
+		"--ipset-ip=162.159.198.1,162.159.198.2" \
+		"--payload=quic_initial" \
+		"--lua-desync=fake:blob=blob_quic_initial_www_google_com:repeats=8'" \
+		""
+}
+
+# $1 — файл конфига, $2 — tcp|udp: option nfqws_ports_<...> из секции zapret2
+_z2f_ports_get() {
+	{ tr -d '\r' < "$1"; } 2>/dev/null | awk -v K="nfqws_ports_$2" '
+		/^config zapret2 / { f = 1; next }
+		f && /^config / { exit }
+		f && $1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
+}
+
+# $1 — список портов, $2 — что добавить
+_z2_plist_add() {
+	awk -v C="$1" -v A="$2" 'BEGIN {
+		n = split(C, c, ","); m = split(A, a, ",")
+		for (i = 1; i <= n; i++) if (c[i] != "" && !(c[i] in s)) { s[c[i]] = 1; o = o (o == "" ? "" : ",") c[i] }
+		for (i = 1; i <= m; i++) if (a[i] != "" && !(a[i] in s)) { s[a[i]] = 1; o = o (o == "" ? "" : ",") a[i] }
+		print o }'
+}
+
+# $1 — список, $2 — что убрать, $3 — чем занято у других стратегий
+_z2_plist_del() {
+	awk -v C="$1" -v X="$2" -v U="$3" 'BEGIN {
+		n = split(C, c, ","); m = split(X, x, ","); k = split(U, u, ",")
+		for (i = 1; i <= k; i++) if (u[i] != "") keep[u[i]] = 1
+		for (i = 1; i <= m; i++) if (x[i] != "") drop[x[i]] = 1
+		for (i = 1; i <= n; i++) if (c[i] != "" && !((c[i] in drop) && !(c[i] in keep))) o = o (o == "" ? "" : ",") c[i]
+		print o }'
+}
+
+# $1 — файл, $2 — add|del: порты MASQUE в nfqws_ports_tcp/udp (+del: не трогаем занятые чужими стратегиями)
+_z2_masque_ports() {
+	local f="$1" mode="$2" t u nt nu used tmp="$1.ports.$$"
+	t="$(_z2f_ports_get "$f" tcp)"; u="$(_z2f_ports_get "$f" udp)"
+	[ -n "$t" ] || [ -n "$u" ] || return 0
+	if [ "$mode" = add ]; then
+		nt="$(_z2_plist_add "$t" "$Z2_MASQUE_PORTS_ADD")"
+		nu="$(_z2_plist_add "$u" "$Z2_MASQUE_PORTS_ADD")"
+	else
+		used="$(tr -d '\r' < "$f" | awk -F"'" '
+			/^config strategy / { s = 1; next }
+			/^config / { s = 0; next }
+			s && /^[ \t]*option port / { print $2 }' | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | LC_ALL=C sort -u | tr '\n' ',')"
+		nt="$(_z2_plist_del "$t" "$Z2_MASQUE_PORTS_ADD" "$used")"
+		nu="$(_z2_plist_del "$u" "$Z2_MASQUE_PORTS_ADD" "$used")"
+	fi
+	[ "$nt" = "$t" ] && [ "$nu" = "$u" ] && return 0
+	tr -d '\r' < "$f" | awk -v T="$nt" -v U="$nu" -v Q="'" '
+		/^config zapret2 / { inm = 1 }
+		inm && /^config / && $0 !~ /^config zapret2 / { inm = 0 }
+		inm && /^[ \t]*option nfqws_ports_tcp / { printf "\toption nfqws_ports_tcp %s%s%s\n", Q, T, Q; next }
+		inm && /^[ \t]*option nfqws_ports_udp / { printf "\toption nfqws_ports_udp %s%s%s\n", Q, U, Q; next }
+		{ print }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f"
+	return 0
+}
+
+# $1 — файл конфига: добавить недостающие блоки blob, на которые ссылаются секции MASQUE
+_z2_masque_blobs() {
+	local f="$1" d="${Z2_FAKE_DIR:-/opt/zapret2/files/fake}" n tmp
+	for n in blob_stun blob_quic_initial_www_google_com; do
+		grep -q "^config blob '$n'" "$f" 2>/dev/null && continue
+		printf "\nconfig blob '%s'\n\toption path '%s/%s.bin'\n\toption enabled '1'\n" "$n" "$d" "${n#blob_}" >> "$f" || return 1
+	done
+	tmp="$f.blb.$$"
+	tr -d '\r' < "$f" | awk -v D="$d" -v Q="'" '
+		BEGIN { split("blob_stun blob_quic_initial_www_google_com", t, " "); for (i = 1; i <= 2; i++) want[t[i]] = 1 }
+		function flush(   p, k, i, out, found) {
+			if (buf == "") return
+			if (kind == "b" && (name in want) && !en) {
+				p = pth; if (p == "") p = D "/" substr(name, 6) ".bin"
+				if (system("test -f \"" p "\" 2>/dev/null") == 0) {
+					k = split(buf, L, "\n"); out = ""; found = 0
+					for (i = 1; i <= k; i++) {
+						if (L[i] ~ /^[ \t]*option enabled /) { L[i] = "\toption enabled " Q "1" Q; found = 1 }
+						out = out (i > 1 ? "\n" : "") L[i]
+					}
+					if (!found) {
+						k = split(buf, L, "\n")
+						out = L[1] "\n\toption enabled " Q "1" Q "\n"
+						for (i = 2; i <= k; i++) out = out L[i] (i < k ? "\n" : "")
+					}
+					buf = out
+				}
+			}
+			printf "%s", buf; buf = ""
+		}
+		/^config / {
+			flush()
+			kind = ""; name = ""; en = 0; pth = ""
+			if ($0 ~ /^config blob /) { split($0, a, Q); kind = "b"; name = a[2] }
+			buf = $0 "\n"; next
+		}
+		kind == "b" && /^[ \t]*option enabled / { split($0, a, Q); en = (a[2] == "1") }
+		kind == "b" && /^[ \t]*option path / { split($0, a, Q); pth = a[2] }
+		{ buf = buf $0 "\n" }
+		END { flush() }' > "$tmp" || { rm -f "$tmp"; return 1; }
+	if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+	cat "$tmp" > "$f"
+	rm -f "$tmp"
+	return 0
+}
+
+# $1 — файл конфига: добавить недостающие секции MASQUE в самое начало стратегий
+_z2_masque_inject() {
+	_z2_masque_has "$1" && return 0
+	local f="$1" bf="$1.mqb.$$" t="$1.mq.$$"
+	_z2_masque_body > "$bf" || return 1
+	tr -d '\r' < "$f" | awk -v B="$bf" -v S1="$Z2_MASQUE_SEC_TCP" -v S2="$Z2_MASQUE_SEC_UDP" -v Q="'" '
+		function flush() {
+			if (buf == "") return
+			if (kind == "s") {
+				if (cur == S1 || cur == S2) { buf = ""; return }
+				if (!ins) { printf "%s", body; ins = 1 }
+			}
+			printf "%s", buf; buf = ""
+		}
+		BEGIN { while ((getline l < B) > 0) body = body l "\n"; close(B) }
+		/^config / { flush(); kind = ""; cur = ""; if ($0 ~ /^config strategy /) { split($0, a, Q); kind = "s"; cur = a[2] } buf = $0 "\n"; next }
+		{ buf = buf $0 "\n" }
+		END { flush(); if (!ins) { if (NR) printf "\n"; printf "%s", body } }' > "$t" || { rm -f "$bf" "$t"; return 1; }
+	rm -f "$bf"
+	_z2c_valid "$t" || { rm -f "$t"; return 1; }
+	cat "$t" > "$f"; rm -f "$t"
+	return 0
+}
+
+# $1 — on | off | only: пересобрать конфиг и применить через _z2c_put (перезапуск Zapret2)
+_z2_masque_apply() {
+	local mode="$1" src="$ZM_STATE_DIR/zapret2.mq.$$" bf="$ZM_STATE_DIR/zapret2.mqb.$$" out rc=0
+	case "$mode" in on|off|only) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	_z2_masque_body > "$bf" || { rm -f "$bf"; return 1; }
+	tr -d '\r' < "$Z2_CONF" | awk -v M="$mode" -v S1="$Z2_MASQUE_SEC_TCP" -v S2="$Z2_MASQUE_SEC_UDP" -v Q="'" -v B="$bf" '
+		function flush() {
+			if (buf == "") return
+			if (kind == "s") {
+				if (cur == S1 || cur == S2) { buf = ""; return }
+				if (M == "off") { printf "%s", buf; buf = ""; return }
+				if (M == "only") { buf = ""; if (!ins) { printf "%s", body; ins = 1 } return }
+				if (!ins) { printf "%s", body; ins = 1 }
+			}
+			printf "%s", buf; buf = ""
+		}
+		BEGIN { while ((getline l < B) > 0) body = body l "\n"; close(B) }
+		/^config / { flush(); kind = ""; cur = ""; if ($0 ~ /^config strategy /) { split($0, a, Q); kind = "s"; cur = a[2] } buf = $0 "\n"; next }
+		{ buf = buf $0 "\n" }
+		END { flush(); if (M != "off" && !ins) { if (NR) printf "\n"; printf "%s", body } }' > "$src" || { rm -f "$bf" "$src"; echo '{"error":"не удалось собрать конфиг"}'; return 1; }
+	rm -f "$bf"
+	if [ "$mode" = off ]; then _z2_masque_ports "$src" del; else _z2_masque_ports "$src" add; _z2_masque_blobs "$src"; fi
+	_z2c_valid "$src" || { rm -f "$src"; echo '{"error":"полученный конфиг не прошёл проверку — файл не тронут"}'; return 1; }
+	if cmp -s "$src" "$Z2_CONF"; then
+		rm -f "$src"
+		if [ "$mode" = off ]; then rm -f "$Z2_MASQUE_FLAG"; else mkdir -p "$ZM_STATE_DIR"; : > "$Z2_MASQUE_FLAG"; fi
+		return 0
+	fi
+	[ "$mode" = off ] && rm -f "$Z2_MASQUE_FLAG"
+	out="$(_z2c_put "$src")"; rc=$?
+	rm -f "$src"
+	[ "$rc" = 0 ] || { printf '%s\n' "$out"; return 1; }
+	case "$mode" in
+		on|only) mkdir -p "$ZM_STATE_DIR"; : > "$Z2_MASQUE_FLAG" ;;
+	esac
+	return 0
+}
+
+# $1 — z2masque|z2masqueonly, $2 — on|off. Печатает status (как остальные переключатели).
+_z2_masque_toggle() {
+	local what="$1" val="$2" msg=""
+	case "$val" in on|off) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	case "$what" in
+		z2masque)
+			if [ "$val" = on ]; then _z2_masque_apply on || return 1; msg="стратегия MASQUE добавлена"
+			else _z2_masque_apply off || return 1; msg="стратегия MASQUE убрана"; fi ;;
+		z2masqueonly)
+			[ "$val" = on ] || { echo '{"error":"В стратегии уже только MASQUE — другую стратегию выберите в списке стратегий"}'; return 1; }
+			_z2_masque_apply only || return 1; msg="в стратегии оставлен только MASQUE" ;;
+		*) echo '{"error":"неизвестная настройка"}'; return 1 ;;
+	esac
+	logger -t zapret-manager "Zapret2: $msg"
+	status
+	return 0
 }
 
 Z2_FAKE_DIR=/opt/zapret2/files/fake
@@ -23185,7 +24651,7 @@ z2_blob_set() {
 	local in="$ZM_STATE_DIR/zapret2.blob.in" names="$ZM_STATE_DIR/zapret2.blob.names" cur="$ZM_STATE_DIR/zapret2.blob.cur" new="$ZM_STATE_DIR/zapret2.blob.new" rc=0
 	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
 	mkdir -p "$ZM_STATE_DIR"
-	printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' > "$in"
+	printf '%s\n' "$(_zm_paste_norm "$1")" | sed '/^[[:space:]]*$/d' > "$in"
 	[ -s "$in" ] || { rm -f "$in"; echo '{"error":"список блобов пустой"}'; return 1; }
 	if grep -qvE '^[A-Za-z0-9_.-]+ [01]$' "$in"; then rm -f "$in"; echo '{"error":"неверный формат списка блобов"}'; return 1; fi
 	cut -d' ' -f1 "$in" | LC_ALL=C sort > "$names"
@@ -23564,7 +25030,7 @@ strategy_set_v() {
 	if [ -n "$yv" ] && [ "$yv" != Yv08 ] && [ ! -f "$YV_OFF_FLAG" ] && [ ! -s "$(_yv_file)" ]; then
 		do_yv_download >/dev/null 2>&1
 	fi
-	if [ -n "$yv" ] && [ "$yv" != Yv08 ] && [ ! -f "$YV_OFF_FLAG" ] && [ -s "$(_yv_file)" ] && grep -qxF "#$yv" "$(_yv_file)"; then
+	_yvf_c="$(_yv_file)"; if [ -n "$yv" ] && [ "$yv" != Yv08 ] && [ ! -f "$YV_OFF_FLAG" ] && [ -s "$_yvf_c" ] && grep -qxF "#$yv" "$_yvf_c"; then
 		strategy_set_youtube "$yv" >/dev/null
 	elif [ -n "$yvk" ]; then
 		ZM_YV_FILE="$yvk"; strategy_set_youtube "$yv" >/dev/null; ZM_YV_FILE=""
@@ -23617,7 +25083,7 @@ do_add_fake_flow() {
 	[ -f "$CONF" ] || return 0
 	local d=/opt/zapret/files/fake f extra="" list="" n=0
 	mkdir -p "$d"
-	[ -s "$(_flowseal_file)" ] && extra=$(grep -oE "$d/[A-Za-z0-9_.-]+\.bin" "$(_flowseal_file)" | sed "s|^$d/||" | sort -u)
+	local _fslf; _fslf="$(_flowseal_file)"; [ -s "$_fslf" ] && extra=$(grep -oE "$d/[A-Za-z0-9_.-]+\.bin" "$_fslf" | sed "s|^$d/||" | sort -u)
 	for f in $FLOWSEAL_FAKES $extra; do
 		case "$f" in ACTIVE_*) continue ;; esac
 		case " $list " in *" $f "*) continue ;; esac
@@ -24088,7 +25554,7 @@ _hosts_auto_cron() {
 	mkdir -p /etc/crontabs 2>/dev/null
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	sed -i "/$HOSTS_AUTO_TAG\$/d" "$CRON_FILE"
-	[ "$1" = on ] && echo "$(( $(date +%s) / 7 % 50 + 5 )) 4 * * * /opt/zapret-manager-luci/backend.sh hosts_auto_tick >/dev/null 2>&1 $HOSTS_AUTO_TAG" >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$(( $(date +%s) / 7 % 50 + 5 )) 4 * * * /opt/zapret-manager-luci/backend.sh hosts_auto_tick >/dev/null 2>&1 $HOSTS_AUTO_TAG"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -24297,8 +25763,9 @@ hosts_file_get() {
 }
 
 hosts_file_set() {
-	local content="$1"
-	[ -n "$content" ] || { echo '{"error":"пустой файл — сохранение отменено"}'; return 1; }
+	local content
+	content="$(printf '%s' "$1" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//")"
+	[ -n "$(printf '%s' "$content" | tr -d ' \t')" ] || { echo '{"error":"пустой файл — сохранение отменено"}'; return 1; }
 	[ "$(printf '%s' "$content" | wc -c)" -gt "$HOSTS_EDIT_MAX" ] && { echo '{"error":"файл слишком большой для редактора"}'; return 1; }
 	cp "$HOSTS_FILE" "$HOSTS_FILE.zm-bak" 2>/dev/null
 	printf '%s\n' "$content" | tr -d '\r' > "$HOSTS_FILE.zmtmp" 2>/dev/null
@@ -24573,7 +26040,7 @@ _ft_zapret_sync() {
 	[ "$(_flow_offloading_fix_applied)" = true ] && return 0
 	_fw4_offload_set keep 1 || return 0
 	logger -t zapret-manager "Flow Offloading: включён — поправка для Zapret применена сама"
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -24583,7 +26050,7 @@ _ft_zapret_gone() {
 	[ "$(_flow_offloading_fix_applied)" = true ] || return 0
 	_fw4_offload_set keep 0 || return 0
 	echo "   ✓ Поправка Flow Offloading для Zapret убрана — Zapret на роутере больше нет"
-	_fw4_offload_on && /etc/init.d/firewall reload >/dev/null 2>&1
+	_fw4_offload_on && _zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -24640,7 +26107,7 @@ zapret_excl_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ZX_AUTO_TAG=|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh zapret_excl_tick >/dev/null 2>&1 $ZX_AUTO_TAG=$v" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh zapret_excl_tick >/dev/null 2>&1 $ZX_AUTO_TAG=$v"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true,"info":%s}\n' "$(_zl_info exclude)"
@@ -24670,7 +26137,7 @@ zapret_lists_status() {
 }
 
 _zl_tokens() {
-	tr -d "\r\"'\\\\" | tr ' \t,;' '\n\n\n\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^[A-Za-z][A-Za-z0-9+.-]*://##' -e 's#[/?].*$##' -e 's/:[0-9]*$//' -e 's/\.$//' | tr 'A-Z' 'a-z' | sed 's/^www\.\(.*\..*\)$/\1/' | awk 'NF && !s[$0]++'
+	tr -d "\r\"'\\\\" | sed "1s/^$(printf '\357\273\277')//" | tr ' \t,;' '\n\n\n\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^[A-Za-z][A-Za-z0-9+.-]*://##' -e 's#[/?].*$##' -e 's/:[0-9]*$//' -e 's/\.$//' | tr 'A-Z' 'a-z' | sed 's/^www\.\(.*\..*\)$/\1/' | awk 'NF && !s[$0]++'
 }
 
 _zl_dom_ok() { awk -v W="$1" '{ ok = ($0 ~ /^[^#\/[:space:]]+\.[^#\/.[:space:]]+$/) } W == "good" && ok { print } W == "bad" && !ok { n++ } END { if (W == "bad") print n + 0 }'; }
@@ -24747,7 +26214,7 @@ zapret_list_set() {
 	[ -x /etc/init.d/zapret ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	mkdir -p "$(dirname "$f")"
 	tmp="$f.zmtmp"
-	printf '%s\n' "$2" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF { for (i = 0; i < e; i++) print ""; e = 0; print; next } { e++ }' > "$tmp" || { rm -f "$tmp"; echo '{"error":"не удалось записать файл"}'; return 1; }
+	printf '%s\n' "$2" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF { for (i = 0; i < e; i++) print ""; e = 0; print; next } { e++ }' > "$tmp" || { rm -f "$tmp"; echo '{"error":"не удалось записать файл"}'; return 1; }
 	mv -f "$tmp" "$f"
 	chmod 644 "$f"
 	[ "$f" = "$ZX_HDR_FILE" ] && _zx_hdr_sync "$f"
@@ -24877,6 +26344,7 @@ _zo_reapply() {
 	[ -f "$ZO_RKN_FLAG" ] && _zo_rkn_patch
 	[ -f "$ZO_USER_FLAG" ] && [ ! -f "$ZO_RKN_FLAG" ] && _zo_user_patch
 	[ -n "$1" ] && _zo_wss_add
+	[ -f "$ZO_MASQUE_FLAG" ] && _zo_masque_add
 	return 0
 }
 
@@ -24918,6 +26386,10 @@ zapret_opt_set() {
 		logger -t zapret-manager "Zapret: трафик VPN $([ "$val" = on ] && echo "больше не обрабатывается" || echo "снова обрабатывается")"
 		status; return 0
 	fi
+	case "$what" in
+		z2masque|z2masqueonly)
+			_z2_masque_toggle "$what" "$val"; return $? ;;
+	esac
 	[ -x /etc/init.d/zapret ] && [ -f "$CONF" ] || { echo '{"error":"Zapret не установлен"}'; return 1; }
 	case "$what" in
 		rkn_src)
@@ -24989,6 +26461,27 @@ zapret_opt_set() {
 				off) _zo_wss_del || { echo '{"error":"блок стратегий Zapret (NFQWS_OPT) записан не так, как его пишет панель, — блок --wssize не тронут"}'; return 1; } ;;
 				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
 			esac ;;
+		masqueonly)
+			case "$val" in
+				on)
+					[ -f "$MAIN_OFF_FLAG" ] && { echo '{"error":"Основная стратегия выключена — сначала верните её"}'; return 1; }
+					mkdir -p "$ZM_STATE_DIR"
+					_zo_masque_only || { echo '{"error":"не удалось оставить только стратегию MASQUE: блок NFQWS_OPT записан не так, как его пишет панель"}'; return 1; }
+					: > "$ZO_MASQUE_FLAG" ;;
+				off) status; return 0 ;;
+				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
+			esac ;;
+		masque)
+			case "$val" in
+				on)
+					mkdir -p "$ZM_STATE_DIR"
+					: > "$ZO_MASQUE_FLAG"
+					_zo_masque_add || { rm -f "$ZO_MASQUE_FLAG"; echo '{"error":"не удалось добавить стратегию MASQUE: блок NFQWS_OPT записан не так, как его пишет панель"}'; return 1; } ;;
+				off)
+					rm -f "$ZO_MASQUE_FLAG"
+					_zo_masque_del || { echo '{"error":"блок стратегий Zapret (NFQWS_OPT) записан не так, как его пишет панель, — блок MASQUE не тронут"}'; return 1; } ;;
+				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
+			esac ;;
 		script)
 			case "$val" in
 				off) rm -f "$ZO_SCRIPT" ;;
@@ -25005,6 +26498,25 @@ zapret_opt_set() {
 	esac
 	zapret_restart
 	status
+}
+
+_hosts_ai_migrate() {
+	local b f
+	[ -s "$HOSTS_FILE" ] || return 1
+	f=0
+	for b in ai_openai ai_claude ai_gemini ai_aistudio ai_grok ai_copilot ai_deepl ai_elevenlabs ai_windsurf ai_trae ai_manus ai_notion; do
+		_hosts_legacy_ai "$b" | awk -v hf="$HOSTS_FILE" 'function n(s) { gsub(/\r/, "", s); gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+			BEGIN { while ((getline l < hf) > 0) have[n(l)] = 1; close(hf) }
+			{ k = n($0); if (k != "" && (k in have)) { f = 1; exit } }
+			END { exit !f }' && { _hosts_legacy_ai "$b" | _hosts_drop_lines; f=1; }
+	done
+	[ "$f" = 1 ] || return 1
+	if [ -f "$HOSTS_ON" ]; then
+		grep -v '^ai_' "$HOSTS_ON" > "$HOSTS_ON.t" && mv -f "$HOSTS_ON.t" "$HOSTS_ON"
+	fi
+	_hosts_dns_reload
+	logger -t zapret-manager "Hosts: адреса AI-сервисов убраны — эти блоки больше не поддерживаются"
+	return 0
 }
 
 _hosts_geo_migrate() {
@@ -25053,7 +26565,7 @@ _zs2_info() {
 	k="$(_zs2_kind)"
 	yv="$(_zs2_kv "$ZS2_DIR" yv)"; dv="$(_zs2_kv "$ZS2_DIR" dv)"; gv="$(_zs2_kv "$ZS2_DIR" gv)"
 	[ "$k" = v ] && [ ! -f "$ZS2_DIR/base" ] && { yv=off; dv=off; }
-	lab="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*//p' | sed 's/[[:space:]]*$//' | grep -viE '^(Gv0|nochange|customstart|customend|udp443|DoH)$' | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ *$//')"
+	lab="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*//p' | sed 's/[[:space:]]*$//' | grep -viE '^(Gv0|nochange|customstart|customend|udp443|DoH|MASQUE)$' | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ *$//')"
 	[ -z "$lab" ] && printf '%s\n' "$o" | grep -q '^[[:space:]]*--' && lab="своя"
 	vv="$(printf '%s\n' "$o" | sed -n 's/^#[[:space:]]*\(v[0-9]\+\)[[:space:]]*$/\1/p' | grep -xE 'v[0-9]+' | head -n1)"
 	[ "$k" = fs ] && fs="$(sed -n 's/^Flowseal //p' "$ZS2_SRC" 2>/dev/null | head -n1)"
@@ -25069,16 +26581,34 @@ _zs2_info() {
 	_zs2_xinfo "$o"
 }
 
+# «блок QUIC для YouTube» в секции — профиль UDP 443 без метки MASQUE
+_zs2_quic_yt() {
+	printf '%s\n' "$1" | awk '
+		BEGIN {
+			MK = "^#[ \t]*MASQUE[ \t]*$"
+			API = "^--hostlist-domains=api[.]cloudflareclient[.]com,cloudflareclient[.]com$"
+			MQ = "^--hostlist-domains=consumer-masque[.]cloudflareclient[.]com$"
+		}
+		function flush() { if (udp && !mq) hit = 1; udp = 0; mq = 0 }
+		$0 ~ MK || $0 ~ API || $0 ~ MQ { mq = 1 }
+		/^[ \t]*--filter-udp=/ {
+			v = $0; sub(/^[ \t]*--filter-udp=/, "", v); sub(/[ \t\r]+$/, "", v)
+			n = split(v, t, ",")
+			for (i = 1; i <= n; i++) if (t[i] == "443") udp = 1
+		}
+		$0 == "--new" { flush() }
+		END { flush(); exit !hit }' && printf true || printf false
+}
 _zs2_xinfo() {
 	local o="$1" k sep="" yt=false
 	_zs2_has() { if printf '%s\n' "$o" | grep -q "$@"; then printf true; else printf false; fi; }
 	printf '"x":{'
 	for k in $ZS2_XKEYS; do printf '%s"%s":"%s"' "$sep" "$k" "$(_zs2_kv "$ZS2_DIR" "$k")"; sep=","; done
-	printf '},"has":{"doh":%s,"rkn":%s,"ul":%s,"fits":%s,"wss":%s,"quic":%s,"ipid":%s,"xt":%s,"yt":%s}' \
+	printf '},"has":{"doh":%s,"rkn":%s,"ul":%s,"fits":%s,"wss":%s,"quic":%s,"ipid":%s,"xt":%s,"yt":%s,"masque":%s}' \
 		"$(_zs2_has -E "$ZO_DOH_MK")" "$(_zs2_has -xF -- "--hostlist=$ZO_RKN_FILE")" \
 		"$(if [ "$(_zs2_kv "$ZS2_DIR" ul)" = on ] && printf '%s\n' "$o" | grep -qxF -- "$ZO_USER_HL" && ! printf '%s\n' "$o" | grep -qxF -- "$ZO_EXCL_HL"; then printf true; else printf false; fi)" \
 		"$(if printf '%s\n' "$o" | grep -qxF -e "$ZO_EXCL_HL" -e "--hostlist=$ZO_RKN_FILE"; then printf true; else printf false; fi)" \
-		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_has -x -- '--filter-udp=443')" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")"
+		"$(_zs2_has -xF -- "$ZO_WSS")" "$(_zs2_quic_yt "$o")" "$(_zs2_has -xF -- "$ZO_IPID")" "$(_zs2_has '^#Gv[0-9]\+Xtreme$')" "$(_zs2_has -xF -- "$ZO_YT_HL")" "$(_zs2_has -xF -- '#MASQUE')"
 	printf ',"doh_doms":"%s","quic_blocked":%s,"rkn_count":%s,"ul_count":%s' "$(esc "$(_zo_doh_doms | sed 's/,/, /g')")" "$(_quic_blocked)" \
 		"$(n="$(grep -c '^[A-Za-z0-9*]' "$ZO_RKN_FILE" 2>/dev/null)"; echo "${n:-0}")" "$(_zo_user_count)"
 }
@@ -25135,7 +26665,7 @@ _zs2_stage() {
 					echo "$v" > "$D/src" ;;
 				main)
 					out="$(sed -n "/^[[:space:]]*option NFQWS_OPT '\$/,/^[[:space:]]*'\$/p" "$CONF" | sed '1d;$d' | grep -viE '^[[:space:]]*#[[:space:]]*nochange[[:space:]]*$')"
-					[ -n "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*#' | tr -d '[:space:]')" ] || { echo "основная стратегия пустая — скопировать нечего"; return 1; }
+					[ -n "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*#' | tr -d ' \t\r\n')" ] || { echo "основная стратегия пустая — скопировать нечего"; return 1; }
 					printf '%s\n' "$out" | tr -d '\r' > "$D/base"
 					_zs2_kset "$D" kind main; _zs2_reset "$D"; _zs2_xreset "$D"
 					echo "копия основной" > "$D/src" ;;
@@ -25222,7 +26752,15 @@ _zs2_stage() {
 							return 1
 						}
 						rm -f "$D/cur" ;;
+					masque)
+						_zs2_build "$D" > "$D/cur" || { echo "не удалось собрать стратегию секции"; return 1; }
+						grep -qx '#MASQUE' "$D/cur" || { rm -f "$D/cur"; echo "не удалось добавить стратегию MASQUE"; return 1; }
+						rm -f "$D/cur"
+						_zo_masque_ports_add ;;
 				esac
+			fi
+			if [ "$out" = off ] && [ "$f" = masque ] && ! _zo_masque_on; then
+				_zo_masque_ports_del
 			fi ;;
 		*) echo "неизвестное действие"; return 1 ;;
 	esac
@@ -26381,7 +27919,7 @@ _ws_live() {
 	[ -n "$p" ] || return 1
 	for p in $p; do
 		[ -r "/proc/$p/cmdline" ] || continue
-		tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- "$WS_SEC" && return 0
+		{ tr '\0' ' ' < "/proc/$p/cmdline"; } 2>/dev/null | grep -q -- "$WS_SEC" && return 0
 	done
 	return 1
 }
@@ -26453,7 +27991,7 @@ FS2_ULEX_SEC="list_hosts_user_exclude"
 
 _fs2_ulist_cur() {
 	local v
-	v="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v S="$FS2_ULIST_SEC" '
+	v="$({ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -F"'" -v S="$FS2_ULIST_SEC" '
 		/^config strategy / { split($0, a, "\047"); cur = a[2]; next }
 		cur == S && /^[ \t]*list hostlist / { if ($2 == "list_hosts_user") on = 1 }
 		END { print on + 0 }')"
@@ -26566,7 +28104,7 @@ _fs2_last_json() {
 _fs2_region_fp() {
 	local sec h
 	[ -f "$Z2_CONF" ] || return 1
-	sec="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+	sec="$({ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk '
 		/^config strategy / { ins = 1 }
 		!ins { next }
 		/^config / && !/^config strategy / { ins = 0; next }
@@ -26599,7 +28137,7 @@ _fs2_stamp_state() {
 _fs2_conf_ports() {
 	local k="nfqws_ports_$1"
 	[ -f "$Z2_CONF" ] || return 0
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="$k" '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -v K="$k" '
 		$1 == "option" && $2 == K { v = $3; gsub(/[\047"]/, "", v); printf "%s", v; exit }'
 }
 
@@ -26652,7 +28190,7 @@ _fs2_cur() {
 }
 
 _fs2_list_map() {
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk '
 		/^config list / { n = $0; sub(/^config list /, "", n); gsub(/\047/, "", n); gsub(/"/, "", n); nm = n; next }
 		/^[ \t]*option path / { p = $0; sub(/^[ \t]*option path /, "", p); gsub(/\047/, "", p); gsub(/"/, "", p); if (nm != "") { print nm "\t" p; nm = "" } }'
 }
@@ -26785,7 +28323,7 @@ _fs2_ports_calc() {
 }
 
 _fs2_ports_get() {
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -v K="nfqws_ports_$1" '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -v K="nfqws_ports_$1" '
 		/^config zapret2 / { f = 1; next }
 		f && /^config / { f = 0 }
 		f && $1 == "option" && $2 == K { print $3; exit }' | tr -d "'\""
@@ -26876,14 +28414,14 @@ _fs2_inline_blob() {
 _fs2_blob_path() {
 	local b="$1" f u
 	f="$FS2_FAKE/$b"
-	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+	if [ -s "$f" ] && [ "$({ wc -c < "$f"; } 2>/dev/null)" -ge 1 ]; then
 		_fs2_say 40 "   · блоб $b — уже есть: $f"
 		printf '%s' "$f"
 		return 0
 	fi
 	mkdir -p "$FS2_BLOB" 2>/dev/null || return 1
 	f="$FS2_BLOB/$b"
-	if [ -s "$f" ] && [ "$(wc -c < "$f" 2>/dev/null)" -ge 1 ]; then
+	if [ -s "$f" ] && [ "$({ wc -c < "$f"; } 2>/dev/null)" -ge 1 ]; then
 		_fs2_say 40 "   · блоб $b — уже скачан: $f"
 		printf '%s' "$f"
 		return 0
@@ -26894,7 +28432,7 @@ _fs2_blob_path() {
 		"https://cdn.jsdelivr.net/gh/$FS2_REPO@$FS2_BRANCH/bin/$b"; do
 		for try in 1 2; do
 			rm -f "$f.zmdl"
-			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$(wc -c < "$f.zmdl" 2>/dev/null)" -ge 1 ]; then
+			if _zm_fetch "$u" "$f.zmdl" 40 && [ "$({ wc -c < "$f.zmdl"; } 2>/dev/null)" -ge 1 ]; then
 				mv -f "$f.zmdl" "$f"
 				chmod 0644 "$f" 2>/dev/null
 				_fs2_say 40 "   ✓ блоб $b скачан из Flowseal: bin/$b → $f"
@@ -26911,7 +28449,7 @@ _fs2_blob_path() {
 _fs2_has_blob() { grep -qxF "config blob '$1'" "$Z2_CONF" 2>/dev/null; }
 
 _fs2_blob_meta() {
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -F"'" -v H="config blob '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
 		f && /^config / { exit }
 		f && /^[ \t]*option enabled / { v = $2; en = (v == "1") }
@@ -27202,7 +28740,7 @@ do_fs2_bins_refresh() {
 
 _fs2_drop_legacy() {
 	local secs
-	secs="$(tr -d '\r' < "$Z2_CONF" 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
+	secs="$({ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | sed -n "s/^config list '\(.*\)'$/\1/p" |
 		grep -E '^(list_hosts_user_own|list_hosts_user_exclude_own|list_zapret_ip_exclude_own|list_ipset_all|list_hosts_dom_[0-9]+|list_hosts_domx_[0-9]+)$')"
 	[ -n "$secs" ] || return 0
 	while IFS= read -r sec; do
@@ -27217,7 +28755,7 @@ E
 }
 
 _fs2_scan() {
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -F"'" '
 		function flush() {
 			if (kind == "blob") { b++; bn[b] = nm; bp[b] = pth; be[b] = en }
 			else if (kind == "lua") { l++; ln[l] = nm; lp[l] = pth; le[l] = en }
@@ -27320,7 +28858,7 @@ fs2_check() {
 }
 
 _fs2_blob_meta_lua() {
-	tr -d '\r' < "$Z2_CONF" 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
+	{ tr -d '\r' < "$Z2_CONF"; } 2>/dev/null | awk -F"'" -v H="config luascript '$1'" '
 		$0 == H { f = 1; en = 0; p = ""; next }
 		f && /^config / { exit }
 		f && /^[ \t]*option enabled / { en = ($2 == "1") }
@@ -27802,7 +29340,7 @@ E
 	done <<E
 $(printf '%s\n' "$out" | awk -F'\t' '$2 == "DOM" || $2 == "DOMX" { print $2 "\t" $3 }' | sort -u)
 E
-	domn="$(wc -l < "$dmap" 2>/dev/null)"
+	domn="$({ wc -l < "$dmap"; } 2>/dev/null)"
 	_fs2_log 34 "   ✓ домены по спискам: ${domn:-0}"
 
 	ipf="$FS2_IPSET/ipset-all.txt"
@@ -28679,7 +30217,7 @@ test_action() {
 						case "$d" in ipid) ;; none|Yv[0-9]|Yv[0-9][0-9]|Yv[0-9][0-9][0-9]) [ -z "$h" ] || { echo '{"error":"выберите одну стратегию-основу"}'; return 1; }; h="$d" ;; *) echo '{"error":"неизвестные дополнения теста"}'; return 1 ;; esac
 					done
 					[ -n "$h" ] || { echo '{"error":"выберите стратегию YouTube, к которой подбирать gVideo"}'; return 1; }
-					[ "$h" != none ] && [ -s "$(_yv_file)" ] && ! grep -qx "#$h" "$(_yv_file)" && { printf '{"error":"%s"}\n' "$(esc "стратегии $h нет в списке YouTube — обновите список")"; return 1; }
+					_yvf_c="$(_yv_file)"; [ "$h" != none ] && [ -s "$_yvf_c" ] && ! grep -qx "#$h" "$_yvf_c" && { printf '{"error":"%s"}\n' "$(esc "стратегии $h нет в списке YouTube — обновите список")"; return 1; }
 					x="$(printf '%s' "$x" | tr ',' ' ')"
 					;;
 				v|flowseal|v_flowseal|youtube|current) ;;
@@ -28721,7 +30259,7 @@ test_action() {
 			;;
 		clear)
 			if [ -n "$mode" ] && _test_key_ok "$mode"; then
-				rm -f "$(_test_results_file "$mode")" "$(_test_detail_file "$mode")" "$(_test_keep_file "$(_test_results_file "$mode")")" "$(_test_keep_file "$(_test_detail_file "$mode")")"
+				local _trf _tdf; _trf="$(_test_results_file "$mode")"; _tdf="$(_test_detail_file "$mode")"; rm -f "$_trf" "$_tdf" "$(_test_keep_file "$_trf")" "$(_test_keep_file "$_tdf")"
 			else
 				rm -f "$TEST_DIR"/results_*.txt "$TEST_DIR"/detail_*.txt "$TEST_KEEP"/results_*.txt "$TEST_KEEP"/detail_*.txt
 			fi
@@ -28857,7 +30395,7 @@ _za_extras_restore() {
 		strategy_set_youtube off >/dev/null 2>&1 && said="$said, YouTube выключен"
 	elif [ -n "$ZA_YV" ]; then
 		[ -s "$(_yv_file)" ] || do_yv_download >/dev/null 2>&1
-		if [ -s "$(_yv_file)" ] && grep -qxF "#$ZA_YV" "$(_yv_file)"; then
+		_yvf_c="$(_yv_file)"; if [ -s "$_yvf_c" ] && grep -qxF "#$ZA_YV" "$_yvf_c"; then
 			case "$(strategy_set_youtube "$ZA_YV" 2>/dev/null)" in *'"ok":true'*) said="$said, YouTube $ZA_YV" ;; *) echo "!! Не удалось вернуть стратегию YouTube $ZA_YV" ;; esac
 		else
 			echo "!! Стратегии YouTube $ZA_YV нет в списке — YouTube остаётся от Flowseal"
@@ -29030,7 +30568,7 @@ test_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$ZA_TAG|d" "$CRON_FILE"
 	if [ "$when" != off ]; then
-		echo "${m:-0} ${h:-0} * * * /opt/zapret-manager-luci/backend.sh test_action auto_tick x >/dev/null 2>&1 $ZA_TAG" >> "$CRON_FILE"
+		_zm_cron_add "${m:-0} ${h:-0} * * * /opt/zapret-manager-luci/backend.sh test_action auto_tick x >/dev/null 2>&1 $ZA_TAG"
 		printf '%02d:%02d\n' "${h:-0}" "${m:-0}" > "$ZA_TIME_FILE"
 	fi
 	/etc/init.d/cron enable >/dev/null 2>&1
@@ -29207,10 +30745,10 @@ _ver_item() {
 
 _ver_item_z2() {
 	local cur lat
-	cur="$(printf '%s' "$2" | tr -d '[:space:]')"
-	lat="$(printf '%s' "$3" | tr -d '[:space:]')"
+	cur="$(printf '%s' "$2" | tr -d ' \t\r\n')"
+	lat="$(printf '%s' "$3" | tr -d ' \t\r\n')"
 	[ -n "$cur" ] || return 0
-	[ -n "$lat" ] || lat="$(printf '%s' "$(_ver_old "$1")" | tr -d '[:space:]')"
+	[ -n "$lat" ] || lat="$(printf '%s' "$(_ver_old "$1")" | tr -d ' \t\r\n')"
 	if [ -z "$lat" ] || ! _z2_newer "$cur" "$lat"; then lat="$cur"; fi
 	printf '{"name":"%s","installed":"%s","latest":"%s"}' "$(esc "$1")" "$(esc "$cur")" "$(esc "$lat")"
 }
@@ -29248,7 +30786,7 @@ do_versions_refresh() {
 	[ -n "$ZM_VER_LOCAL" ] || [ -n "$(_ver_feed_latest busybox)" ] || [ -n "$(_zm_busy_job)" ] || { $UPDATE >/dev/null 2>&1; }
 	if _fk_ours && v="$(_fk_sb_var)" && [ -n "$v" ]; then
 		case "$v" in
-			extended) add "$(_ver_item 'sing-box · Расширенный' "$(_fk_sb_ver)" "$(_vl _fk_sbx_latest)")" ;;
+					extended) add "$(_ver_item 'sing-box · Расширенный' "$(_fk_sb_ver)" "$(_vl _fk_sbx_latest)")" ;;
 			lite) add "$(_ver_item 'sing-box · Расширенный облегчённый' "$(_fk_sb_ver)" "$(_vl _fk_sbl_latest)")" ;;
 			manual) add "$(_ver_item 'sing-box · установлен вручную' "$(_fk_sb_ver)" "")" ;;
 			tiny) add "$(_ver_item 'sing-box · Облегчённый' "$(_fk_sb_ver)" "$(_vl _ver_feed_latest "$(_fk_sb_pkg)")")" ;;
@@ -29339,7 +30877,7 @@ _ver_cron_sync() {
 		line="$(_ver_hm | awk '{ print $2 }') $(_ver_hours) * * * /opt/zapret-manager-luci/backend.sh versions_cron >/dev/null 2>&1 $VER_CRON_TAG"
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		grep -vF "$VER_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$VER_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$VER_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -29842,11 +31380,11 @@ _mt_list_known() {
 
 do_mixomo_install() {
 	if [ ! -x "$MIHOMO_BIN" ] && _fk_installed; then
-		echo "ОШИБКА: стоит $(_fk_name) — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите $(_fk_name)"
+		_fn="$(_fk_name)"; echo "ОШИБКА: стоит $_fn — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите $_fn"
 		return 1
 	fi
 	if [ ! -x "$MIHOMO_BIN" ] && [ -n "$(_zm_px_foreign)" ]; then
-		echo "ОШИБКА: стоит $(_zm_px_foreign) — он сам перехватывает трафик и DNS. Вместе с Mixomo они помешают друг другу: удалите $(_zm_px_foreign), чтобы поставить Mixomo"
+		_zpf="$(_zm_px_foreign)"; echo "ОШИБКА: стоит $_zpf — он сам перехватывает трафик и DNS. Вместе с Mixomo они помешают друг другу: удалите $_zpf, чтобы поставить Mixomo"
 		return 1
 	fi
 	_ensure_deps
@@ -29997,7 +31535,7 @@ do_mixomo_install() {
 	done
 	uci -q delete firewall.Mihomo
 	uci -q delete firewall.lan_to_Mihomo
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	sleep 1
 
@@ -30028,7 +31566,7 @@ do_mixomo_install() {
 	fw_fwd=$(uci add firewall forwarding)
 	uci set "firewall.${fw_fwd}.src=$(_zm_lan_zone)"
 	uci set "firewall.${fw_fwd}.dest=Mihomo"
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/firewall restart >/dev/null 2>&1
 
 	echo "==> Устанавливаем MagiTrickle"
@@ -30094,7 +31632,7 @@ do_mixomo_remove() {
 	uci -q delete firewall.Mihomo
 	uci -q delete firewall.lan_to_Mihomo
 	uci commit network
-	uci commit firewall
+	_fw_commit
 	/etc/init.d/network reload >/dev/null 2>&1
 	/etc/init.d/firewall restart >/dev/null 2>&1
 	echo "   ✓ Интерфейс и правила файрвола убраны"
@@ -30118,7 +31656,7 @@ mixomo_action() {
 	case "$action" in
 		install|update)
 			if [ ! -x "$MIHOMO_BIN" ] && _fk_installed; then
-				printf '{"error":"Стоит %s — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите %s."}\n' "$(_fk_name)" "$(_fk_name)"
+				_fn="$(_fk_name)"; printf '{"error":"Стоит %s — он сам направляет сервисы в туннель. Чтобы поставить Mixomo, удалите %s."}\n' "$_fn" "$_fn"
 				return 1
 			fi
 			if ! _mx_installed && _bt_installed; then
@@ -30159,6 +31697,8 @@ mixomo_config_get() {
 mixomo_config_set() {
 	local content="$1"
 	[ -x /etc/init.d/mihomo ] || { echo '{"error":"Mixomo не установлен"}'; return 1; }
+	content="$(_zm_paste_norm "$content")"
+	[ -n "$(printf '%s' "$content" | tr -d ' \t\r\n')" ] || { echo '{"error":"конфигурация пустая — сохранять нечего"}'; return 1; }
 	cp "$MIHOMO_CONF" "$MIHOMO_CONF.bak" 2>/dev/null
 	printf '%s' "$content" > "$MIHOMO_CONF"
 	{ [ -s "$MIXOMO_EXCL" ] || [ -s "$MIXOMO_HIDE" ]; } && _mx_filter_apply
@@ -30542,7 +32082,7 @@ mixomo_autorestart_set() {
 	esac
 	mkdir -p "$(dirname "$CRON_FILE")"
 	sed -i "\\|$MIXOMO_CRON_CMD|d" "$CRON_FILE" 2>/dev/null
-	[ -n "$line" ] && echo "$line" >> "$CRON_FILE"
+	[ -n "$line" ] && _zm_cron_add "$line"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
 }
@@ -31028,7 +32568,7 @@ ensure_fw4_include() {
 	nft list chain inet fw4 forward 2>/dev/null | grep -q "bytetube" && return 0
 	[ -f /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft ] || return 0
 	log "перезагружаю firewall, чтобы подхватить правило forward"
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 }
 
 start_service() {
@@ -31882,7 +33422,7 @@ auto_set() {
 	grep -vF "$AUTO_TAG" "$CRON_FILE" > "$CRON_FILE.bt" 2>/dev/null
 	cat "$CRON_FILE.bt" > "$CRON_FILE"
 	rm -f "$CRON_FILE.bt"
-	[ "$when" = off ] || echo "${m:-0} ${h:-0} * * * /usr/libexec/bytetube/test.sh auto-tick >/dev/null 2>&1 $AUTO_TAG" >> "$CRON_FILE"
+	[ "$when" = off ] || _zm_cron_add "${m:-0} ${h:-0} * * * /usr/libexec/bytetube/test.sh auto-tick >/dev/null 2>&1 $AUTO_TAG"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	auto_json
@@ -32478,8 +34018,8 @@ _doh_libs_up() {
 
 do_doh_install() {
 	local installed
-	_fk_installed && { echo "ОШИБКА: стоит $(_fk_name) — он сам шифрует DNS. Удалите $(_fk_name), чтобы поставить DoH"; return 1; }
-	if ! _pkg_is_installed https-dns-proxy && [ -n "$(_zm_px_foreign)" ]; then echo "ОШИБКА: стоит $(_zm_px_foreign) — он сам ведёт DNS роутера и не уживается с https-dns-proxy. DNS шифруйте в нём"; return 1; fi
+	_fk_installed && { _fn="$(_fk_name)"; echo "ОШИБКА: стоит $_fn — он сам шифрует DNS. Удалите $_fn, чтобы поставить DoH"; return 1; }
+	local _zpf; _zpf="$(_zm_px_foreign)"; if ! _pkg_is_installed https-dns-proxy && [ -n "$_zpf" ]; then echo "ОШИБКА: стоит $_zpf — он сам ведёт DNS роутера и не уживается с https-dns-proxy. DNS шифруйте в нём"; return 1; fi
 	installed=$(doh_status | grep -o '"installed":[a-z]*' | cut -d: -f2)
 	if [ "$installed" = "true" ]; then
 		echo "==> DNS over HTTPS уже установлен"
@@ -32534,8 +34074,8 @@ do_doh_remove() {
 	_zm_dns_scrub '^127\.0\.0\.1#50[0-9][0-9]$'
 	_dn_canary_fix norestart
 	for r in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)\.name='[^']*[Hh]ttps[-_ ]dns[-_ ]proxy[^']*'\$/\1/p" | sort -u); do uci -q delete "firewall.$r"; done
-	uci -q commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_fw_commit
+	_zm_fw_reload >/dev/null 2>&1
 	_zm_cron_drop 'https-dns-proxy' "DoH"
 	_zm_rm_listed doh || rc=1
 	if [ "$(_dn_get ru off)" != off ]; then
@@ -33217,7 +34757,7 @@ _doh_bad_mark() {
 	_doh_st_put "$(_doh_bad_key "$1")" "$(date +%s):$((n + 1))"
 }
 
-_doh_bad_clear() { [ -f "$DOH_FO_STATE" ] && grep -q "^$(_doh_bad_key "$1")=" "$DOH_FO_STATE" && _doh_st_put "$(_doh_bad_key "$1")" ""; return 0; }
+_doh_bad_clear() { local _dbk; _dbk="$(_doh_bad_key "$1")"; [ -f "$DOH_FO_STATE" ] && grep -q "^$_dbk=" "$DOH_FO_STATE" && _doh_st_put "$_dbk" ""; return 0; }
 
 _doh_ok() { case "$(_doh_probe "$(_doh_url_of "$1")" "$(_doh_boots_for "$1")" "/tmp/zm-dohfo.$$")" in "ok "*) return 0 ;; esac; return 1; }
 
@@ -33367,7 +34907,7 @@ _doh_fo_cron() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$DOH_FO_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$DOH_FO_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$DOH_FO_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -33488,6 +35028,7 @@ _doh_preset_migrate() {
 dns_presets_migrate() {
 	local d=false f=false h=false
 	_hosts_geo_migrate && h=true
+	_hosts_ai_migrate && h=true
 	_doh_preset_migrate && d=true
 	if _fk_dns_migrate; then
 		f=true
@@ -33548,7 +35089,7 @@ doh_own_set() {
 		add)
 			case "$url" in https://*) ;; *) url="" ;; esac
 			[ -n "$url" ] && _doh_url_of "$url" >/dev/null || { echo '{"error":"Адрес не подходит — нужна ссылка вида https://dns.example.com/dns-query"}'; return 1; }
-			[ -z "$(_doh_provider_of "$url")" ] || { printf '{"error":"Этот сервер уже есть в списке — %s"}\n' "$(esc "$(_doh_name "$(_doh_provider_of "$url")")")"; return 1; }
+			local _dpof; _dpof="$(_doh_provider_of "$url")"; [ -z "$_dpof" ] || { printf '{"error":"Этот сервер уже есть в списке — %s"}\n' "$(esc "$(_doh_name "$_dpof")")"; return 1; }
 			[ "${#name}" -le 96 ] || { echo '{"error":"Название слишком длинное — не больше 32 букв"}'; return 1; }
 			if ! _doh_own_has "$url" && [ "$(_doh_own_urls | wc -l)" -ge "$DOH_OWN_MAX" ]; then
 				printf '{"error":"В списке «Свои» уже %s серверов — уберите ненужный"}\n' "$DOH_OWN_MAX"; return 1
@@ -33713,6 +35254,31 @@ _st_dnsopt_save() {
 	esac
 }
 
+# QUIC-блок для srs-правил (YouTube и др.): ядро steer не принимает
+# "quic":"block" в правилах с srs, поэтому UDP/443 на tun-интерфейсы
+# режем в nft напрямую — клиенты сразу идут по TCP/HTTPS.
+_st_quic_nft_sync() {
+	local f="/usr/share/nftables.d/chain-pre/forward/40-zm-steer-quic.nft" d t new old
+	command -v nft >/dev/null 2>&1 || return 0
+	[ -d /usr/share/nftables.d ] || return 0
+	if [ "$(_st_quic)" = block ] && _st_installed && [ ! -f "$ST_OFF" ] \
+		&& { _st_work || _st_owns "steer-spec"; }; then
+		t="$f.$$.zm"; : > "$t"; new=""
+		for d in $(_st_out_tun_devs 2>/dev/null); do
+			printf 'oifname "%s" udp dport 443 counter reject comment "zm-steer-quic"\n' "$d" >> "$t"
+			new=1
+		done
+		if [ -z "$new" ]; then rm -f "$t" "$f"; return 0; fi
+		mkdir -p /usr/share/nftables.d/chain-pre/forward
+		old="$(cat "$f" 2>/dev/null)"
+		cat "$t" > "$f"; rm -f "$t"; chmod 644 "$f"
+		[ "$old" = "$(cat "$f")" ] || _zm_fw_reload >/dev/null 2>&1
+	else
+		[ -f "$f" ] && { rm -f "$f"; _zm_fw_reload >/dev/null 2>&1; }
+	fi
+	return 0
+}
+
 _stl_js() { printf '"%s"' "$(esc "$1")"; }
 
 _stl_ident() {
@@ -33730,12 +35296,40 @@ _stl_label() {
 	_stl_ident "$2"
 }
 
+_stl_sums() {
+	# Контрольная сумма пакета из SHA256SUMS выпуска — только первоисточник (GitHub), как в SteerUI.
+	local f="$STL_TMP/steer-SHA256SUMS" h=""
+	mkdir -p "$STL_TMP" 2>/dev/null
+	rm -f "$f"
+	_rb_fetch_pkg "https://raw.githubusercontent.com/splify2/steer/dist/SHA256SUMS" "$f" >/dev/null 2>&1 || { rm -f "$f"; return 0; }
+	h="$(awk -v n="$1" '{ f=$2; sub(/^\*/, "", f); if (f == n) { print $1; exit } }' "$f" 2>/dev/null)"
+	rm -f "$f"
+	case "$h" in *[!0-9a-f]*) h="" ;; esac
+	[ "${#h}" -eq 64 ] && printf '%s' "$h"
+	return 0
+}
+_stl_pkg_ok() {
+	# Имя и версия пакета до установки (как valid_package у SteerUI): apk adbdump --format json.
+	# Если adbdump недоступен или ответ не разобрался — не мешаем установке.
+	local j n v
+	[ "$PKG" = apk ] && command -v apk >/dev/null 2>&1 || return 0
+	j="$(apk adbdump --format json "$1" 2>/dev/null)" || return 0
+	[ -n "$j" ] || return 0
+	n="$(printf '%s' "$j" | jsonfilter -e '@.name' 2>/dev/null)"
+	v="$(printf '%s' "$j" | jsonfilter -e '@.version' 2>/dev/null)"
+	[ -n "$n" ] || return 0
+	[ "$n" = "$2" ] || { echo "   в пакете ${1##*/} другое имя: $n (ожидалось $2)" >&2; return 1; }
+	case "$v" in "$3"|"$3"-*) return 0 ;; esac
+	echo "   в пакете ${1##*/} другая версия: $v (ожидалось $3)" >&2
+	return 1
+}
 _stl_fetch() {
 	local ver="$1" file="$2" out="$3" f sum="" u urls=""
 	if f="$(_stl_rel)"; then
 		urls="$(jsonfilter -i "$f" -e "@.products.steer.versions[@.version='$ver'].assets[@.name='$file'].urls[*]" 2>/dev/null | grep -E '^https://[A-Za-z0-9._~:/%+@=-]+$')"
 		sum="$(jsonfilter -i "$f" -e "@.products.steer.versions[@.version='$ver'].assets[@.name='$file'].sha256" 2>/dev/null)"
 	fi
+	[ -n "$sum" ] || sum="$(_stl_sums "$file")"
 	for u in $urls $(echo "$STL_PKG_URLS" | sed "s/@V@/$ver/g"); do
 		case "$u" in */"$file") ;; *) u="$u/$file" ;; esac
 		_rb_fetch_pkg "$u" "$out" >&2 || continue
@@ -33952,6 +35546,10 @@ _stl_plug_add() {
 	set -- $extra "$@"
 	for m; do
 		if _stl_mod_x "$m"; then continue; fi
+		# ядро 2.8 такие плагины не выпускает — не пытаемся ставить, иначе установка падает
+		case " $STL_MODS_GONE " in
+			*" $m "*) _st_ver_lt "$(stl_version)" 2.8.0 || { _stl_say "Плагин $m ядром steer 2.8 больше не выпускается — пропускаем"; continue; } ;;
+		esac
 		_STL_PB_SAID=""
 		_stl_say "Ставим плагин ядра steer: $m"
 		rc=0
@@ -34060,7 +35658,8 @@ stl_engine_install() {
 		pa=""
 		for a in $(_zm_arch_alts "$arch"); do
 			f="$STL_TMP/$p-$ver-1_$a.$RAZ"
-			_stl_fetch "$ver" "$p-$ver-1_$a.$RAZ" "$f" && { pa="$a"; break; }
+			if _stl_fetch "$ver" "$p-$ver-1_$a.$RAZ" "$f" && _stl_pkg_ok "$f" "$p" "$ver"; then pa="$a"; break; fi
+			rm -f "$f"
 		done
 		[ -n "$pa" ] || { rm -f $files; echo "ОШИБКА: не скачался пакет $p $ver для $arch"; return 1; }
 		if [ "$pa" != "$arch" ]; then
@@ -34384,7 +35983,7 @@ _stl_overs() {
 _stl_spec() {
 	local tab k a b c d m lists="" rules="" outs="" lan="" lid="" lab="" srs="" dom="" pfx=""
 	local clients="" drules="" cid dout byp="" xd="" xp="" xc="" xr="" x="" dnsj="" dnsn="" dnt=""
-	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob=""
+	local body wp=latency main="" mout="" out="" sec="" sfm="" sfa="" sam="" saa="" sall="" so="" t u dvs="" STL_CID="" mf="$1" mif="" cu="" crules="" taken="" svn="" fob="" madd=""
 	tab="$(printf '\t')"
 	mkdir -p "$STL_TMP"
 	while IFS="$tab" read -r k a b c; do
@@ -34396,7 +35995,7 @@ _stl_spec() {
 		esac
 	done < "$mf"
 	[ -n "$main" ] || main=warp
-	case "$main" in vpn) mout="$STL_VPN_OUT" ;; warp) mout="$STL_WARP_OUT" ;; iface) mout="zm_if" ;; *) mout="" ;; esac
+	case "$main" in vpn) mout="$STL_VPN_OUT" ;; masque) mout="$STL_MASQUE_OUT" ;; warp) mout="$STL_WARP_OUT" ;; iface) mout="zm_if" ;; *) mout="" ;; esac
 	if [ "$main" = iface ]; then
 		if printf '%s' "$mif" | grep -qE '^[A-Za-z0-9_.-]{1,15}$'; then outs="\"zm_if\":{\"kind\":\"interface\",\"device\":$(_stl_js "$mif"),\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 		else mout=""; fi
@@ -34411,6 +36010,9 @@ _stl_spec() {
 						outs="$outs${outs:+,}\"zm_if${a#s}\":{\"kind\":\"interface\",\"device\":$(_stl_js "$c"),\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 						so="$so $a:zm_if${a#s}" ;;
 					warp) so="$so $a:$STL_WARP_OUT" ;;
+					masque)
+						so="$so $a:$STL_MASQUE_OUT"
+						if [ -z "$madd" ]; then t="$(_st_masque_json)"; [ -n "$t" ] && { outs="$outs${outs:+,}$t"; madd=1; }; fi ;;
 				esac ;;
 		esac
 	done < "$mf"
@@ -34423,12 +36025,13 @@ _stl_spec() {
 				if [ $# = 1 ]; then
 					t="\"$STL_WARP_OUT\":{\"kind\":\"interface\",\"device\":$(_stl_js "$1"),\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}"
 				else
-					m=""; u=""; for d; do m="$m${m:+,}$(_stl_js "$d")"; u="$u,$(_stl_js "$d"):{\"kind\":\"interface\",\"device\":$(_stl_js "$d"),\"ipv6\":\"off\"}"; done
+					m=""; u=""; for d; do _sj="$(_stl_js "$d")"; m="$m${m:+,}$_sj"; u="$u,$_sj:{\"kind\":\"interface\",\"device\":$_sj,\"ipv6\":\"off\"}"; done
 					d=""; [ "$wp" = latency ] && d=',"tolerance":200,"interval":600'
 					t="\"$STL_WARP_OUT\":{\"kind\":\"group\",\"pick\":\"$wp\"$d,\"members\":[$m],\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"}$u"
 				fi
 				outs="$t${outs:+,}$outs" ;;
 			vpn) [ "$main" = vpn ] && { t="$(_stl_vpn_outs "$mf" "$a")"; [ -n "$t" ] && outs="$t${outs:+,}$outs"; } ;;
+			masque) [ "$main" = masque ] && [ -z "$madd" ] && { t="$(_st_masque_json)"; [ -n "$t" ] && { outs="$t${outs:+,}$outs"; madd=1; }; } ;;
 			sec)
 				_stl_rule; lid=""; srs=""; dom=""; pfx=""; cu=""; svn=""
 				sec="$a"; out=""; dnt="${a#s}"; sfm=""; sfa=""; sam=""; saa=""; sall=""
@@ -34494,7 +36097,8 @@ _stl_spec() {
 		[ -n "$xr" ] && drules="$xr${drules:+,}$drules"
 		byp=1
 	fi
-	[ -n "$byp" ] && outs="$outs${outs:+,}\"$ST_DIRECT_OUT\":{\"kind\":\"direct\"}"
+	# zm_direct в спеце всегда: по этой сигнатуре SteerUI (zm_source.uc) узнаёт спец Zapret Manager.
+	case "$outs" in *"\"$ST_DIRECT_OUT\":"*) ;; *) outs="$outs${outs:+,}\"$ST_DIRECT_OUT\":{\"kind\":\"direct\"}" ;; esac
 	[ -n "$drules" ] && [ -n "$rules" ] && drules="$drules,"
 	rules="$drules$rules"
 	if [ -n "$rules" ]; then
@@ -34550,8 +36154,12 @@ _stl_spec() {
 _stl_check() {
 	local r c
 	if stl_running && [ -S "$STL_SOCK" ]; then
-		r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
+		r="$(_stl_t 150 steer ctl --socket "$STL_SOCK" check 2>/dev/null < "$1")"
 		c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
+		if [ -z "$c" ]; then
+			r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
+			c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
+		fi
 		case "$c" in
 			0) return 0 ;;
 			[1-9]*) printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null; return 1 ;;
@@ -34572,6 +36180,40 @@ _stl_upd_hint() {
 	else echo "Заработает само в новой версии ядра steer"; fi
 }
 
+_stl_hist_push() {
+	# Копия спека перед «Применить»: последние 5, 0600, как history.uc у SteerUI.
+	local src="$STL_SPEC" d="$ST_DIR/spec-history" f last n
+	[ -s "$src" ] || return 0
+	[ "$(stl_spec_whose 2>/dev/null)" = zm ] || return 0
+	mkdir -p "$d" 2>/dev/null || return 0
+	last="$(ls -1t "$d" 2>/dev/null | head -n 1)"
+	if [ -n "$last" ] && [ -s "$d/$last" ] && cmp -s "$src" "$d/$last"; then return 0; fi
+	f="$d/$(date +%s)-$$.json"
+	( umask 077; cp -f "$src" "$f" ) 2>/dev/null || return 0
+	chmod 600 "$f" 2>/dev/null
+	for n in $(ls -1t "$d" 2>/dev/null | sed -n '6,$p'); do rm -f "$d/$n"; done
+	return 0
+}
+_stl_hist_json() {
+	local d="$ST_DIR/spec-history" n sep="" rules at
+	printf '{"items":['
+	for n in $(ls -1t "$d" 2>/dev/null | grep -E '^[0-9]+-[0-9]+\.json$'); do
+		at="${n%%-*}"; rules="$(grep -o '"out":' "$d/$n" 2>/dev/null | wc -l | tr -d ' ')"
+		printf '%s{"id":"%s","at":%s,"rules":%s}' "$sep" "${n%.json}" "$at" "${rules:-0}"; sep=","
+	done
+	printf ']}\n'
+}
+_stl_hist_restore() {
+	local id="$1" d="$ST_DIR/spec-history" f
+	case "$id" in ''|*[!0-9-]*) echo '{"error":"нужен идентификатор копии"}'; return 1 ;; esac
+	f="$d/$id.json"
+	[ -s "$f" ] || { echo '{"error":"копия не найдена"}'; return 1; }
+	_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+	[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас занято другим менеджером"}'; return 1; }
+	cp -f "$f" "$STL_SPEC.zm.hist" && mv -f "$STL_SPEC.zm.hist" "$STL_SPEC" || { echo '{"error":"не удалось вернуть копию"}'; return 1; }
+	if stl_running; then _stl_t 120 steer apply >/dev/null 2>&1; else "$STL_INIT" start >/dev/null 2>&1; fi
+	echo '{"ok":true}'
+}
 stl_apply() {
 	local new="$STL_SPEC.zm.$$" prev="$STL_TMP/spec.prev" err w=0 i=0 ck=0 fx="" again="" plg="" x
 	local ZM_STL_NOV6T="" ZM_STL_NOCTTL="" ZM_STL_NODNS="" ZM_STL_NOFO="" ZM_STL_NOTQ="" tqok=""
@@ -34622,6 +36264,7 @@ stl_apply() {
 	case "$fx" in *fo*) _stl_say "Ядро steer не приняло запасные пути секций — сервис, выбранный в нескольких секциях, идёт только через первую. $(_stl_upd_hint)" ;; esac
 	[ "$(stl_spec_whose)" = none ] && [ -s "$STL_SPEC" ] && [ ! -f "$STL_KEEP" ] && cp -f "$STL_SPEC" "$STL_KEEP"
 	rm -f "$prev"; [ -s "$STL_SPEC" ] && cp -f "$STL_SPEC" "$prev"
+	_stl_hist_push
 	mv -f "$new" "$STL_SPEC"
 	"$STL_INIT" enable >/dev/null 2>&1
 	if stl_running; then
@@ -34642,12 +36285,16 @@ stl_apply() {
 	_stl_say "Правила Steer применены"
 }
 
-stl_reload() { stl_running || return 0; _stl_t 120 steer reload >/dev/null 2>&1; }
+stl_reload() {
+	stl_running || return 0
+	if [ -S "$STL_SOCK" ] && _stl_t 120 steer ctl --socket "$STL_SOCK" reload >/dev/null 2>&1; then return 0; fi
+	_stl_t 120 steer reload >/dev/null 2>&1
+}
 
 stl_diag_lines() {
 	local f="$STL_TMP/stl-diag.json"
 	mkdir -p "$STL_TMP"
-	_stl_t 30 steer diag > "$f" 2>/dev/null
+	_stl_ctl_json 30 diag > "$f"
 	_stl_diag_tsv "$f"
 	rm -f "$f"
 }
@@ -35186,6 +36833,595 @@ _st_warp_register() {
 	_rb_say "Ключи WARP получены"
 }
 
+# --- MASQUE: WARP через HTTP/3 (CONNECT-IP) ---------------------------------
+# Выход kind: tunnel, protocol: masque плагина proxy — без подписки и узлов.
+# Ключ устройства P-256 и адреса туннеля панель получает у Cloudflare сама:
+#   1) POST /v0a4471/reg — устройство с одноразовым ключом curve25519, берём id и token;
+#   2) PATCH /v0a4471/reg/{id} — привязываем ключ P-256 (key_type=secp256r1,
+#      tunnel_type=masque), в ответе — ключ сервера, адреса туннеля, точка входа.
+# Файл ключей — /etc/zm-steer/masque/creds (0600), включатель — masque/on.
+# santa-atmo.ru и relay для MASQUE не годятся: santa отдаёт только WireGuard-ключи (curve25519),
+# без token и без P-256 — а здесь нужен именно POST /reg → PATCH /reg/{id} (key_type=secp256r1, tunnel_type=masque).
+# Версии API и CF-Client-Version должны совпадать (см. _st_masque_api_list).
+_st_masque_val() { sed -n "s/^$1=//p" "$ST_MASQUE_CRED" 2>/dev/null | head -n 1; }
+_st_masque_base() {
+	# В списке API — только версия (v0a4471), а регистрация живёт по пути /<версия>/reg:
+	# POST — сама регистрация, PATCH — /<версия>/reg/{id}. Без /reg — 404 Not Found.
+	# Старое значение api в creds могло быть с /reg — срезаем, чтобы не получить /reg/reg.
+	local v="${1%/reg}"
+	printf 'https://api.cloudflareclient.com/%s/reg' "$v"
+}
+_st_masque_b64ok() {
+	# Ключ сервера P-256 в base64: 44 — сжатая точка (33 Б), 88 — точка 04||X||Y (65 Б),
+	# 124 — SubjectPublicKeyInfo DER (91 Б, так отвечает Cloudflare на PATCH /reg/{id} с key_type=secp256r1).
+	case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac
+	case "${#1}" in 44|88|124) return 0 ;; *) return 1 ;; esac
+}
+_st_masque_v4ok() { printf '%s' "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+_st_masque_have() { [ -s "$ST_MASQUE_CRED" ] && [ -n "$(_st_masque_val private_key)" ] && [ -n "$(_st_masque_val public_key)" ] && [ -n "$(_st_masque_val address)" ]; }
+_st_masque_on() { [ -f "$ST_MASQUE_ON" ] && _st_masque_have; }
+_st_masque_setv() { sed -n "s/^$1=//p" "$ST_MASQUE_SET" 2>/dev/null | head -n 1; }
+_st_masque_srv() {
+	local v; v="$(_st_masque_setv server)"
+	[ -n "$v" ] || v="$(_st_masque_val server)"
+	[ -n "$v" ] || v="$STL_MASQUE_SRV"
+	printf '%s' "$v"
+}
+_st_masque_port() {
+	# port=auto в настройках — «подбирать»: берём последний удачный (port_ok).
+	# Настроек нет или порт не задан — порт, который выдала Cloudflare (creds), иначе 443.
+	local v; v="$(_st_masque_setv port)"
+	case "$v" in auto) v="$(_st_masque_setv port_ok)" ;; esac
+	case "$v" in ''|*[!0-9]*) v="$(_st_masque_val port)" ;; esac
+	case "$v" in ''|*[!0-9]*) v="$STL_MASQUE_PORT" ;; esac
+	printf '%s' "$v"
+}
+_st_masque_sni() {
+	# По умолчанию рукопожатие MASQUE идёт с именем google.com: пустое sni= в настройках означает именно его.
+	local v; v="$(_st_masque_setv sni)"
+	[ -n "$v" ] || v="$STL_MASQUE_SNI"
+	printf '%s' "$v"
+}
+_st_masque_autoport() { case "$(_st_masque_setv port)" in auto) echo 1 ;; *) echo 0 ;; esac; }
+_st_masque_probe() { case "$(_st_masque_setv probe)" in 0|off|no) echo 0 ;; *) echo 1 ;; esac; }
+
+_st_masque_json() {
+	local priv pub a4 a6 srv port sni t
+	_st_masque_on || return 0
+	priv="$(_st_masque_val private_key)"; pub="$(_st_masque_val public_key)"
+	a4="$(_st_masque_val address)"; a6="$(_st_masque_val address6)"
+	srv="$(_st_masque_srv)"; port="$(_st_masque_port)"; sni="$(_st_masque_sni)"
+	t="\"$STL_MASQUE_OUT\":{\"kind\":\"tunnel\",\"protocol\":\"masque\",\"private_key\":$(_stl_js "$priv"),\"public_key\":$(_stl_js "$pub"),\"address\":$(_stl_js "$a4")"
+	[ -n "$a6" ] && t="$t,\"address6\":$(_stl_js "$a6")"
+	t="$t,\"server\":$(_stl_js "$srv"),\"port\":$port"
+	[ -n "$sni" ] && t="$t,\"sni\":$(_stl_js "$sni")"
+	t="$t,\"ipv6\":\"off\",\"on_fail\":\"$(_st_onfail)\"$(_stl_tq "" "$STL_MASQUE_OUT")}"
+	printf '%s' "$t"
+}
+
+_st_masque_status_json() {
+	local on=false have=false auto=false probe=false pko
+	_st_masque_have && have=true
+	_st_masque_on && on=true
+	[ "$(_st_masque_autoport)" = 1 ] && auto=true
+	[ "$(_st_masque_probe)" = 1 ] && probe=true
+	pko="$(_st_masque_setv port_ok)"; case "$pko" in ''|*[!0-9]*) pko=0 ;; esac
+	printf '{"on":%s,"have":%s,"server":"%s","srv_set":"%s","port":%s,"port_ok":%s,"address":"%s","sni":"%s","auto":%s,"probe":%s,"ports":"%s","recreate":"%s","fix":%s}' \
+		"$on" "$have" "$(esc "$(_st_masque_srv)")" "$(esc "$(_st_masque_setv server)")" "$(_st_masque_port)" "$pko" \
+		"$(esc "$(_st_masque_val address)")" "$(esc "$(_st_masque_sni)")" "$auto" "$probe" "$STL_MASQUE_PORTS" "$(esc "$(_st_mq_cron_get)")" "$(_st_mqfix_json)"
+}
+
+_st_masque_zone() {
+	# Зона firewall для устройства MASQUE: как у WARP (masq=1, mtu_fix=1, вперёд из LAN),
+	# но членство — списком device: туннель поднимает ядро steer, в netifd его нет.
+	local z="$ST_MASQUE_ZONE" d ch=0 have
+	if [ "$1" = on ]; then
+		if [ "$(uci -q get "firewall.$z")" = zone ]; then
+			have=" $(uci -q get "firewall.$z.device") "
+			for d in $ST_MASQUE_DEV; do
+				case "$have" in *" $d "*) ;; *) uci add_list "firewall.$z.device=$d"; ch=1 ;; esac
+			done
+			[ "$(uci -q get "firewall.$z.masq")" = 1 ] || { uci set "firewall.$z.masq=1"; ch=1; }
+			[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
+			_zm_fwd_fix "${z}_fwd"
+			_st_fw_check "$ST_MASQUE_DEV"
+			return 0
+		fi
+		uci set "firewall.$z=zone"
+		uci set "firewall.$z.name=$z"
+		uci add_list "firewall.$z.device=$ST_MASQUE_DEV"
+		uci set "firewall.$z.input=REJECT"
+		uci set "firewall.$z.output=ACCEPT"
+		uci set "firewall.$z.forward=REJECT"
+		uci set "firewall.$z.masq=1"
+		uci set "firewall.$z.mtu_fix=1"
+		uci set "firewall.${z}_fwd=forwarding"
+		uci set "firewall.${z}_fwd.src=$(_zm_lan_zone)"
+		uci set "firewall.${z}_fwd.dest=$z"
+		_fw_commit
+		_st_own "fw $z"
+		_zm_fw_reload >/dev/null 2>&1
+		_st_fw_check "$ST_MASQUE_DEV"
+	else
+		_st_owns "fw $z" || return 0
+		[ "$(uci -q get "firewall.$z")" = zone ] || return 0
+		uci -q delete "firewall.$z"
+		uci -q delete "firewall.${z}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $z\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+}
+
+_st_masque_b64f() {
+	# base64 из файла: busybox/coreutils, а если их нет — сам openssl.
+	local f="$1" t="$2" s=""
+	[ -s "$f" ] || return 0
+	if command -v base64 >/dev/null 2>&1; then s="$(base64 < "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
+	[ -n "$s" ] || s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""
+	printf '%s' "$s"
+}
+_st_masque_keygen() {
+	local tool pem der pder
+	tool="$(command -v openssl 2>/dev/null)"
+	if [ -z "$tool" ]; then
+		echo "   ставим openssl-util — им создаём ключ P-256"
+		$UPDATE >/dev/null 2>&1
+		$INSTALL openssl-util >&2 || true
+		tool="$(command -v openssl 2>/dev/null)"
+	fi
+	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"; pder="$ST_MASQUE_DIR/key.$$.pub.der"
+	rm -f "$pem" "$der" "$pder"
+	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null ||
+	( umask 077; "$tool" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$pem" ) 2>/dev/null ||
+	{ rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
+	# Закрытый ключ — SEC1 DER (как x509.MarshalECPrivateKey у ядра steer), у P-256 это 121 байт.
+	( umask 077; "$tool" ec -in "$pem" -outform DER -out "$der" ) 2>/dev/null || rm -f "$der"
+	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
+		rm -f "$der"
+		( umask 077; "$tool" pkey -in "$pem" -traditional -outform DER -out "$der" ) 2>/dev/null || true
+	fi
+	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
+		rm -f "$der"
+		( umask 077; "$tool" pkey -in "$pem" -outform DER -out "$der" ) 2>/dev/null || true
+	fi
+	# Открытый ключ — SPKI DER (91 байт).
+	( umask 077; "$tool" ec -in "$pem" -pubout -outform DER -out "$pder" ) 2>/dev/null || rm -f "$pder"
+	if [ ! -s "$pder" ] || [ "$(wc -c < "$pder" 2>/dev/null | tr -d ' ')" != 91 ]; then
+		rm -f "$pder"
+		( umask 077; "$tool" pkey -in "$pem" -pubout -outform DER -out "$pder" ) 2>/dev/null || true
+	fi
+	M_PRIV="$(_st_masque_b64f "$der" "$tool")"
+	M_PUB="$(_st_masque_b64f "$pder" "$tool")"
+	rm -f "$pem" "$der" "$pder"
+	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
+		if command -v base64 >/dev/null 2>&1; then echo "   openssl не отдал ключ P-256"; else echo "   openssl не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
+		M_PRIV=""; M_PUB=""
+		return 1
+	fi
+	# Страховка: это должен быть именно P-256 в нужном виде (SEC1 121 Б, SPKI 91 Б).
+	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	return 0
+}
+
+_st_masque_api_list() {
+	# Пары «путь API|CF-Client-Version»: Cloudflare принимает не все версии сразу,
+	# перебираем как в Zapret Manager (warp-keys.sh: WK_API / WK_CF_VER).
+	local saved scfv p
+	saved="$(_st_masque_val api)"; scfv="$(_st_masque_val cfv)"
+	if [ -n "$saved" ]; then printf '%s|%s\n' "$saved" "${scfv:-$STL_MASQUE_CFV}"; fi
+	for p in ${STL_MASQUE_APIS:-v0a4471|a-6.35-4471 v0a4005|a-6.11-2223 v0a2158|a-6.11-2223 v0a1922|a-6.11-2223 v0i1909051800|a-6.11-2223}; do
+		[ "$p" = "$saved|${scfv:-$STL_MASQUE_CFV}" ] && continue
+		printf '%s\n' "$p"
+	done
+}
+_st_masque_via() {
+	# Живой туннель AmneziaWG, через который отвечает API Cloudflare (когда WAN душат).
+	local i hs now code all
+	command -v awg >/dev/null 2>&1 || return 1
+	command -v uci >/dev/null 2>&1 || return 1
+	all="$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='*amneziawg'*\$/\1/p")"
+	now="$(date +%s)"
+	for i in $all; do
+		[ -d "/sys/class/net/$i" ] || continue
+		hs="$(awg show "$i" latest-handshakes 2>/dev/null | awk '{ print $2; exit }')"
+		[ "${hs:-0}" -gt 0 ] 2>/dev/null && [ $((now - hs)) -lt 300 ] || continue
+		code="$(curl -s --interface "$i" --connect-timeout 4 --max-time 6 -o /dev/null -w '%{http_code}' "https://api.cloudflareclient.com/v0a4471/reg/" 2>/dev/null)"
+		if [ -n "$code" ] && [ "$code" != 000 ]; then printf '%s' "$i"; return 0; fi
+	done
+	return 1
+}
+_st_mq_curl_err() {
+	case "$1" in
+		6) echo "не удалось найти адрес (DNS)" ;;
+		7) echo "соединение отклонено или заблокировано" ;;
+		28) echo "таймаут — api.cloudflareclient.com не отвечает с этой сети" ;;
+		35|51|58|60|77) echo "ошибка TLS/сертификата — поставьте ca-bundle (apk add ca-bundle / opkg install ca-bundle)" ;;
+		*) echo "curl код $1" ;;
+	esac
+}
+
+# Запрос к API Cloudflare с обходом: напрямую, только IPv4, через прокси, через живые туннели
+# $1 метод, $2 URL, $3 тело, $4 файл ответа, $5 токен (необязательно). Итог: MQ_CODE, MQ_VIA
+_st_mq_http() {
+	local meth="$1" url="$2" body="$3" out="$4" tok="$5" cfv="${6:-$STL_MASQUE_CFV}" route px rc ifs i n=0 dead=0 errf="$ST_MASQUE_DIR/curl.$$.err"
+	px="$(cat "$ST_MASQUE_DIR/proxy" 2>/dev/null | head -n 1)"; [ -n "$px" ] || px="${STL_MASQUE_PROXY:-}"
+	ifs="$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='*\(amneziawg\|wireguard\)'*\$/\1/p")"
+	MQ_CODE=""; MQ_VIA=""; MQ_NET=0
+	for route in ${MQ_PREFER:-} direct v4 ${px:+proxy} $ifs; do
+		set --
+		case "$route" in
+			direct) ;;
+			v4) set -- -4 ;;
+			proxy) set -- --proxy "$px" ;;
+			*) [ -d "/sys/class/net/$route" ] || continue; set -- --interface "$route" ;;
+		esac
+		n=$((n+1)); rm -f "$out" "$errf"
+		MQ_CODE="$(curl -sS "$@" --connect-timeout 6 --max-time 25 -X "$meth" \
+			-H 'Content-Type: application/json; charset=UTF-8' \
+			-H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Connection: Keep-Alive' -H 'Accept-Encoding: identity' \
+			${tok:+-H "Authorization: Bearer $tok"} \
+			-d "$body" -o "$out" -w '%{http_code}' "$url" 2>"$errf")"; rc=$?
+		case "$MQ_CODE" in
+			200|201) MQ_VIA="$route"; rm -f "$errf"; return 0 ;;
+			429|401|403)
+				if [ -z "${MQ_QUIET:-}" ] && { [ "$MQ_CODE" = 403 ] || [ "$MQ_CODE" = 401 ]; }; then echo "   Cloudflare: ответ $MQ_CODE ($route)"; fi
+				[ "$MQ_CODE" = 429 ] && { echo "   Cloudflare: слишком много запросов (HTTP 429) — подождите и повторите"; rm -f "$errf"; return 1; } ;;
+			''|000) dead=$((dead+1)); [ -n "${MQ_QUIET:-}" ] || echo "   путь $route: $(_st_mq_curl_err "$rc")" ;;
+			*) [ -n "${MQ_QUIET:-}" ] || echo "   путь $route: ответ $MQ_CODE" ;;
+		esac
+	done
+	rm -f "$errf"
+	[ "$n" -gt 0 ] && [ "$dead" -eq "$n" ] && MQ_NET=1
+	return 1
+}
+
+_st_masque_pk_clean() {
+	# Ключ сервера P-256: Cloudflare отдаёт PEM с переносами, usque — PEM/base64.
+	# Убираем заголовки PEM, реальные и экранированные переводы строк, пробелы.
+	# ВАЖНО: не `tr -d '[:space:]'` — на старом busybox это не класс, а набор
+	# символов `[:space]`, и из ключа выпадают буквы s,p,a,c,e (ключ 124 -> 119).
+	printf '%s' "$1" | sed 's/\\r//g; s/\\n//g; /-----BEGIN PUBLIC KEY-----/d; /-----END PUBLIC KEY-----/d' | tr -d ' \t\r\n'
+}
+_st_masque_from_usque() {
+	local f="$1" pk pubpem id v4 v6 ep dev
+	[ -s "$f" ] || return 1
+	M_PRIV="$(jsonfilter -i "$f" -e '@.private_key' 2>/dev/null)"
+	pk="$(jsonfilter -i "$f" -e '@.endpoint_pub_key' 2>/dev/null)"
+	v4="$(jsonfilter -i "$f" -e '@.ipv4' 2>/dev/null)"; v6="$(jsonfilter -i "$f" -e '@.ipv6' 2>/dev/null)"
+	ep="$(jsonfilter -i "$f" -e '@.endpoint_v4' 2>/dev/null)"; id="$(jsonfilter -i "$f" -e '@.id' 2>/dev/null)"
+	pk="$(_st_masque_pk_clean "$pk")"
+	v4="${v4%/*}"
+	[ -n "$M_PRIV" ] && [ -n "$pk" ] && [ -n "$v4" ] || { echo "   конфиг usque неполный: нужны private_key, endpoint_pub_key, ipv4"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   endpoint_pub_key в конфиге usque не похож на ключ P-256"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "   ipv4 в конфиге usque некорректен: $v4"; return 1; }
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$M_PRIV"
+			printf 'public_key=%s\n' "$pk"
+			printf 'address=%s\n' "$v4"
+			printf 'address6=%s\n' "${v6%/*}"
+			printf 'server=%s\n' "${ep%%:*}"
+			ep="${ep#*:}"
+			case "$ep" in ''|*[!0-9]*) ep="$STL_MASQUE_PORT" ;; esac
+			printf 'port=%s\n' "$ep"
+			printf 'device_id=%s\n' "$id"
+		} > "$ST_MASQUE_CRED"
+	) || return 1
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	echo "   ключи MASQUE взяты из конфига usque: адрес $v4"
+	return 0
+}
+
+_st_masque_usque_try() {
+	local ub cfg="$ST_MASQUE_DIR/usque.json"
+	# 1) положили готовый config.json от usque
+	[ -s "$ST_MASQUE_DIR/usque-config.json" ] && _st_masque_from_usque "$ST_MASQUE_DIR/usque-config.json" && return 0
+	# 2) usque стоит на роутере — регистрируем им
+	ub="$(command -v usque 2>/dev/null)"; [ -x "$ub" ] || ub=/usr/bin/usque
+	[ -x "$ub" ] || return 1
+	echo "   пробуем регистрацию через usque"
+	rm -f "$cfg"
+	( cd "$ST_MASQUE_DIR" && echo y | _zm_run 60 "$ub" register -c "$cfg" ) >/dev/null 2>&1
+	_st_masque_from_usque "$cfg"
+}
+
+_st_masque_register() {
+	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base net=""
+	tool="$(command -v openssl 2>/dev/null)"
+	mkdir -p "$ST_MASQUE_DIR"
+	_st_masque_keygen || return 1
+	via="$(_st_masque_via 2>/dev/null || true)"
+	wg="$("${tool:-openssl}" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	[ -n "$wg" ] || wg="$M_PUB"
+	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
+	[ -n "$ser" ] || ser="$(date +%s)"
+	tos="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	for pair in $(_st_masque_api_list); do
+		api="${pair%%|*}"; cfv="${pair#*|}"
+		[ -n "$api" ] || continue
+		[ -n "$cfv" ] || cfv="$STL_MASQUE_CFV"
+		api="${api%/reg}"; base="$(_st_masque_base "$api")"
+		rm -f "$reg"
+		MQ_PREFER="$via"; MQ_QUIET=1
+		if _st_mq_http POST "$base" "{\"key\":\"$wg\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"fcm_token\":\"\",\"install_id\":\"\",\"locale\":\"en_US\",\"model\":\"PC\",\"os_version\":\"\",\"serial_number\":\"$ser\",\"tos\":\"$tos\"}" "$reg" "" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
+		MQ_PREFER=""; MQ_QUIET=""
+		[ "$MQ_NET" = 1 ] && { net=1; echo "   api.cloudflareclient.com недоступен ни напрямую, ни через IPv4, прокси и туннели (проверьте DNS, ca-bundle, блокировку провайдера)"; rm -f "$reg"; break; }
+		case "$code" in
+			200|201) ;;
+			429) echo "   Cloudflare: слишком много запросов (HTTP 429) — попробуйте позже"; rm -f "$reg"; return 1 ;;
+			'') echo "   $api: нет связи (curl не получил ответа)"; rm -f "$reg"; continue ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   $api: HTTP $code${msg:+ — $msg}"; rm -f "$reg"; continue ;;
+		esac
+		id=""; tok=""
+		for pre in '@.result' '@'; do
+			id="$(jsonfilter -i "$reg" -e "$pre.id" 2>/dev/null)"
+			tok="$(jsonfilter -i "$reg" -e "$pre.token" 2>/dev/null)"
+			[ -n "$id" ] && [ -n "$tok" ] && break
+		done
+		[ -n "$id" ] && [ -n "$tok" ] || { rm -f "$reg"; continue; }
+		[ "${#id}" -le 64 ] && [ "${#tok}" -le 128 ] || { rm -f "$reg"; continue; }
+		rm -f "$reg"
+		MQ_PREFER="$via"; MQ_QUIET=1
+		if _st_mq_http PATCH "$base/$id" "{\"key\":\"$M_PUB\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\"}" "$reg" "$tok" "$cfv"; then code=200; else code="${MQ_CODE:-000}"; fi
+		MQ_PREFER=""; MQ_QUIET=""
+		case "$code" in
+			200|201) ok=1 ;;
+			*) msg="$(jsonfilter -i "$reg" -e '@.errors[0].message' 2>/dev/null)"; echo "   PATCH $api/$id: HTTP ${code:-000}${msg:+ — $msg}"; rm -f "$reg"; continue ;;
+		esac
+		# Как warp-keys.sh: без warp_enabled туннель не пускает трафик.
+		curl -s ${via:+--interface "$via"} --connect-timeout 6 --max-time 15 -X PATCH \
+			-H 'Content-Type: application/json' -H 'User-Agent: WARP for Android' -H "CF-Client-Version: $cfv" \
+			-H 'Accept-Encoding: identity' -H "Authorization: Bearer $tok" \
+			-d '{"warp_enabled":true}' -o /dev/null "$base/$id" 2>/dev/null
+		STL_MASQUE_API="$base"
+		STL_MASQUE_CFV="$cfv"
+		STL_MASQUE_PATH="$api"
+		break
+	done
+	if [ -z "$ok" ]; then
+		rm -f "$reg"
+		_st_masque_usque_try && return 0
+		if [ -n "$net" ]; then echo "   Возможный выход: установите Zapret или Zapret2 и попробуйте снова"
+		else echo "   Cloudflare не выдал ключи ни через одну версию API — смотрите ответы выше"; fi
+		return 1
+	fi
+	pk=""; v4=""; v6=""
+	for pre in '@.result' '@'; do
+		pk="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].public_key" 2>/dev/null)"
+		[ -n "$pk" ] || pk="$(jsonfilter -i "$reg" -e "$pre.config.peers.public_key" 2>/dev/null)"
+		v4="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v4" 2>/dev/null)"
+		v6="$(jsonfilter -i "$reg" -e "$pre.config.interface.addresses.v6" 2>/dev/null)"
+		ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.v4" 2>/dev/null)"
+		[ -n "$ep" ] || ep="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.host" 2>/dev/null)"
+		epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports[0]" 2>/dev/null)"
+		[ -n "$epp" ] || epp="$(jsonfilter -i "$reg" -e "$pre.config.peers[0].endpoint.ports" 2>/dev/null | tr -cd '0-9' | cut -c1-5)"
+		if [ -n "$pk" ] && [ -n "$v4" ]; then break; fi
+	done
+	rm -f "$reg"
+	pk="$(_st_masque_pk_clean "$pk")"
+	[ -n "$pk" ] && [ -n "$v4" ] || { echo "   в ответе Cloudflare нет ключа сервера и адреса туннеля"; return 1; }
+	_st_masque_b64ok "$pk" || { echo "   в ответе Cloudflare ключ сервера не похож на ключ P-256 (ждём base64 SPKI 124 символа, точку 44/88 или PEM): $pk"; return 1; }
+	_st_masque_v4ok "$v4" || { echo "   в ответе Cloudflare адрес туннеля не похож на IPv4: $v4"; return 1; }
+	case "$v6" in ''|*[!0-9A-Fa-f:.]*) v6="" ;; esac
+	[ "${#v6}" -le 64 ] || v6=""
+	( umask 077
+		{
+			printf 'private_key=%s\n' "$M_PRIV"
+			printf 'public_key=%s\n' "$pk"
+			printf 'address=%s\n' "$v4"
+			printf 'address6=%s\n' "$v6"
+			eph="$ep"; eph="${eph%%:*}"
+			printf 'server=%s\n' "${eph:-$STL_MASQUE_SRV}"
+			case "$epp" in ''|*[!0-9]*) epp="$STL_MASQUE_PORT" ;; esac
+			printf 'port=%s\n' "$epp"
+			printf 'device_id=%s\n' "$id"
+			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
+			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
+		} > "$ST_MASQUE_CRED"
+	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
+	echo "   ключи MASQUE получены: адрес $v4, точка входа ${eph:-$STL_MASQUE_SRV}:$epp"
+	return 0
+}
+
+do_steer_masque_register() {
+	local km="$1"
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR"
+	if ! _st_masque_register; then
+		echo "ОШИБКА: ключи WARP (MASQUE) не получены"
+		return 1
+	fi
+	: > "$ST_MASQUE_ON"
+	if [ "$km" != keep ]; then echo masque > "$ST_EXIT"; _st_vpn_zone off; fi
+	_st_installed || { _rb_say "Ключи MASQUE сохранены — включите Steer и выберите MASQUE"; return 0; }
+	[ -f "$ST_OFF" ] && { _rb_say "Ключи MASQUE сохранены — Steer выключен, MASQUE включится вместе с ним"; return 0; }
+	[ -z "$(_st_blocker)" ] || { _rb_say "Ключи MASQUE сохранены — применим, когда ядро steer освободится"; return 0; }
+	_st_work || { _rb_say "Ключи MASQUE сохранены — выберите сервисы, чтобы пустить их через MASQUE"; return 0; }
+	_st_apply || return 1
+	# Порт, который выдал Cloudflare, может не пройти: провайдеры режут UDP/443 (QUIC).
+	# Тогда сразу подбираем рабочий порт — без ручной правки spec.json.
+	[ "$(_st_masque_probe)" = 1 ] || return 0
+	_st_masque_in_spec || return 0
+	_st_masque_wait_up 14 && return 0
+	_rb_say "MASQUE не поднялся на порту $(_st_masque_port) — подбираем рабочий порт"
+	_st_masque_autoport_run
+}
+
+do_steer_masque_remove() {
+	_st_phase rules
+	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
+	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null && _st_mq_cron_set off >/dev/null 2>&1
+	_st_masque_zone off
+	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
+		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
+		elif _st_warp_on; then echo warp > "$ST_EXIT"
+		else rm -f "$ST_EXIT"; fi
+	fi
+	_st_installed || return 0
+	[ -f "$ST_OFF" ] && return 0
+	[ -z "$(_st_blocker)" ] || return 0
+	_st_work || return 0
+	_st_apply
+}
+
+# ---- настройки MASQUE: порт входа, точка входа, SNI рукопожатия -----------------------------
+# Файл $ST_MASQUE_SET (0600), строки key=value:
+#   port=auto|1..65535   порт входа; auto — подбирать перебором (результат в port_ok)
+#   port_ok=1..65535     последний порт, где рукопожатие прошло (нужен только при port=auto)
+#   server=              точка входа; пусто — 162.159.198.1 (или выданная Cloudflare при регистрации)
+#   sni=                 SNI рукопожатия; пусто — google.com (STL_MASQUE_SNI)
+#   probe=0|1            после применения проверять, что туннель поднялся (1 — по умолчанию)
+_st_masque_port_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+_st_masque_host_ok() {
+	case "$1" in ''|*[!A-Za-z0-9.-]*) return 1 ;; esac
+	printf '%s' "$1" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || return 1
+	printf '%s' "$1" | grep -q '\.\.' && return 1
+	[ "${#1}" -le 253 ]
+}
+_st_masque_set_write() {    # $1=port(auto|N) $2=server $3=sni $4=probe(0|1) $5=port_ok
+	local d="$ST_MASQUE_DIR" f
+	mkdir -p "$d" 2>/dev/null || return 1
+	f="$ST_MASQUE_SET.$$"
+	( umask 077
+		{
+			printf 'port=%s\n' "$1"
+			printf 'port_ok=%s\n' "$5"
+			printf 'server=%s\n' "$2"
+			printf 'sni=%s\n' "$3"
+			printf 'probe=%s\n' "$4"
+		} > "$f" ) || { rm -f "$f"; return 1; }
+	mv -f "$f" "$ST_MASQUE_SET" || { rm -f "$f"; return 1; }
+	chmod 600 "$ST_MASQUE_SET" 2>/dev/null
+	return 0
+}
+_st_masque_ports_order() {   # текущий порт первым, дальше остальные из списка; $1 — порт, который уже не подошёл
+	local cur p seen=" " skip="${1:-}"
+	cur="$(_st_masque_port)"
+	for p in $cur $STL_MASQUE_PORTS; do
+		[ -n "$skip" ] && [ "$p" = "$skip" ] && continue
+		case "$seen" in *" $p "*) continue ;; esac
+		seen="$seen$p "
+		printf '%s ' "$p"
+	done
+}
+_st_masque_wait_up() {       # $1 — сколько секунд ждать; 0 — выход MASQUE есть и он поднят
+	local n="${1:-14}" i=0
+	while [ "$i" -lt "$n" ]; do
+		if stl_state masque && [ "$STL_UP" = true ]; then return 0; fi
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+_st_masque_in_spec() { grep -q "\"$STL_MASQUE_OUT\":" "$STL_SPEC" 2>/dev/null; }
+_st_masque_apply() { _st_spec_quick || _st_apply; }
+_st_masque_autoport_run() {
+	local p ok="" probe srv sni prev skip="${1:-}"
+	probe="$(_st_masque_probe)"; srv="$(_st_masque_setv server)"; sni="$(_st_masque_setv sni)"
+	prev="$(_st_masque_setv port_ok)"
+	[ "$skip" = "$prev" ] && skip=""
+	_rb_say "Подбираем порт MASQUE — перебираем: $STL_MASQUE_PORTS"
+	for p in $(_st_masque_ports_order "$skip"); do
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$p" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+		_rb_say "Порт $p: проверяем рукопожатие…"
+		if _st_masque_apply && _st_masque_wait_up 14; then ok="$p"; break; fi
+		_rb_say "Порт $p: рукопожатие не прошло"
+	done
+	if [ -z "$ok" ]; then
+		# ничего не нашли — возвращаем прежний выбор, чтобы не оставить заведомо нерабочий порт
+		_st_masque_set_write auto "$srv" "$sni" "$probe" "$prev"
+		[ -n "$prev" ] && _st_masque_apply
+		echo "ОШИБКА: ни один порт не подошёл ($STL_MASQUE_PORTS) — рукопожатие MASQUE не проходит. Проверьте точку входа, SNI и сеть."
+		return 1
+	fi
+	_rb_say "MASQUE поднят на порту $ok — порт запомнен"
+	return 0
+}
+
+_st_masque_heal() {          # после apply/перезапуска: порт «авто», а туннель не поднялся — подобрать рабочий
+	_st_masque_on || return 0
+	[ "$(_st_masque_autoport)" = 1 ] || return 0
+	_st_masque_in_spec || return 0
+	_st_masque_wait_up 14 && return 0
+	_rb_say "MASQUE не поднялся на порту $(_st_masque_port) — подбираем рабочий порт"
+	_st_masque_autoport_run "$(_st_masque_port)"
+}
+
+do_steer_masque_set() {
+	local arg="$1" port="" srv="" sni="" probe="" kv pv
+	_st_phase rules
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	for kv in $(printf '%s' "$arg" | tr '|' ' '); do
+		case "$kv" in
+			port=*) port="${kv#port=}" ;;
+			server=*) srv="${kv#server=}" ;;
+			sni=*) sni="${kv#sni=}" ;;
+			probe=*) probe="${kv#probe=}" ;;
+		esac
+	done
+	case "$port" in
+		auto) ;;
+		'') echo "ОШИБКА: настройки MASQUE не переданы"; return 1 ;;
+		*) _st_masque_port_ok "$port" || { echo "ОШИБКА: порт «$port» — нужно число от 1 до 65535 или «авто»"; return 1; } ;;
+	esac
+	[ -z "$srv" ] || _st_masque_host_ok "$srv" || { echo "ОШИБКА: точка входа «$srv» не похожа на адрес или имя"; return 1; }
+	[ -z "$sni" ] || _st_masque_host_ok "$sni" || { echo "ОШИБКА: SNI «$sni» не похож на имя"; return 1; }
+	case "$probe" in 0|off|no) probe=0 ;; *) probe=1 ;; esac
+	pv=""; [ "$port" = auto ] && pv="$(_st_masque_setv port_ok)"
+	_st_masque_set_write "$port" "$srv" "$sni" "$probe" "$pv" || { echo "ОШИБКА: не удалось сохранить настройки в $ST_MASQUE_SET"; return 1; }
+	_rb_say "Настройки MASQUE сохранены: порт $([ "$port" = auto ] && echo «подбирать» || echo "$port")$([ -n "$srv" ] && echo ", точка входа $srv")$([ -n "$sni" ] && echo ", SNI $sni")"
+	_st_masque_on || return 0
+	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { _rb_say "MASQUE сейчас не запущен — настройки применятся, когда он заработает"; return 0; }
+	_st_masque_in_spec || { _rb_say "MASQUE сейчас не выбран выходом — настройки применятся при включении"; return 0; }
+	if [ "$port" = auto ]; then _st_masque_autoport_run; return $?; fi
+	_st_masque_apply || { echo "ОШИБКА: правила не применились"; return 1; }
+	[ "$probe" = 1 ] || return 0
+	if _st_masque_wait_up 14; then
+		_rb_say "MASQUE поднят: $(_st_masque_srv):$(_st_masque_port)"
+		return 0
+	fi
+	echo "ОШИБКА: MASQUE не поднялся за 14 с на порту $port — рукопожатие не прошло. Нажмите «Подобрать порт» или выберите другой порт."
+	return 1
+}
+
+do_steer_masque_autoport() {
+	_st_phase rules
+	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Получить ключи WARP»"; return 1; }
+	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — подбирать порт нечего"; return 1; }
+	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
+	_st_masque_autoport_run
+}
+
+stl_masque_action() {
+	local a="$1"
+	case "$a" in
+		masque_status) _st_masque_status_json ;;
+		masque_register)
+			_st_installed || { echo '{"error":"сначала установите Steer"}'; return 1; }
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			local km=""; [ "$2" = keep ] && km=keep
+			job_start steer do_steer_masque_register "$km" ;;
+		masque_remove)
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_remove ;;
+		masque_set)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_set "$2" ;;
+		masque_autoport)
+			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
+			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
+			job_start steer do_steer_masque_autoport ;;
+		*) echo '{"error":"неизвестное действие"}'; return 1 ;;
+	esac
+}
+
 _st_warp_iface_write() {
 	local priv addr peer
 	priv="$(_st_warp_field PrivateKey)"
@@ -35254,9 +37490,9 @@ _st_ext_fwd() {
 		uci set "firewall.$ST_EXT_FWD=forwarding"
 		uci set "firewall.$ST_EXT_FWD.src=$lz"
 		uci set "firewall.$ST_EXT_FWD.dest=$z"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_EXT_FWD"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
 		_rb_say "Разрешаем устройствам сети ходить в зону «$z» интерфейса $i"
 	fi
 	[ -n "$s" ] && [ "$(uci -q get "firewall.$s.masq")" != 1 ] && _rb_warn "В зоне «$z» выключен маскарадинг (NAT) — без него сайты через $i не откроются. Включите его в Сеть → Межсетевой экран"
@@ -35266,9 +37502,9 @@ _st_ext_fwd() {
 _st_ext_release_fwd() {
 	[ "$(uci -q get "firewall.$ST_EXT_FWD")" = forwarding ] && _st_owns "fw $ST_EXT_FWD" || return 0
 	uci -q delete "firewall.$ST_EXT_FWD"
-	uci commit firewall
+	_fw_commit
 	sed -i "\|^fw $ST_EXT_FWD\$|d" "$ST_OWNED" 2>/dev/null
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_zm_fw_reload >/dev/null 2>&1
 	return 0
 }
 
@@ -36206,7 +38442,7 @@ _st_tch_build() {
 	_json_flat "$1" > "$flat" 2>/dev/null
 	grep -q '^lists\.0\.id	' "$flat" || { rm -f "$flat"; return 1; }
 	bids=" $(grep -v '^#' "$RB_SHARE/services.conf" | cut -d'|' -f1,8 | tr ',|\n' '   ') "
-	awk -F'\t' -v b="$bids" -v raw="$ST_TCH_RAW" -v svc="$ST_TCH_SVC.tmp" -v dir="$ST_TCH_DIRECT.tmp" -v idx="$ST_TCH_IDX.tmp" -v meta="$ST_TCH_META.tmp" '
+	awk -F'\t' -v b="$bids" -v raw="$ST_TCH_RAW" -v svc="$ST_TCH_SVC.tmp" -v dir="$ST_TCH_DIRECT.tmp" -v idx="$ST_TCH_IDX.tmp" -v all="$ST_TCH_ALL.tmp" -v meta="$ST_TCH_META.tmp" '
 		function clean(x) { gsub(/[|\t\r\n]/, " ", x); gsub(/  +/, " ", x); sub(/^ /, "", x); sub(/ $/, "", x); return x }
 		function short(x,    m, a, i, o) {
 			m = split(x, a, ", "); o = a[1]
@@ -36231,6 +38467,9 @@ _st_tch_build() {
 			NM["ru_blocked"] = "Заблокированные в РФ"
 			for (e = 0; e < cnt; e++) {
 				id = tolower(f[e, "id"]); if (id !~ /^[a-z0-9_]+$/) continue
+				a_d = f[e, "files.domains"]; a_s = f[e, "files.subnets"]
+				if (a_d ~ /^release\/domains\/[a-z0-9_]+\.lst$/) print "t_" id "|lst|" raw "/" a_d > all
+				if (a_s ~ /^release\/subnets\/[a-z0-9_]+\.lst$/) { sub(/^release\/subnets\//, "release/subnets/ipv4/", a_s); print "t_" id "_ip|lst|" raw "/" a_s > all }
 				act = f[e, "recommended_action"]; grp = f[e, "group"]
 				nd = f[e, "counts.domain"] + f[e, "counts.domain_suffix"]; ni = f[e, "counts.ipv4_cidr"] + 0
 				if (nd + ni == 0) continue
@@ -36261,13 +38500,14 @@ _st_tch_build() {
 			}
 			for (i = 1; i <= 8; i++) if (body[ord[i]] != "") printf "%s", body[ord[i]] > svc
 			for (k in use) print line[k] > idx
-			printf "version=%s\nlists=%d\ndirect=%d\nplus=0\nblock=%d\nbig=%d\ntotal=%d\n", substr(gen, 1, 10), ns, nx, nb, nbig, cnt > meta
+			printf "version=%s\nlists=%d\ndirect=%d\nblock=%d\nbig=%d\ntotal=%d\n", substr(gen, 1, 10), ns, nx, nb, nbig, cnt > meta
 		}
 		function keepset(x,    m, c, i) { m = split(x, c, ","); for (i = 1; i <= m; i++) use[c[i]] = 1 }
-	' "$flat" || { rm -f "$flat" "$ST_TCH_SVC.tmp" "$ST_TCH_DIRECT.tmp" "$ST_TCH_IDX.tmp" "$ST_TCH_META.tmp"; return 1; }
+	' "$flat" || { rm -f "$flat" "$ST_TCH_SVC.tmp" "$ST_TCH_DIRECT.tmp" "$ST_TCH_IDX.tmp" "$ST_TCH_ALL.tmp" "$ST_TCH_META.tmp"; return 1; }
 	rm -f "$flat"
-	[ -s "$ST_TCH_SVC.tmp" ] && [ -s "$ST_TCH_IDX.tmp" ] || { rm -f "$ST_TCH_SVC.tmp" "$ST_TCH_DIRECT.tmp" "$ST_TCH_IDX.tmp" "$ST_TCH_META.tmp"; return 1; }
-	touch "$ST_TCH_DIRECT.tmp"
+	[ -s "$ST_TCH_SVC.tmp" ] && [ -s "$ST_TCH_IDX.tmp" ] || { rm -f "$ST_TCH_SVC.tmp" "$ST_TCH_DIRECT.tmp" "$ST_TCH_IDX.tmp" "$ST_TCH_ALL.tmp" "$ST_TCH_META.tmp"; return 1; }
+	touch "$ST_TCH_DIRECT.tmp" "$ST_TCH_ALL.tmp"
+	mv -f "$ST_TCH_ALL.tmp" "$ST_TCH_ALL"
 	mv -f "$ST_TCH_IDX.tmp" "$ST_TCH_IDX"
 	mv -f "$ST_TCH_SVC.tmp" "$ST_TCH_SVC"
 	mv -f "$ST_TCH_DIRECT.tmp" "$ST_TCH_DIRECT"
@@ -36407,20 +38647,16 @@ _st_srs_get() {
 	touch "$ST_RUN/srs.$set.done"
 }
 
-_st_tch_plus_of() { :; }
-
 _st_svc_lists() {
-	local id="$1" name sets set dom="" pfx="" srs="" f fmt took="" plus pfail="" pkd pkp say="" mt="" f5 f6 x
+	local id="$1" name sets set dom="" pfx="" srs="" f fmt took="" pkd pkp say="" mt="" f5 f6 x
 	IFS='|' read -r x name pkd pkp f5 f6 x sets x <<ZM_ROW
 $(_rb_svc_row "$id")
 ZM_ROW
 	sets="$(echo $sets | tr ',' ' ')"; pkd="$(echo $pkd | tr ',' ' ')"; pkp="$(echo $pkp | tr ',' ' ')"
-	plus=" $(_st_tch_plus_of "$id") "
 	if [ "$id" = custom ]; then echo "   → «$name»: доменов $(grep -c . "$ST_CUSTOM.lst" 2>/dev/null), подсетей $(grep -c . "$ST_CUSTOM.pfx" 2>/dev/null)" >&2
 	else
 		[ -n "$(echo $sets)" ] && say="списки $(echo $sets | sed 's/ /, /g')"
 		[ -n "$(echo $pkd $pkp)" ] && say="$say${say:+ + }$(echo $pkd $pkp | sed 's/ /, /g')"
-		for set in $plus; do case " $sets " in *" $set "*) ;; *) say="$say${say:+ + }Tachyon ($(echo $plus | sed 's/ /, /g'))"; break ;; esac; done
 		echo "   → «$name»: ${say:-основные домены}" >&2
 	fi
 	for set in $sets; do
@@ -36434,9 +38670,8 @@ ZM_ROW
 				[ -s "$f.dom" ] && dom="$dom $f.dom"
 				[ -s "$f.pfx" ] && pfx="$pfx $f.pfx"
 			else continue; fi
-			case "$plus" in *" $set "*) ;; *) mt="$mt $set" ;; esac
+			mt="$mt $set"
 		else
-			case "$plus" in *" $set "*) pfail="$pfail $set"; _rb_warn "Дополнение Tachyon $set для «$name» не скачалось — сервис идёт по остальным спискам" >&2; continue ;; esac
 			_rb_warn "Список $set для «$name» не скачался или не раскрылся — сервис идёт по остальным спискам" >&2
 		fi
 	done
@@ -36445,18 +38680,6 @@ ZM_ROW
 		f="$(_st_pkg_lists "$pkd" "$mt")"; [ -n "$f" ] && dom="$dom $f"
 		[ -z "$mt" ] && { f="$(_st_pkg_lists "$pkp")"; [ -n "$f" ] && pfx="$pfx $f"; }
 	fi
-	for set in $plus; do
-		case " $took $pfail " in *" $set "*) continue ;; esac
-		[ -f "$ST_RUN/used.$set" ] && continue
-		if _st_srs_get "$set"; then
-			f="$ST_DIR/lists/$set"
-			[ -s "$f.dom" ] && dom="$dom $f.dom"
-			[ -s "$f.pfx" ] && pfx="$pfx $f.pfx"
-			touch "$ST_RUN/used.$set"
-		else
-			_rb_warn "Дополнение Tachyon $set для «$name» не скачалось — сервис идёт по остальным спискам" >&2
-		fi
-	done
 	if [ "$id" != custom ]; then
 		f="$(_st_base_dom "$id" "$f5" "$f6")"
 		if [ -n "$f" ]; then
@@ -36499,7 +38722,7 @@ _st_model_head() {
 	local id s k m=none
 	printf 'lan'; for id in $(_st_lan_devs); do printf '\t%s' "$id"; done; echo
 	if _st_sec_off main || { ! _st_work_main && ! _st_secs_overmain && _st_secs_work; }; then m=none
-	elif _st_use_vpn; then m=vpn; elif [ "$(_st_exit)" = iface ]; then m=iface; elif _st_warp_on || ! _st_secs_work; then m=warp; fi
+	elif _st_use_vpn; then m=vpn; else case "$(_st_exit)" in masque) m=masque ;; iface) m=iface ;; *) { _st_warp_on || ! _st_secs_work; } && m=warp ;; esac; fi
 	printf 'main\t%s\n' "$m"
 	[ "$m" = iface ] && printf 'mif\t%s\n' "$(_zm_tun_dev "$(_st_main_iface)")"
 	if [ "$m" = vpn ]; then
@@ -36509,6 +38732,7 @@ _st_model_head() {
 		fi
 		_st_sub_filter
 	fi
+	[ "$m" = masque ] && printf 'masque\n'
 	if [ "$m" = warp ] || _st_warp_used; then
 		printf 'wpick\t%s\n' "$(_st_warp_pick)"
 		printf 'warp'
@@ -36528,6 +38752,7 @@ _st_model_head() {
 				fi
 				[ -n "$id" ] && printf 'over\t%s\t%s\n' "$s" "$id" ;;
 			iface) printf 'so\t%s\tiface\t%s\n' "$s" "$(_zm_tun_dev "$(_st_sec_iface "$s")")" ;;
+			masque) printf 'so\t%s\tmasque\n' "$s" ;;
 			*) printf 'so\t%s\twarp\n' "$s" ;;
 		esac
 	done
@@ -36673,6 +38898,7 @@ _st_cron_restart() {
 	for i in $(awk '{print $1}' "$ST_WARP_UP" 2>/dev/null); do ifup "$i"; done
 	sleep 15
 	stl_restart
+	_st_masque_heal
 }
 
 _st_cron_refresh() {
@@ -36715,11 +38941,220 @@ _st_cron_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_CRON_TAG|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec $ST_CRON_CMD $ST_CRON_TAG" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec $ST_CRON_CMD $ST_CRON_TAG"
 	if [ -n "$spec" ] && [ -d "$ST_DIR" ]; then echo "$keep" > "$ST_CRON_KEEP"; else rm -f "$ST_CRON_KEEP"; fi
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
+}
+
+# ---- пересоздание ключей MASQUE по расписанию ----
+# Значение настройки: every:N (1..24 ч), everym:N (10..59 мин). Дублируется в $ST_MQ_CRON_KEEP,
+# чтобы расписание можно было восстановить, если cron-строку затёрли (sync).
+_st_mq_cron_get() {
+	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
+	head -n1 "$ST_MQ_CRON_KEEP" 2>/dev/null
+}
+
+_st_mq_cron_set() {
+	local mode="${1%%:*}" value="${1#*:}" spec keep="$1"
+	case "$mode" in
+		off) spec="" ;;
+		every)
+			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1 ;; esac
+			value="${value#0}"
+			[ "${value:-0}" -ge 1 ] && [ "$value" -le 24 ] || { echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1; }
+			if [ "$value" = 24 ]; then spec="0 0 * * *"; else spec="0 */$value * * *"; fi
+			keep="every:$value" ;;
+		everym)
+			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1 ;; esac
+			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1; }
+			spec="*/$value * * * *"
+			keep="everym:$value" ;;
+		*) echo '{"error":"неизвестный режим"}'; return 1 ;;
+	esac
+	mkdir -p "$ST_MASQUE_DIR" "$(dirname "$CRON_FILE")" 2>/dev/null
+	touch "$CRON_FILE"
+	sed -i "\\|$ST_MQ_CRON_TAG|d" "$CRON_FILE"
+	if [ -n "$spec" ]; then
+		_zm_cron_add "$spec $ST_MQ_CRON_CMD $ST_MQ_CRON_TAG"
+		printf '%s\n' "$keep" > "$ST_MQ_CRON_KEEP" 2>/dev/null
+	else
+		rm -f "$ST_MQ_CRON_KEEP"
+	fi
+	/etc/init.d/cron enable >/dev/null 2>&1
+	/etc/init.d/cron restart >/dev/null 2>&1
+	printf '{"ok":true,"recreate":"%s"}\n' "$([ -n "$spec" ] && echo "$keep")"
+}
+
+_st_mq_cron_refresh() {
+	local cur
+	cur="$(_st_mq_cron_get)"
+	[ -n "$cur" ] && return 0
+	[ -s "$ST_MQ_CRON_KEEP" ] || return 0
+	_st_mq_cron_set "$(head -n1 "$ST_MQ_CRON_KEEP")" >/dev/null 2>&1
+	return 0
+}
+
+_st_mq_cron_tick() {   # cron: пересоздать ключи, если MASQUE включён и сейчас работает
+	_st_masque_on || return 0
+	_st_masque_in_spec || return 0
+	_st_installed || return 0
+	[ -f "$ST_OFF" ] && return 0
+	[ -z "$(_st_blocker)" ] || return 0
+	_st_running && return 0
+	logger -t zm-masque "плановое пересоздание ключей MASQUE" 2>/dev/null
+	job_start steer do_steer_masque_register ""
+}
+
+# ---- сторож MASQUE: связь пропала — пересоздать ключи ----
+_st_mqfix_on() { [ "$(cat "$ST_MQFIX" 2>/dev/null)" = on ]; }
+
+_st_mqfix_say() {
+	mkdir -p "$ST_DIR"
+	{ tail -n 19 "$ST_MQFIX_LOG" 2>/dev/null; echo "$(date +%s)|$1"; } > "$ST_MQFIX_LOG.tmp" && mv -f "$ST_MQFIX_LOG.tmp" "$ST_MQFIX_LOG"
+	logger -t zm-masque "сторож: $1" 2>/dev/null
+}
+
+_st_mqfix_get() { awk -v f="$1" '{ print $f + 0; exit }' "$ST_MQFIX_STATE" 2>/dev/null; }
+
+_st_mqfix_put() {    # $1=since $2=tries $3=last
+	mkdir -p "$ST_DIR"
+	printf '%s %s %s\n' "$1" "$2" "$3" > "$ST_MQFIX_STATE.tmp.$$" && mv -f "$ST_MQFIX_STATE.tmp.$$" "$ST_MQFIX_STATE"
+}
+
+# Работает ли сейчас туннель MASQUE: устройство на месте, ядро Steer говорит «поднят», пакеты через него проходят.
+_st_mqfix_alive() {
+	local dev="$ST_MASQUE_DEV"
+	[ -d "/sys/class/net/$dev" ] || return 1
+	if stl_present && stl_running && stl_state masque >/dev/null 2>&1; then
+		[ "$STL_UP" = true ] && [ "$STL_FAILED" != true ] || return 1
+	fi
+	ping -I "$dev" -c 2 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -I "$dev" -c 2 -W 3 8.8.8.8 >/dev/null 2>&1
+}
+
+_st_mqfix_cron() {
+	local want=""
+	_st_mqfix_on && want="*/10 * * * * $ST_MQFIX_CMD $ST_MQFIX_TAG"
+	if [ -n "$want" ]; then
+		grep -qxF "$want" "$CRON_FILE" 2>/dev/null && return 0
+	else
+		grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null || return 0
+	fi
+	mkdir -p "$(dirname "$CRON_FILE")"
+	touch "$CRON_FILE"
+	sed -i "\\|$ST_MQFIX_TAG|d" "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
+	/etc/init.d/cron enable >/dev/null 2>&1
+	/etc/init.d/cron restart >/dev/null 2>&1
+	return 0
+}
+
+_st_mqfix_refresh() {
+	_st_mqfix_on || return 0
+	grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && return 0
+	_st_mqfix_cron
+	return 0
+}
+
+_st_mqfix_set() {
+	local v="$1"
+	case "$v" in
+		on) mkdir -p "$ST_DIR"; echo on > "$ST_MQFIX" ;;
+		off) rm -f "$ST_MQFIX" "$ST_MQFIX_STATE" "$ST_RUN/mqfix.last" "$ST_RUN/mqfix.busy" "$ST_RUN/mqfix.nonet" ;;
+		*) echo '{"error":"допустимо: on или off"}'; return 1 ;;
+	esac
+	_st_mqfix_cron
+	[ "$v" = on ] && ( _st_mqfix_tick >/dev/null 2>&1 & )
+	printf '{"ok":true}\n'
+}
+
+_st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
+	local now since tries last
+	_st_mqfix_on || return 0
+	_st_installed || return 0
+	[ -f "$ST_OFF" ] && return 0
+	[ -n "$(_st_blocker)" ] && return 0
+	if ! _st_masque_on || ! _st_masque_in_spec || [ "$(_st_exit)" != masque ]; then
+		rm -f "$ST_MQFIX_STATE"     # MASQUE не выход — старое «связи нет» больше не в счёт
+		return 0
+	fi
+	_st_running && return 0
+	now="$(date +%s)"
+	mkdir -p "$ST_RUN"; echo "$now" > "$ST_RUN/mqfix.last"
+	if _st_mqfix_alive; then
+		[ -s "$ST_MQFIX_STATE" ] && { rm -f "$ST_MQFIX_STATE"; _st_mqfix_say "MASQUE снова работает"; }
+		return 0
+	fi
+	since=""; tries=""; last=""
+	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; last="$(_st_mqfix_get 3)"; }
+	if [ -z "$since" ]; then
+		_st_mqfix_put "$now" 0 0
+		_st_mqfix_say "связи через MASQUE нет — проверяем ещё раз"
+		return 0
+	fi
+	[ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ] && return 0
+	[ $((now - since)) -ge "$ST_MQFIX_ACT" ] || return 0
+	[ $((now - ${last:-0})) -ge "$ST_MQFIX_ACT" ] || return 0
+	if ! _st_wfix_net_ok; then
+		[ -f "$ST_RUN/mqfix.nonet" ] || { touch "$ST_RUN/mqfix.nonet"; _st_mqfix_say "нет интернета — пересоздание отложено"; }
+		return 0
+	fi
+	rm -f "$ST_RUN/mqfix.nonet"
+	_st_mqfix_put "$since" $(( ${tries:-0} + 1 )) "$now"
+	job_start steer do_steer_mqfix "$since" >/dev/null
+}
+
+do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать»
+	local since="$1" mins tries
+	_st_masque_on || return 0
+	_st_masque_in_spec || return 0
+	[ "$(_st_exit)" = masque ] || return 0
+	[ -f "$ST_OFF" ] && return 0
+	[ -n "$(_st_blocker)" ] && return 0
+	mins=$(( ($(date +%s) - ${since:-$(date +%s)}) / 60 ))
+	tries="$(_st_mqfix_get 2)"
+	_st_phase rules
+	rm -f "$ST_STOP_FLAG"
+	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
+	_rb_say "Сторож MASQUE: связи нет $mins мин — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
+	if do_steer_masque_register ""; then
+		rm -f "$ST_RUN/mqfix.busy"
+		_st_masque_wait_up 14 >/dev/null 2>&1
+		if _st_mqfix_alive; then
+			rm -f "$ST_MQFIX_STATE"
+			_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, связь есть"
+			_rb_say "Готово"
+			return 0
+		fi
+		_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, но связи всё ещё нет (попытка $tries из $ST_MQFIX_TRIES)"
+		return 1
+	fi
+	rm -f "$ST_RUN/mqfix.busy"
+	_st_stopped && { _st_mqfix_say "MASQUE: пересоздание остановлено вручную"; return 1; }
+	if [ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ]; then
+		_st_mqfix_say "MASQUE: $ST_MQFIX_TRIES попытки пересоздания не помогли — сторож ждёт ручной починки"
+	else
+		_st_mqfix_say "MASQUE: ключи не пересоздались (попытка $tries из $ST_MQFIX_TRIES), повторим позже"
+	fi
+	return 1
+}
+
+_st_mqfix_json() {
+	local on=false since=0 tries=0 last=0 now fixing="" sep="" t txt
+	_st_mqfix_on && on=true
+	now="$(date +%s)"
+	if [ -s "$ST_MQFIX_STATE" ]; then
+		since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; last="$(_st_mqfix_get 3)"
+	fi
+	_st_running && [ -s "$ST_RUN/mqfix.busy" ] && fixing=true
+	printf '{"on":%s,"max":%s,"now":%s,"last_check":%s,"since":%s,"tries":%s,"last":%s,"fixing":%s,"log":[' \
+		"$on" "$ST_MQFIX_TRIES" "$now" "$(awk '{ print $1 + 0; exit }' "$ST_RUN/mqfix.last" 2>/dev/null | grep . || echo 0)" \
+		"${since:-0}" "${tries:-0}" "${last:-0}" "${fixing:-false}"
+	[ -s "$ST_MQFIX_LOG" ] && tail -n 5 "$ST_MQFIX_LOG" | while IFS='|' read -r t txt; do
+		printf '%s{"t":%s,"text":"%s"}' "$sep" "${t:-0}" "$(esc "$txt")"; sep=","
+	done
+	printf ']}'
 }
 
 _st_down() {
@@ -36788,6 +39223,7 @@ _st_secs_say() {
 			case "$k" in
 				vpn) _rb_warn "Секция «$(_st_sec_name "$s")»: у неё нет подписки VPN — её сервисы пока идут напрямую" ;;
 				iface) _rb_warn "Секция «$(_st_sec_name "$s")»: туннеля $(_st_sec_iface "$s") нет на роутере — её сервисы пока идут напрямую" ;;
+				masque) _rb_warn "Секция «$(_st_sec_name "$s")»: ключей MASQUE нет — её сервисы пока идут напрямую" ;;
 				*) _rb_warn "Секция «$(_st_sec_name "$s")»: WARP не подключён — её сервисы пока идут напрямую" ;;
 			esac
 			continue
@@ -36796,7 +39232,8 @@ _st_secs_say() {
 			vpn) _rb_say "Секция «$(_st_sec_name "$s")» через VPN ($(_st_sec_with "$s" _st_sub_label)): $w" ;;
 			iface)
 				_rb_say "Секция «$(_st_sec_name "$s")» через $(_st_sec_iface "$s"): $w"
-				_zm_tun_up "$(_st_sec_iface "$s")" || _rb_warn "Секция «$(_st_sec_name "$s")»: туннель $(_st_sec_iface "$s") сейчас не подключён — пока он не поднимется, её сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
+				local _ssif; _ssif="$(_st_sec_iface "$s")"; _zm_tun_up "$_ssif" || _rb_warn "Секция «$(_st_sec_name "$s")»: туннель $_ssif сейчас не подключён — пока он не поднимется, её сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
+			masque) _rb_say "Секция «$(_st_sec_name "$s")» через MASQUE: $w" ;;
 			*) _rb_say "Секция «$(_st_sec_name "$s")» через WARP: $w" ;;
 		esac
 	done
@@ -36836,8 +39273,9 @@ _st_apply0() {
 	_st_work_main && mw=1
 	case "$ex" in
 		vpn) _st_vpn_zone on ;;
-		iface) [ -n "$mw" ] && ! _zm_tun_up "$(_st_main_iface)" && _rb_warn "Туннель $(_st_main_iface) сейчас не подключён — пока он не поднимется, сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
+		iface) mif="$(_st_main_iface)"; [ -n "$mw" ] && ! _zm_tun_up "$mif" && _rb_warn "Туннель $mif сейчас не подключён — пока он не поднимется, сервисы $([ "$(_st_onfail)" = drop ] && echo "остановлены" || echo "идут напрямую")" ;;
 		warp) [ -z "$mw" ] && ! _st_secs_warp || [ "$1" = tunnel_ready ] || _st_warp_resume || _st_warp_up || return 1 ;;
+		masque) _st_masque_on || { _rb_warn "Ключей MASQUE нет — подключите WARP или подписку VPN"; return 1; }; _st_masque_zone on ;;
 		*)
 			if ! _st_secs_work; then
 				_st_spec_clear
@@ -36849,6 +39287,8 @@ _st_apply0() {
 	esac
 	if { [ "$ex" = vpn ] || [ "$ex" = iface ]; } && _st_warp_used && [ "$1" != tunnel_ready ]; then _st_warp_resume || _st_warp_up || return 1; fi
 	[ -n "$(_st_secs_vpn)" ] && _st_vpn_zone on
+	[ -n "$(_st_secs_masque)" ] && _st_masque_zone on
+	[ "$ex" = masque ] || [ -n "$(_st_secs_masque)" ] || _st_masque_zone off
 	_st_secs_fw
 	local what dn
 	what="$(_rb_svc_names "$sel")"
@@ -36859,7 +39299,8 @@ _st_apply0() {
 	if [ -n "$mw" ]; then
 		if [ "$ex" = vpn ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через VPN' "$(_st_sec_name main)" || echo "Через VPN") ($(_st_sub_label)): $what"
 		elif [ "$ex" = warp ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через WARP' "$(_st_sec_name main)" || echo "Через WARP"): $what"
-		elif [ "$ex" = iface ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через %s' "$(_st_sec_name main)" "$(_st_main_iface)" || printf 'Через %s' "$(_st_main_iface)"): $what"; fi
+		elif [ "$ex" = iface ]; then mif="$(_st_main_iface)"; _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через %s' "$(_st_sec_name main)" "$mif" || printf 'Через %s' "$mif"): $what"
+		elif [ "$ex" = masque ]; then _rb_say "$([ -n "$(_st_secs)" ] && printf 'Секция «%s» через MASQUE' "$(_st_sec_name main)" || echo "Через MASQUE"): $what"; fi
 	fi
 	_st_secs_say
 	[ "$(_st_devs_n byp)" -gt 0 ] && echo "   · Мимо Steer ходят устройства: $(_st_devs_n byp)"
@@ -36993,6 +39434,10 @@ _st_sec_check1() {
 			printf '%s\n' "$o" | sed "s/^\[ OK \] VPN/[ OK ] Секция «$nm» · VPN/; s/^\[FAIL\] VPN/[FAIL] Секция «$nm» · VPN/"
 			return $rc ;;
 		iface) _st_tun_check "Секция «$nm»" "$(_st_sec_iface "$s")"; return $? ;;
+		masque)
+			_st_sec_with "$s" stl_state masque >/dev/null 2>&1
+			if [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ]; then echo "[ OK ] Секция «$nm» · MASQUE: туннель поднят"; return 0; fi
+			echo "[FAIL] Секция «$nm» · MASQUE: туннель не поднят"; return 1 ;;
 		*)
 			tr="$(curl -s --interface "$(_st_warp_first)" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
 			case "$tr" in *ip=*) echo "[ OK ] Секция «$nm» · WARP: трафик идёт ($(printf '%s\n' "$tr" | sed -n 's/^colo=//p'))"; return 0 ;; esac
@@ -37018,6 +39463,11 @@ _st_selfcheck0() {
 		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
 	elif _st_work_main && [ "$(_st_exit)" = iface ]; then
 		_st_tun_check "$([ -n "$(_st_secs)" ] && printf 'Секция «%s»' "$(_st_sec_name main)" || echo "Туннель")" "$(_st_main_iface)" || bad=1
+		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
+	elif _st_work_main && [ "$(_st_exit)" = masque ]; then
+		stl_state masque >/dev/null 2>&1
+		if [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ]; then echo "[ OK ] Туннель MASQUE: трафик идёт через WARP поверх HTTP/3"
+		else echo "[FAIL] Туннель MASQUE: трафик через него не идёт"; bad=1; fi
 		stl_running && echo "[ OK ] Служба Steer запущена" || { echo "[FAIL] Служба Steer не запущена"; bad=1; }
 	elif _st_work_main && _st_warp_on; then
 		trace="$(curl -s --interface "$(_st_warp_first)" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
@@ -37109,8 +39559,8 @@ do_steer_install() {
 	rm -f "$ST_STOP_FLAG"
 	rm -f "$ST_HEAL_STAMP"
 	blk="$(_st_blocker)"
-	_fk_installed && { echo "ОШИБКА: стоит $(_fk_name) — он сам направляет сервисы в туннель. Удалите $(_fk_name), чтобы поставить Steer"; return 1; }
-	if ! _st_installed 2>/dev/null && [ -n "$(_zm_px_foreign)" ]; then echo "ОШИБКА: стоит $(_zm_px_foreign) — он сам направляет сервисы в туннель. Удалите $(_zm_px_foreign), чтобы поставить Steer"; return 1; fi
+	_fk_installed && { _fn="$(_fk_name)"; echo "ОШИБКА: стоит $_fn — он сам направляет сервисы в туннель. Удалите $_fn, чтобы поставить Steer"; return 1; }
+	local _zpf; _zpf="$(_zm_px_foreign)"; if ! _st_installed 2>/dev/null && [ -n "$_zpf" ]; then echo "ОШИБКА: стоит $_zpf — он сам направляет сервисы в туннель. Удалите $_zpf, чтобы поставить Steer"; return 1; fi
 	case "$blk" in
 		'') ;;
 		splify2) echo "ОШИБКА: установлен splify2 — туннели и списки настраиваются в нём"; return 1 ;;
@@ -37280,13 +39730,13 @@ do_steer_warp_remove() {
 			uci -q delete "firewall.$ST_WARP_ZONE.network"
 			for wi in $z; do uci add_list "firewall.$ST_WARP_ZONE.network=$wi"; done
 		fi
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	_st_wfix_set off >/dev/null 2>&1; _st_wfix_cron
 	e="$(cat "$ST_EXIT" 2>/dev/null)"
 	case "$e" in
-		vpn|iface) ;;
+		vpn|iface|masque) ;;
 		*) if [ -s "$ST_SUB" ]; then echo vpn > "$ST_EXIT"; _rb_say "Сервисы основной секции теперь идут через VPN"
 		   else rm -f "$ST_EXIT"; _rb_warn "У основной секции больше нет подключения — её сервисы идут напрямую, пока не выберете VPN или туннель"; fi ;;
 	esac
@@ -37478,7 +39928,7 @@ _st_wfix_cron() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_WFIX_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -37609,6 +40059,7 @@ do_steer_dnsopt() {
 		quic:*) _rb_say "QUIC в туннелях Steer разрешён" ;;
 	esac
 	_st_respec
+	_st_quic_nft_sync
 	_rb_say "Готово"
 }
 ZM_INSTALLER_EOF
@@ -37702,7 +40153,7 @@ _st_lists_cron_sync() {
 		[ -n "$cur" ] || return 0
 	fi
 	grep -vF "$ST_LISTS_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-	[ -n "$line" ] && echo "$line" >> "$CRON_FILE"
+	[ -n "$line" ] && _zm_cron_add "$line"
 	[ -n "$ZM_NO_CRON_RESTART" ] && return 0
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
@@ -37904,6 +40355,7 @@ do_steer_warp_recreate() {
 
 do_steer_remove() {
 	local rc
+	[ -f "/usr/share/nftables.d/chain-pre/forward/40-zm-steer-quic.nft" ] && { rm -f "/usr/share/nftables.d/chain-pre/forward/40-zm-steer-quic.nft"; _zm_fw_reload >/dev/null 2>&1; }
 	_do_steer_remove_core "$@"; rc=$?
 	stl_present || rm -f "$FT_STEER_OFF"
 	_ft_steer_sync
@@ -37944,18 +40396,18 @@ _do_steer_remove_core() {
 	[ "$netrl" = 1 ] && { uci commit network; /etc/init.d/network reload >/dev/null 2>&1; echo "   ✓ Туннели удалены:$gone"; }
 	[ -n "$keptif" ] && _rb_warn "Туннели$keptif оставлены — они записаны в правилах ядра steer, которые ведёт $foreign"
 	_st_ext_release_fwd
-	for p in $(sed -n 's/^fw \(zmsec_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do uci -q delete "firewall.$p"; uci commit firewall; done
+	for p in $(sed -n 's/^fw \(zmsec_[A-Za-z0-9_]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do uci -q delete "firewall.$p"; _fw_commit; done
 	_st_lan_fw_drop
-	rm -f "$ST_TUN_HOOK" "$ST_DIR/tun.watch"
+	rm -f "$ST_TUN_HOOK" "$ST_DIR/tun.watch" /etc/hotplug.d/net/95-zm-steer-net
 	if [ -z "$keptif" ] && _st_owns "fw $ST_WARP_ZONE"; then
 		uci -q delete "firewall.$ST_WARP_ZONE"
 		uci -q delete "firewall.${ST_WARP_ZONE}_fwd"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 		echo "   ✓ Зона файрвола туннеля убрана"
 	fi
-	if grep -qF "$ST_CRON_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "# zm-subupd" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_WFIX_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_PING_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_LISTS_TAG" "$CRON_FILE" 2>/dev/null; then
-		sed -i "\\|$ST_CRON_TAG|d; \\|# zm-subupd|d; \\|$ST_WFIX_TAG|d; \\|$ST_PING_TAG|d; \\|$ST_LISTS_TAG|d" "$CRON_FILE"
+	if grep -qF "$ST_CRON_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "# zm-subupd" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_WFIX_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_PING_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_LISTS_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null || grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null; then
+		sed -i "\\|$ST_CRON_TAG|d; \\|# zm-subupd|d; \\|$ST_WFIX_TAG|d; \\|$ST_PING_TAG|d; \\|$ST_LISTS_TAG|d; \\|$ST_MQ_CRON_TAG|d; \\|$ST_MQFIX_TAG|d" "$CRON_FILE"
 		/etc/init.d/cron restart >/dev/null 2>&1
 		echo "   ✓ Задания расписания Steer убраны"
 	fi
@@ -37963,9 +40415,16 @@ _do_steer_remove_core() {
 	elif [ -n "$(uci -q get "firewall.$ST_VPN_ZONE")$(uci -q get "firewall.${ST_VPN_ZONE}_fwd")" ]; then
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+	if [ -n "$(uci -q get "firewall.$ST_MASQUE_ZONE")$(uci -q get "firewall.${ST_MASQUE_ZONE}_fwd")" ]; then
+		uci -q delete "firewall.$ST_MASQUE_ZONE"
+		uci -q delete "firewall.${ST_MASQUE_ZONE}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
 	for p in $(sed -n 's/^pkg \(steer[a-z0-9-]*\)$/\1/p' "$ST_OWNED" 2>/dev/null); do pkgs="$pkgs $p"; done
 	if [ -z "$foreign" ] && [ -z "$alien" ]; then
@@ -38037,7 +40496,7 @@ steer_status() {
 	_st_cust_split
 	_st_heal_list
 	ZM_STL_CACHE=1; STL_ST_J=""
-	stl_present && STL_ST_J="$(_stl_t 10 steer status 2>/dev/null)"
+	stl_present && STL_ST_J="$(_stl_ctl_json 10 status)"
 	local running=false phase="" blk colo="" warp_up=false installed=false ver="" run=false chans=0 dns=false pin="" newest=""
 	local host="" port="" hs="" age="" rx=0 tx=0 off=false svc="" id sel=" " skip w k r
 	_st_running && running=true
@@ -38129,15 +40588,19 @@ steer_status() {
 	fi
 	_st_vpn_dev >/dev/null && vup=true
 	[ -s "$ST_SUB" ] && vsub=true
-	local vlive=null mtun=null
+	local vlive=null mtun=null iface_probes=null
 	if [ "$(cat "$ST_DIR/exit" 2>/dev/null)" = iface ] && [ -n "$(_st_main_iface)" ]; then
 		mtun="$(_zm_tun_json "$(_st_main_iface)" "$([ "$vexit" = iface ] && [ "$failed" = true ] && echo true || echo false)")"
+	fi
+	# Методы проверки iface-туннелей для JS — считаем только когда iface-выходы есть
+	if _st_installed && { [ "$vexit" = iface ] || grep -qs iface "$ST_SEC_DIR"/*/kind 2>/dev/null; }; then
+		iface_probes="$(_st_probes_json)"
 	fi
 	if [ "$vup" = true ] && [ "$vexit" = vpn ] && [ "$off" = false ]; then
 		_st_vpn_live; case $? in 0) vlive=true ;; 1) vlive=false ;; esac
 	fi
 	local svwhy="" svage=null
-	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s}}\n' \
+	printf '{"running":%s,"phase":"%s","blocker":"%s","installed":%s,"stopped":%s,"version":"%s","steer_running":%s,"channels":%s,"warp_up":%s,"warp_colo":"%s","warp_host":"%s","warp_port":"%s","warp_hs_age":"%s","warp_rx":%s,"warp_tx":%s,"autorestart":"%s","dns_conflict":%s,"doh":"%s","doh_mode":"%s","exit":"%s","vpn_up":%s,"vpn_live":%s,"has_sub":%s,"sub_label":"%s","latest":"%s","ext":%s,"warp_on":%s,"warp_mode":"%s","warp_iface":"%s","warp_pick":"%s","onfail":"%s","warp_own_saved":%s,"tunnels":%s,"warp_active":"%s","catalog":%s,"wfix":%s,"lists_via":%s,"sub_via":%s,"sub_via_why":"%s","sub_via_age":%s,"lists":%s,"failopen":%s,"warp_failed":%s,"hosts_extra":%s,"dnsmode":"%s","realip":"%s","cttl":%s,"torrent":"%s","quic":"%s","devices":[%s],"services":[%s],"main_name":"%s","main_off":%s,"exit_want":"%s","main_tun":%s,"main_over":"%s","order":[%s],"sec_max":%s,"sec_vpn_max":%s,"sections":[%s],"awg_by_steer":%s,"awg_other":%s,"xsets":[%s],"pin":"%s","newest":"%s","legacy":"%s","main_vpn":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"masque":%s,"iface_probes":%s}\n' \
 		"$running" "$(esc "$phase")" "$(esc "$blk")" "$installed" "$off" "$(esc "$ver")" "$run" "${chans:-0}" "$warp_up" "$(esc "$colo")" \
 		"$(esc "$host")" "$(esc "$port")" "$age" "${rx:-0}" "${tx:-0}" "$(_st_cron_get)" "$dns" "$doh" "$(_doh_force_mode)" \
 		"$vexit" "$vup" "$vlive" "$vsub" "$(esc "$(_st_sub_label)")" "$(esc "$latest")" "$ext" "$won" "$(_st_warp_modename)" "$(esc "$(_st_ext_if)")" "$(_st_warp_pick)" "$(_st_onfail)" "$(_st_own_saved && echo true || echo false)" "$(_st_tunnels_json)" "$active" "$(_st_cat_json)" "$(_st_wfix_json)" "$([ -f "$ST_DIR/lists.via" ] && echo true || echo false)" false "$(esc "$svwhy")" "$svage" "$(_st_lists_json)" "$failed" "$wfail" "$(_hosts_extra)" "$(_st_dnsmode)" "$(_st_realip)" "$(_st_cttl)" "$(_st_torrent)" "$(_st_quic)" "$(_st_devs_json)" "$svc" "$(esc "$(_st_sec_name main)")" "$(_st_sec_off main && echo true || echo false)" "$(esc "$(cat "$ST_DIR/exit" 2>/dev/null)")" "$mtun" "$(_st_sec_over main)" "$(_st_order_json)" "$ST_SEC_MAX" "$ST_SEC_VPN_MAX" "$(_st_secs_json)" \
@@ -38145,7 +40608,7 @@ steer_status() {
 		"$(uci -q -X show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='amneziawg'\$/\1/p" | grep -cvE '^zmwarp[0-9]*$')" \
 		"$(_st_xsets_json)" "$(esc "$pin")" "$(esc "$newest")" "$STL_LEGACY" \
 		"$([ "$vexit" = vpn ] && [ "$vsub" = true ] && _st_sec_with main _st_sec_vpn_json || echo null)" \
-		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)"
+		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_masque_status_json)" "$iface_probes"
 }
 
 _st_xsets_json() {
@@ -38259,8 +40722,6 @@ _st_dom_build() {
 		ST_DOM_SRC="ваши строки"
 	else
 		sets="$(_st_dom_f 8 | tr ',' ' ')"
-		plus=" $(_st_tch_plus_of "$id") "
-		for set in $plus; do case " $sets " in *" $set "*) ;; *) sets="$sets $set" ;; esac; done
 		for set in $sets; do
 			case "$set" in *[!A-Za-z0-9_-]*) continue ;; esac
 			fmt="$(_st_set_fmt "$set")"
@@ -38287,7 +40748,7 @@ _st_dom_build() {
 				[ -s "$x.dom" ] && echo "$x.dom" >> "$src"
 				[ -s "$x.pfx" ] && echo "$x.pfx" >> "$pfx"
 			fi
-			case "$plus" in *" $set "*) ;; *) mt="$mt $set" ;; esac
+			mt="$mt $set"
 			case "$set" in t_*) x="Tachyon Lists" ;; zmu_*|zmc[0-9]*) x="ваши списки" ;; *) x="каталог списков" ;; esac
 			case "|$how|" in *"|$x|"*) ;; *) how="$how${how:+|}$x" ;; esac
 		done
@@ -38332,7 +40793,7 @@ _st_dom_stale() {
 	local f
 	[ -f "$1.deps" ] || return 0
 	[ -n "$(find "$1" -mmin +720 2>/dev/null)" ] && return 0
-	for f in "$RB_SHARE/services.conf" "$ST_CAT_IDX" "$ST_CAT_SVC" "$ST_TCH_SVC" "$ST_TCH_PLUS" "$ST_OWN_SVC" "$ST_OWN_CSVC" $(cat "$1.deps" 2>/dev/null); do
+	for f in "$RB_SHARE/services.conf" "$ST_CAT_IDX" "$ST_CAT_SVC" "$ST_TCH_SVC" "$ST_OWN_SVC" "$ST_OWN_CSVC" $(cat "$1.deps" 2>/dev/null); do
 		[ "$f" -nt "$1" ] && return 0
 	done
 	return 1
@@ -38561,8 +41022,9 @@ steer_list_get() {
 	body="$(tr -d '\r' < "$tmp" | grep -v '^[[:space:]]*$' | awk '!s[$0]++')"
 	rm -f "$tmp"
 	n=$(printf '%s\n' "$body" | grep -c .)
+	local _sui; _sui="$(_st_ufile "$id")"
 	printf '{"id":"%s","name":"%s","source":"%s","count":%s,"domains":%s,"subnets":%s,"content":"%s"}\n' "$id" "$(esc "$(_rb_svc_field "$id" 2)")" "$ST_LIST_SRC" "$n" \
-		"$(cat "$(_st_ufile "$id").lst" 2>/dev/null | grep -c .)" "$(cat "$(_st_ufile "$id").pfx" 2>/dev/null | grep -c .)" "$(esc_ml "$body")"
+		"$(cat "$_sui.lst" 2>/dev/null | grep -c .)" "$(cat "$_sui.pfx" 2>/dev/null | grep -c .)" "$(esc_ml "$body")"
 }
 
 steer_list_set() {
@@ -38572,8 +41034,8 @@ steer_list_set() {
 	_st_user_list "$id" || { echo '{"error":"редактируется только свой список или исключения"}'; return 1; }
 	f="$(_st_ufile "$id")"; mkdir -p "${f%/*}"
 	f="$f.lst"; tmp="$f.tmp"
-	printf '%s\n' "$body" | tr -d '\r' | tr 'A-Z' 'a-z' | tr ',;' '\n\n' |
-		sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s#^[a-z][a-z0-9+.-]*://\([^/?]*\).*#\1#; s/^domain://; s/^full://; s/^suffix://; s/^\*\.//; s/^\.//' > "$tmp.all"
+	printf '%s\n' "$body" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | tr 'A-Z' 'a-z' | tr ',;' '\n\n' |
+		sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s#^[a-z][a-z0-9+.-]*://\([^/?]*\).*#\1#; s/^[^@]*@//; s#^\([a-z0-9._*-]*[a-z][a-z0-9._-]*\)\(:[0-9][0-9]*\)\{0,1\}\([/?].*\)\{0,1\}$#\1#; s/^domain://; s/^full://; s/^suffix://; s/^\*\.//; s/^\.//' > "$tmp.all"
 	grep -E '^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)+$' "$tmp.all" | grep -vE '^[0-9.]+$' | awk '!s[$0]++' > "$tmp"
 	grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$tmp.all" | awk -F'[./]' '$1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 && ($5 == "" || $5 <= 32) { print ($5 == "" ? $0 "/32" : $0) }' | awk '!s[$0]++' > "$tmp.pfx"
 	rm -f "$tmp.all"
@@ -38591,7 +41053,7 @@ steer_list_set() {
 
 steer_list_reset() {
 	_st_user_list "$1" || { echo '{"error":"редактируется только свой список или исключения"}'; return 1; }
-	rm -f "$(_st_ufile "$1").lst" "$(_st_ufile "$1").pfx"
+	local _suf; _suf="$(_st_ufile "$1")"; rm -f "$_suf.lst" "$_suf.pfx"
 	if [ "$1" = custom ]; then
 		if _rb_in custom "$ST_SEL"; then
 			sed -i '/^custom$/d' "$ST_SEL" 2>/dev/null
@@ -39154,8 +41616,9 @@ _st_vpn_zone() {
 			for d in $(_st_vpn_devs_all); do
 				case "$have" in *" $d "*) ;; *) uci add_list "firewall.$ST_VPN_ZONE.device=$d"; ch=1 ;; esac
 			done
-			[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+			[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 			_zm_fwd_fix "${ST_VPN_ZONE}_fwd"
+			_st_fw_check $(_st_vpn_devs_all)
 			return 0
 		fi
 		uci set "firewall.$ST_VPN_ZONE=zone"
@@ -39169,16 +41632,17 @@ _st_vpn_zone() {
 		uci set "firewall.${ST_VPN_ZONE}_fwd=forwarding"
 		uci set "firewall.${ST_VPN_ZONE}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.${ST_VPN_ZONE}_fwd.dest=$ST_VPN_ZONE"
-		uci commit firewall
+		_fw_commit
 		_st_own "fw $ST_VPN_ZONE"
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_zm_fw_reload >/dev/null 2>&1
+		_st_fw_check $(_st_vpn_devs_all)
 	else
 		_st_owns "fw $ST_VPN_ZONE" || return 0
 		_st_vpn_any && return 0
 		uci -q delete "firewall.$ST_VPN_ZONE"
 		uci -q delete "firewall.${ST_VPN_ZONE}_fwd"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_VPN_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
 }
@@ -39743,7 +42207,7 @@ _st_others_alive() {
 				[ -f "$f" ] && read -r t r _ 2>/dev/null < "$f" || continue
 				case "$t" in ''|*[!0-9]*) continue ;; esac
 				[ "$r" = ok ] && [ $((now - t)) -lt 600 ] && return 0 ;;
-			warp|iface)
+			warp|iface|masque)
 				( _st_sec_with "$s" stl_state "$k" >/dev/null 2>&1; [ "$STL_UP" = true ] && [ "$STL_FAILED" != true ] ) && return 0 ;;
 		esac
 	done
@@ -39852,11 +42316,18 @@ do_steer_sub_remove() {
 	rm -f "$ST_STOP_FLAG"
 	_st_use_vpn && was=1
 	rm -f "$ST_SUB" "$ST_SUB.bak" "$ST_SUB.map" "$ST_SUB.map.jt" "$ST_SUB_URL.happ" "$ST_SUB_NODES" "$ST_SUB_NODES.meta" "$ST_SUB_NODES.hp" "$ST_VDIR/sub.insecure" "$ST_SUB_INFO" "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_NODE" "$ST_SUB_FELL" "$ST_SUB_HOME" "$ST_SUB_PING" "$ST_SUB_ORDER" "$ST_SUB_GRP" "$ST_SUB_GRPS" "$ST_SUB_GRPS.chk" "$ST_SUB_GRPS.nojq" "$ST_SUB_GRPS.all" "$ST_SUB_GRPS.v2"
-	[ -n "$ST_SEC" ] || echo warp > "$ST_EXIT"
+	if [ -z "$ST_SEC" ]; then
+		case "$(cat "$ST_EXIT" 2>/dev/null)" in
+			masque) _st_masque_on || echo warp > "$ST_EXIT" ;;
+			iface) _st_tun_live "$(_st_main_iface)" || echo warp > "$ST_EXIT" ;;
+			*) echo warp > "$ST_EXIT" ;;
+		esac
+	fi
 	_st_vpn_zone off
 	[ -n "$(_st_sec_with main eval '[ -s "$ST_SUB_URL" ] && echo 1')$(_st_secs_url)" ] || _st_sub_auto_set off >/dev/null
 	_st_ping_cron
 	if [ -n "$ST_SEC" ]; then _rb_say "Подписка секции «$(_st_sec_name "$ST_SEC")» удалена — её сервисы идут напрямую, пока не добавите подписку или не смените подключение секции"
+	elif [ -z "$ST_SEC" ] && [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then _rb_say "Подписка удалена — выбранные сервисы идут через MASQUE"
 	elif _st_warp_on; then _rb_say "Подписка удалена — выбранные сервисы идут через WARP"
 	else _rb_say "Подписка удалена — туннеля больше нет, сервисы идут напрямую"; fi
 	if [ "$was" = 1 ] && _st_installed; then _st_sub_apply || return 1; fi
@@ -39893,9 +42364,24 @@ steer_sub_action() {
 			[ -s "$ST_SUB" ] || { echo '{"error":"подписки нет"}'; return 1; }
 			job_start steer do_steer_sub_remove
 			;;
+		tun_probe)
+			local tp_id tp_pr
+			tp_id="${mode%%|*}"; tp_pr="${mode#*|}"
+			case "$tp_pr" in icmp|tcp|http|none) ;; *) echo '{"error":"неизвестный метод проверки"}'; return 1 ;; esac
+			if [ "$tp_id" = main ]; then
+				{ [ "$(cat "$ST_EXIT" 2>/dev/null)" = iface ] || [ -s "$ST_DIR/exit.iface" ]; } ||
+					{ echo '{"error":"основная секция не идёт через тунель-интерфейс"}'; return 1; }
+				mkdir -p "$ST_DIR"; printf '%s\n' "$tp_pr" > "$ST_DIR/exit.probe"
+			else
+				_st_sec_ok "$tp_id" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
+				[ "$(_st_sec_kind "$tp_id")" = iface ] || { echo '{"error":"секция не идёт через тунель-интерфейс"}'; return 1; }
+				mkdir -p "$ST_SEC_DIR/$tp_id"; printf '%s\n' "$tp_pr" > "$ST_SEC_DIR/$tp_id/probe"
+			fi
+			printf '{"ok":true,"saved":true}\n'
+			;;
 		iface_forget)
 			[ -s "$ST_DIR/exit.iface" ] || [ "$(cat "$ST_EXIT" 2>/dev/null)" = iface ] || { echo '{"error":"туннель для основной секции не выбран"}'; return 1; }
-			rm -f "$ST_DIR/exit.iface"
+			rm -f "$ST_DIR/exit.iface" "$ST_DIR/exit.probe"
 			[ "$(cat "$ST_EXIT" 2>/dev/null)" = iface ] || { printf '{"ok":true}\n'; return 0; }
 			if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 			elif _st_warp_on; then echo warp > "$ST_EXIT"; _st_vpn_zone off
@@ -39908,9 +42394,13 @@ steer_sub_action() {
 			fi
 			;;
 		sub_exit)
-			case "$mode" in warp|vpn|iface:?*) ;; *) echo '{"error":"неизвестный выход"}'; return 1 ;; esac
+			case "$mode" in warp|vpn|masque|iface:?*) ;; *) echo '{"error":"неизвестный выход"}'; return 1 ;; esac
 			[ "$mode" = vpn ] && [ ! -s "$ST_SUB" ] && { echo '{"error":"сначала добавьте подписку"}'; return 1; }
 			[ "$mode" = warp ] && ! _st_warp_on && { echo '{"error":"сначала подключите WARP"}'; return 1; }
+			if [ "$mode" = masque ] && ! _st_masque_on; then
+				_st_masque_have || { echo '{"error":"сначала получите ключи WARP (MASQUE)"}'; return 1; }
+				: > "$ST_MASQUE_ON"
+			fi
 			mkdir -p "$ST_VDIR"
 			case "$mode" in iface:*)
 				_st_sec_kind_check iface "${mode#iface:}" "" || return 1
@@ -40063,7 +42553,7 @@ steer_sub_action() {
 			mkdir -p "$ST_VDIR"
 			local prev
 			prev="$(cat "$ST_SUB_NODE" 2>/dev/null)"
-			[ -z "$prev" ] && [ -n "$(_st_grp_cur)" ] && prev="@grp:$(_st_grp_cur)"
+			local _sgc; _sgc="$(_st_grp_cur)"; [ -z "$prev" ] && [ -n "$_sgc" ] && prev="@grp:$_sgc"
 			prev="${prev:-auto}"
 			if [ -n "$mode" ]; then printf '%s\n' "$mode" > "$ST_SUB_NODE"; else rm -f "$ST_SUB_NODE"; fi
 			rm -f "$ST_SUB_FELL" "$ST_SUB_HOME" "$ST_VPN_WATCH" "$ST_SUB_GRP"
@@ -40109,7 +42599,7 @@ _st_sub_auto_set() {
 	mkdir -p "$(dirname "$CRON_FILE")"
 	touch "$CRON_FILE"
 	sed -i "\\|$ST_SUB_TAG|d" "$CRON_FILE"
-	[ -n "$spec" ] && echo "$spec /opt/zapret-manager-luci/backend.sh steer_action sub_refresh x >/dev/null 2>&1 $ST_SUB_TAG" >> "$CRON_FILE"
+	[ -n "$spec" ] && _zm_cron_add "$spec /opt/zapret-manager-luci/backend.sh steer_action sub_refresh x >/dev/null 2>&1 $ST_SUB_TAG"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	printf '{"ok":true}\n'
@@ -40355,6 +42845,7 @@ _st_sec_out() {
 	case "$(_st_sec_kind "$1")" in
 		vpn) echo "zm_vpn${1#s}" ;;
 		iface) echo "zm_if${1#s}" ;;
+		masque) echo "$STL_MASQUE_OUT" ;;
 		*) echo "$STL_WARP_OUT" ;;
 	esac
 }
@@ -40401,20 +42892,28 @@ steer_tun_list() {
 _st_main_tun() { [ "$(cat "$ST_DIR/exit" 2>/dev/null)" = iface ] && ! _st_sec_off main && _st_tun_live "$(_st_main_iface)" && _st_sec_with main _st_work_main && _st_main_iface; }
 
 _st_tun_check() {
-	local nm="$1" i="$2" d tr ip
+	local nm="$1" i="$2" d tr ip pm
 	d="$(_zm_tun_dev "$i")"
 	if [ -z "$d" ] || [ ! -d "/sys/class/net/$d" ]; then
 		echo "[FAIL] $nm · $i: туннель не подключён — подключите его в Сеть → Интерфейсы"
 		return 1
 	fi
+	pm="$(_st_probe_for_if "$i")"
+	case "$pm" in
+		none) echo "[ OK ] $nm · $i: туннель поднят, активная проверка выключена"; return 0 ;;
+	esac
 	tr="$(curl -s --interface "$d" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
 	ip="$(printf '%s\n' "$tr" | sed -n 's/^ip=//p')"
 	if [ -n "$ip" ]; then
+		case "$pm" in
+			tcp|http) echo "[ OK ] $nm · $i: трафик идёт (выход $ip; живость проверяем без ICMP)"; return 0 ;;
+		esac
 		if ping -c 2 -W 2 -I "$d" 1.1.1.1 >/dev/null 2>&1 || ping -c 2 -W 2 -I "$d" 8.8.8.8 >/dev/null 2>&1; then
 			echo "[ OK ] $nm · $i: трафик идёт (выход $ip)"; return 0
 		fi
 		echo "[FAIL] $nm · $i: сайты через туннель открываются (выход $ip), но на ping он не отвечает — а ядро steer проверяет готовые туннели именно пингом (1.1.1.1, 8.8.8.8) и сочтёт этот нерабочим"
 		echo "       Туннель поверх SOCKS-прокси (hev-socks5-tunnel): добавьте в его конфиг в раздел tunnel строку «icmp: 'reply'» и перезапустите его"
+		echo "       Или смените метод проверки туннеля на «Сайт через туннель» или «Только факт поднятия» в настройках этого выхода секции"
 		return 1
 	fi
 	case "$(_zm_tun_kind "$i")" in
@@ -40429,9 +42928,19 @@ _st_tun_hook() {
 	for i in $({ [ "$(cat "$ST_DIR/exit" 2>/dev/null)" = iface ] && _st_main_iface && echo; for s in $(_st_secs); do [ "$(_st_sec_kind "$s")" = iface ] && ! _st_sec_off "$s" && _st_sec_iface "$s" && echo; done; } | grep . | awk '!x[$0]++'); do
 		case "$(_zm_tun_kind "$i")" in ''|awg|wg) ;; *) w="$w $i" ;; esac
 	done
-	if [ -z "$w" ]; then rm -f "$ST_DIR/tun.watch" "$ST_TUN_HOOK"; return 0; fi
-	mkdir -p "$ST_DIR" "${ST_TUN_HOOK%/*}"
+	if [ -z "$w" ]; then rm -f "$ST_DIR/tun.watch" "$ST_TUN_HOOK" /etc/hotplug.d/net/95-zm-steer-net; return 0; fi
+	mkdir -p "$ST_DIR" "${ST_TUN_HOOK%/*}" /etc/hotplug.d/net
 	printf '%s\n' $w > "$ST_DIR/tun.watch"
+	# Устройство выхода появилось/исчезло (net add|remove|move) — проверить живые правила fw4.
+	cat > /etc/hotplug.d/net/95-zm-steer-net <<'ZM_NET_HOOK_EOF'
+#!/bin/sh
+case "$ACTION" in add|remove|move) ;; *) exit 0 ;; esac
+[ -n "$DEVICE" ] || exit 0
+grep -qx "$DEVICE" /etc/zm-steer/tun.watch 2>/dev/null || exit 0
+[ -x /opt/zapret-manager-luci/backend.sh ] || exit 0
+( sleep 3; /opt/zapret-manager-luci/backend.sh steer_action fw_check "$DEVICE" ) >/dev/null 2>&1 &
+ZM_NET_HOOK_EOF
+	chmod 755 /etc/hotplug.d/net/95-zm-steer-net
 	[ -s "$ST_TUN_HOOK" ] && grep -q 'tun_up' "$ST_TUN_HOOK" && return 0
 	cat > "$ST_TUN_HOOK" <<'ZM_TUN_HOOK_EOF'
 #!/bin/sh
@@ -40535,7 +43044,7 @@ _st_ping_cron() {
 	[ -z "$want" ] && [ -z "$had" ] && return 0
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$ST_PING_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
@@ -40829,7 +43338,7 @@ steer_sec_action() {
 			d="$ST_SEC_DIR/$id"
 			mkdir -p "$d"
 			echo "$k" > "$d/kind"
-			[ "$k" = iface ] && echo "$i" > "$d/iface"
+			if [ "$k" = iface ]; then echo "$i" > "$d/iface"; else rm -f "$d/iface" "$d/probe"; fi
 			n="$(_st_sec_label_ok "$n")"; [ -n "$n" ] && printf '%s\n' "$n" > "$d/name"
 			{ _st_list; echo "$id"; } | awk '!x[$0]++' > "$ST_SEC_LIST.tmp.$$" && mv -f "$ST_SEC_LIST.tmp.$$" "$ST_SEC_LIST" || { rm -f "$ST_SEC_LIST.tmp.$$"; rm -rf "$d"; echo '{"error":"не удалось сохранить список секций"}'; return 1; }
 			printf '{"ok":true,"id":"%s"}\n' "$id" ;;
@@ -40847,7 +43356,7 @@ steer_sec_action() {
 			_st_sec_kind_check "$k" "$i" "$id" || return 1
 			d="$ST_SEC_DIR/$id"
 			echo "$k" > "$d/kind"
-			if [ "$k" = iface ]; then echo "$i" > "$d/iface"; else rm -f "$d/iface"; fi
+			if [ "$k" = iface ]; then echo "$i" > "$d/iface"; else rm -f "$d/iface" "$d/probe"; fi
 			[ "$k" = vpn ] || rm -f "$d/over"
 			n=0; case "$k" in vpn|iface) ;; *) _st_over_drop "$id" && n=1 ;; esac
 			_st_ping_cron
@@ -40914,7 +43423,7 @@ steer_sec_action() {
 				s[2-9])
 					[ "$k" != "$id" ] || { echo '{"error":"секция не может выходить через саму себя"}'; return 1; }
 					_st_sec_ok "$k" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
-					case "$(_st_sec_kind "$k")" in vpn|iface) ;; *) echo '{"error":"выходить можно только через VPN-секцию, туннель или WARP"}'; return 1 ;; esac
+					case "$(_st_sec_kind "$k")" in vpn|iface|masque) ;; *) echo '{"error":"выходить можно только через VPN-секцию, туннель, WARP или MASQUE"}'; return 1 ;; esac
 					_st_over_loop "$id" "$k" && { printf '{"error":"%s"}\n' "$(esc "получится круг: «$(_st_sec_name "$k")» сама выходит через эту секцию или цепочка длиннее трёх звеньев")"; return 1; } ;;
 				*) echo '{"error":"неизвестное значение"}'; return 1 ;;
 			esac
@@ -40948,6 +43457,7 @@ _st_sec_kind_check() {
 			n="$(_st_sec_vpn_count)"
 			[ -n "$id" ] && [ "$(_st_sec_kind "$id")" = vpn ] && n=$((n - 1))
 			[ "$n" -lt "$ST_SEC_VPN_MAX" ] || { printf '{"error":"%s"}\n' "$(esc "VPN-секций может быть не больше $ST_SEC_VPN_MAX — каждая держит свой туннель и память роутера")"; return 1; } ;;
+		masque) _st_masque_on || { echo '{"error":"сначала получите ключи WARP (MASQUE)"}'; return 1 ;} ;;
 		iface)
 			printf '%s' "$i" | grep -qE '^[A-Za-z0-9_]{1,15}$' || { echo '{"error":"выберите туннель"}'; return 1; }
 			_awg_is_steer "$i" && { echo '{"error":"это туннель самого Steer — выберите свой туннель"}'; return 1; }
@@ -40999,6 +43509,7 @@ _st_out_zones() {
 	lz="$(_zm_lan_zone)"; wz="$(_zm_wan_zone)"
 	[ "$(uci -q get "firewall.$ST_WARP_ZONE")" = zone ] && echo "$ST_WARP_ZONE"
 	[ "$(uci -q get "firewall.$ST_VPN_ZONE")" = zone ] && echo "$ST_VPN_ZONE"
+	[ "$(uci -q get "firewall.$ST_MASQUE_ZONE")" = zone ] && echo "$ST_MASQUE_ZONE"
 	{ _st_tun_ifaces; _st_warp_ext && echo "$ST_WIF1"; } 2>/dev/null | while read -r i; do
 		[ -n "$i" ] || continue
 		z="$(_zm_zone_of_tun "$i")"
@@ -41049,7 +43560,7 @@ _st_lan_fw() {
 		sed -i "\\|^fw $r\$|d" "$ST_OWNED" 2>/dev/null
 		ch=1
 	done
-	[ "$ch" = 1 ] && { uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1; }
+	[ "$ch" = 1 ] && { _fw_commit; _zm_fw_reload >/dev/null 2>&1; }
 	return 0
 }
 
@@ -41376,6 +43887,21 @@ steer_explain() {
 	[ -z "$ip" ] && [ "$STL_X_FAKE" != true ] && printf '%s' "$STL_X_ADDR" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && ip="$STL_X_ADDR"
 	where="$(_st_where "$host" "$ip")"
 	[ "$STL_X_VERDICT" = direct ] && [ "$STL_X_OUT" = "$ST_DIRECT_OUT" ] && case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; esac
+	# Ядро не назвало выход (оборвалось по таймауту, не нашло набор, не ответило) — решаем по своим
+	# же правилам: действующий список -> текущий выход, исключение -> мимо, ни одного правила -> напрямую.
+	if [ "$STL_X_VERDICT" = unknown ]; then
+		case "$where" in
+			*'"state":"x"'*) STL_X_VERDICT=exclude ;;
+			*'"state":"on"'*)
+				case "$(_st_exit)" in
+					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
+					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)" ;;
+					vpn) STL_X_VERDICT=vpn; STL_X_DEV="" ;;
+					warp) STL_X_VERDICT=warp; STL_X_DEV="" ;;
+				esac ;;
+			*) if ! grep -q '"srs":' "${STL_SPEC:-}" 2>/dev/null || command -v sing-box >/dev/null 2>&1; then STL_X_VERDICT=direct; fi ;;  # со .srs без sing-box адрес мог остаться невидимым
+		esac
+	fi
 	if [ "$smode" = byp ]; then STL_X_VERDICT=devbyp
 	elif [ "$smode" = all ]; then
 		case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; *)
@@ -41385,10 +43911,12 @@ steer_explain() {
 				case "$(_st_sec_kind "$ssec")" in
 					vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$ssec" _st_x_node)" ;;
 					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$ssec")" ;;
+					masque) STL_X_VERDICT=masque; STL_X_DEV="" ;;
 					*) STL_X_VERDICT=warp ;;
 				esac
 			elif _st_use_vpn; then STL_X_VERDICT=vpn; STL_X_DEV=""; node="$(cat "$ST_SUB_NODE" 2>/dev/null)"; stl_state vpn && [ "$STL_UP" = true ] && [ -n "$STL_NODE" ] && node="$(_st_active_key)" && node="${node:-$STL_NODE}"
 			elif [ "$(_st_exit)" = iface ]; then STL_X_VERDICT=iface; STL_X_DEV="$(_st_main_iface)"
+			elif [ "$(_st_exit)" = masque ]; then STL_X_VERDICT=masque; STL_X_DEV=""
 			else STL_X_VERDICT=warp; STL_X_DEV=""; fi ;;
 		esac
 	fi
@@ -41629,7 +44157,7 @@ do_awg_remove() {
 	_zm_rm_done "$rc" "AmneziaWG"
 }
 
-_awg_valid_ep() { _zm_re "$1" '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$'; }
+_awg_valid_ep() { _zm_re "$1" '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$' && [ "${1##*:}" -ge 1 ] && [ "${1##*:}" -le 65535 ]; }
 
 _awg_new_ok() { grep -q awg_random_trailers /lib/netifd/proto/amneziawg.sh 2>/dev/null; }
 
@@ -41703,7 +44231,7 @@ _awf_cron() {
 	fi
 	mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 	sed -i "\\|$AWF_TAG|d" "$CRON_FILE"
-	[ -n "$want" ] && echo "$want" >> "$CRON_FILE"
+	[ -n "$want" ] && _zm_cron_add "$want"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -42346,8 +44874,8 @@ do_awg_create() {
 		uci set "firewall.zmawg_${name}_fwd=forwarding"
 		uci set "firewall.zmawg_${name}_fwd.src=$(_zm_lan_zone)"
 		uci set "firewall.zmawg_${name}_fwd.dest=$zone"
-		uci commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
 	fi
 	[ "$route" = 1 ] && echo "!! Весь трафик роутера пойдёт через $name. Упадёт туннель — пропадёт интернет"
 	_awg_say "Поднимаем $name"
@@ -42547,8 +45075,8 @@ _awg_delete() {
 			case " $(uci -q get "firewall.$z.network") " in *" $i "*) uci -q del_list "firewall.$z.network=$i" ;; esac
 		done
 	fi
-	uci commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1
+	_fw_commit
+	_zm_fw_reload >/dev/null 2>&1
 	ubus call network reload >/dev/null 2>&1
 	sed -i "/^$i\$/d" "$AWG_DIR/owned" 2>/dev/null
 }
@@ -42613,6 +45141,7 @@ awg_action() {
 			name="${mode%%|*}"; mode="${mode#*|}"
 			route="${mode%%|*}"; mode="${mode#*|}"
 			fw="${mode%%|*}"; conf="${mode#*|}"
+			conf="$(_zm_paste_norm "$conf")"
 			_awg_check_name "$name" || return 1
 			case "$route$fw" in [01][01]) ;; *) echo '{"error":"неверные параметры"}'; return 1 ;; esac
 			if [ -n "$(uci -q get "network.$name")" ] && [ "$(uci -q get "network.$name.proto")" != amneziawg ]; then
@@ -42627,6 +45156,7 @@ awg_action() {
 			;;
 		replace)
 			i="${mode%%|*}"; conf="${mode#*|}"
+			conf="$(_zm_paste_norm "$conf")"
 			[ "$(uci -q get "network.$i.proto")" = amneziawg ] || { echo '{"error":"нет такого интерфейса"}'; return 1; }
 			if _awg_is_steer "$i"; then
 				printf '%s\n' "$conf" | grep -qi '^[[:space:]]*\[peer\]' || { echo '{"error":"в конфигурации нет секции [Peer]"}'; return 1; }
@@ -42678,7 +45208,7 @@ awg_action() {
 				down)
 					_awg_is_steer "$mode" && { echo '{"error":"туннели Steer выключаются на странице Steer"}'; return 1; }
 					_st_live_if "$mode" && { printf '{"error":"%s"}\n' "$(esc "через $mode сейчас идут сервисы Steer. Выключите Steer или выберите в нём другое подключение — тогда туннель можно выключить")"; return 1; }
-					_awg_fk_live "$mode" && { printf '{"error":"%s"}\n' "$(esc "через туннель $mode сейчас работает $(_fk_name). Сначала выключите $(_fk_name) или выберите в нём другое подключение")"; return 1; }
+					_fn2="$(_fk_name)"; _awg_fk_live "$mode" && { printf '{"error":"%s"}\n' "$(esc "через туннель $mode сейчас работает $_fn2. Сначала выключите $_fn2 или выберите в нём другое подключение")"; return 1; }
 					uci set "network.$mode.auto=0"; uci commit network; _awg_down "$mode" ;;
 			esac
 			printf '{"ok":true}\n'
@@ -42718,7 +45248,7 @@ awg_action() {
 			[ "$(uci -q get "network.$mode.proto")" = amneziawg ] || { echo '{"error":"нет такого интерфейса"}'; return 1; }
 			_awg_is_steer "$mode" && { echo '{"error":"туннели Steer удаляются вместе со Steer на его странице"}'; return 1; }
 			_st_uses_if "$mode" && { printf '{"error":"%s"}\n' "$(esc "через $mode работают сервисы Steer. Сначала выберите в Steer другой режим WARP или другое подключение секции")"; return 1; }
-			_awg_fk_live "$mode" && { printf '{"error":"%s"}\n' "$(esc "через туннель $mode сейчас работает $(_fk_name). Сначала выключите $(_fk_name) или выберите в нём другое подключение")"; return 1; }
+			_fn2="$(_fk_name)"; _awg_fk_live "$mode" && { printf '{"error":"%s"}\n' "$(esc "через туннель $mode сейчас работает $_fn2. Сначала выключите $_fn2 или выберите в нём другое подключение")"; return 1; }
 			_awg_delete "$mode"
 			printf '{"ok":true}\n'
 			;;
@@ -42853,7 +45383,7 @@ _watch_spec() {
 	v="$(_watch_every)"; n="${v%?}"; u="${v#"$n"}"
 	case "$u" in
 		m) [ "$n" = 1 ] && echo "* * * * *" || echo "*/$n * * * *" ;;
-		h) [ "$n" = 1 ] && echo "$(_watch_min) * * * *" || echo "$(_watch_min) */$n * * *" ;;
+	h) local _wm; _wm="$(_watch_min)"; [ "$n" = 1 ] && echo "$_wm * * * *" || echo "$_wm */$n * * *" ;;
 		d)
 			h="$(_watch_at)"; m="${h#*:}"; h="${h%:*}"
 			[ "$n" = 1 ] && echo "$((1$m - 100)) $((1$h - 100)) * * *" || echo "$((1$m - 100)) $((1$h - 100)) */$n * *" ;;
@@ -42866,7 +45396,7 @@ _watch_cron() {
 	mkdir -p /etc/crontabs 2>/dev/null
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	sed -i '/# zm-rpcd-watch$/d' "$CRON_FILE"
-	[ "$1" = on ] && _watch_line >> "$CRON_FILE"
+	[ "$1" = on ] && _zm_cron_add "$(_watch_line)"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
 }
@@ -42912,7 +45442,7 @@ watch_status() {
 	b=false; [ "$(_dn_get ru off)" = isp ] && b=true
 	_wi dnsnet "DNS провайдера для российских сайтов" "Провайдер сменил адреса DNS — обновляет их в настройках" "$b"
 	b=false; [ "$(_ver_mode)" = day ] && b=true
-	_wi ver "Поиск новых версий" "$([ "$(_ver_every)" = 24 ] && echo "Раз в сутки, в $(_ver_time)" || echo "Каждые $(_ver_every) ч, начиная с $(_ver_time)"), узнаёт, вышли ли обновления панели и компонентов. Выключено — Дашборд проверит сам при открытии, если с прошлой проверки прошли сутки" "$b"
+	_wi ver "Поиск новых версий" "$(_ve="$(_ver_every)"; _vt="$(_ver_time)"; [ "$_ve" = 24 ] && echo "Раз в сутки, в $_vt" || echo "Каждые $_ve ч, начиная с $_vt"), узнаёт, вышли ли обновления панели и компонентов. Выключено — Дашборд проверит сам при открытии, если с прошлой проверки прошли сутки" "$b"
 	b="$(grep -F '/opt/zapret-manager-luci/backend.sh' "$CRON_FILE" 2>/dev/null | grep -v -e '# zm-rpcd-watch$' -e '# zm-versions$' | grep -vc '^[[:space:]]*#')"
 	printf '{"on":%s,"cron":%s,"last":%s,"now":%s,"others":%s,"every":"%s","at":"%s","label":"%s","items":[%s]}\n' "$on" "$cron" "${last:-0}" "$(date +%s)" "${b:-0}" "$(_watch_every)" "$(_watch_at)" "$(esc "$(_watch_label)")" "$items"
 }
@@ -43347,7 +45877,7 @@ _si_components() {
 	_si_sec "Панель Zapret Manager"
 	_si_row "Версия" "$ZM_VERSION" ""
 	_si_row "Фоновые проверки" "$([ -f "$WATCH_OFF" ] && echo выключены || echo "включены · $(_watch_label)")" "$([ -f "$WATCH_OFF" ] && echo warn)"
-	_si_row "Поиск обновлений" "$(case "$(_ver_mode)" in day) [ "$(_ver_every)" = 24 ] && echo "раз в сутки, в $(_ver_time)" || echo "каждые $(_ver_every) ч, с $(_ver_time)"; _ver_bg || echo " (фоновые проверки выключены)" ;; open) echo при открытии ;; *) echo по кнопке ;; esac | tr -d '\n')" ""
+	_si_row "Поиск обновлений" "$(_ve="$(_ver_every)"; _vt="$(_ver_time)"; case "$(_ver_mode)" in day) [ "$_ve" = 24 ] && echo "раз в сутки, в $_vt" || echo "каждые $_ve ч, с $_vt"; _ver_bg || echo " (фоновые проверки выключены)" ;; open) echo при открытии ;; *) echo по кнопке ;; esac | tr -d '\n')" ""
 	_si_row "Ставить найденное" "$([ "$(_ver_every)" != 24 ] && [ "$(_au_when)" = now ] && echo "сразу после проверки" || echo "в $(_ver_time)")" ""
 	_si_autoupd
 	v="$(cat "$ZM_STATE_DIR/ui.theme" 2>/dev/null)"; _si_row "Тема Web UI" "${v:-авто}" ""
@@ -44103,7 +46633,7 @@ _ab_stats_cron() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 	else
 		grep -qF "$AB_STATS_CRON" "$CRON_FILE" 2>/dev/null || return 0
 		grep -vF "$AB_STATS_CRON" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
@@ -44713,7 +47243,7 @@ _ab_cron_sync() {
 		grep -qxF "$line" "$CRON_FILE" 2>/dev/null && return 0
 		mkdir -p "$(dirname "$CRON_FILE")"; touch "$CRON_FILE"
 		grep -vF "$AB_CRON_TAG" "$CRON_FILE" > "$CRON_FILE.zm" 2>/dev/null; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"
-		echo "$line" >> "$CRON_FILE"
+		_zm_cron_add "$line"
 		/etc/init.d/cron restart >/dev/null 2>&1
 	else
 		grep -qF "$AB_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
@@ -44981,7 +47511,7 @@ adblock_action() {
 			_job_alive adblock && { echo '{"error":"список сейчас обновляется — сохраните чуть позже"}'; return 1; }
 			mkdir -p "$AB_DIR"
 			if [ "$m" = default ]; then rm -f "$AB_ALLOW"
-			else printf '%s\n' "$m" | tr -d '\r' | head -c 65536 > "$AB_ALLOW.zm-new" && mv -f "$AB_ALLOW.zm-new" "$AB_ALLOW"; fi
+			else printf '%s\n' "$m" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | head -c 65536 > "$AB_ALLOW.zm-new" && { [ -z "$(tail -c 1 "$AB_ALLOW.zm-new")" ] || sed -i '$d' "$AB_ALLOW.zm-new"; } && mv -f "$AB_ALLOW.zm-new" "$AB_ALLOW"; fi
 			n=""
 			if _ab_on && _ab_applied; then
 				n="$(_ab_rebuild)" || { printf '{"error":"%s"}\n' "$(esc "белый список сохранён, но применить не удалось: $n")"; return 1; }
@@ -44990,7 +47520,8 @@ adblock_action() {
 		block_set)
 			_job_alive adblock && { echo '{"error":"список сейчас обновляется — сохраните чуть позже"}'; return 1; }
 			mkdir -p "$AB_DIR"
-			printf '%s\n' "$m" | tr -d '\r' | head -c 65536 > "$AB_BLOCK.zm-new"
+			printf '%s\n' "$m" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | head -c 65536 > "$AB_BLOCK.zm-new"
+			[ -z "$(tail -c 1 "$AB_BLOCK.zm-new")" ] || sed -i '$d' "$AB_BLOCK.zm-new"
 			if grep -q '[^[:space:]]' "$AB_BLOCK.zm-new"; then mv -f "$AB_BLOCK.zm-new" "$AB_BLOCK"; else rm -f "$AB_BLOCK.zm-new" "$AB_BLOCK"; fi
 			n=""
 			if _ab_on && _ab_applied; then
@@ -45361,7 +47892,7 @@ function idx_tokens(e, known) {
 }
 
 function catalog_items(known_list) {
-	let known = {}, items = [], seen = {}, idx = {}, plus = {};
+	let known = {}, items = [], seen = {}, idx = {};
 	for (let k in known_list) known[k] = true;
 	let cat_off = !!fs.access(ST_DIR + "/catalog.off"), tch_off = !fs.access(ST_DIR + "/tachyon.on");
 	for (let fn in [ "/catalog.idx", "/own.idx", "/own.cat.idx" ]) for (let l in split(s(fs.readfile(ST_DIR + fn)), "\n")) {
@@ -45384,13 +47915,8 @@ function catalog_items(known_list) {
 			t = [ ...t, ...set_tokens(set, known) ];
 		}
 		if (!length(t)) continue;
-		let opt = [];
-		for (let set in (plus[id] || [])) opt = [ ...opt, ...idx_tokens(idx[set], known) ];
-		opt = filter(uniq(opt), (x) => index(t, x) < 0);
 		seen[id] = true;
-		let it = { id, name: s(f[1]) || id, group: "", targets: uniq([ ...t, ...opt ]) };
-		if (length(opt)) it.opt = opt;
-		push(items, it);
+		push(items, { id, name: s(f[1]) || id, group: "", targets: uniq(t) });
 	}
 	for (let l in split(s(fs.readfile(ST_DIR + "/own.svc")), "\n")) {
 		let f = split(l, "|"), id = f[0], t = [];
@@ -46478,7 +49004,13 @@ function net_info(c) {
 function valid_ip6(v) {
 	if (ml(v)) return false;
 	let m = match(v, /^([0-9A-Fa-f:]+)(\/([0-9]+))?$/);
-	return !!(m && index(m[1], ":") >= 0 && (m[3] == null || int(m[3]) <= 128));
+	if (!m || index(m[1], ":") < 0 || (m[3] != null && int(m[3]) > 128)) return false;
+	let a = m[1], dbl = split(a, "::"), groups = [];
+	if (length(dbl) > 2) return false;
+	for (let part in dbl)
+		if (part != "") for (let g in split(part, ":")) push(groups, g);
+	for (let g in groups) if (!match(g, /^[0-9A-Fa-f]{1,4}$/)) return false;
+	return length(dbl) == 2 ? length(groups) <= 7 : length(groups) == 8;
 }
 
 function valid_dev(v) { return !ml(v) && !!match(v, /^[A-Za-z0-9_.@-]{1,15}$/); }
@@ -49012,21 +51544,9 @@ function cmd_rllearn() {
 }
 
 function cmd_tchstrip(how) {
-	let drop = {}, n = 0, ch = false, c = cursor();
-	if (how == "plus") {
-		let ids = {};
-		for (let l in split(s(fs.readfile(ST_DIR + "/tachyon.plus")), "\n")) {
-			let i = index(l, "|");
-			if (i > 0) for (let x in split(substr(l, i + 1), ",")) if (x != "") ids[x] = true;
-		}
-		for (let l in split(s(fs.readfile(ST_DIR + "/tachyon.idx")), "\n")) {
-			let f = split(l, "|");
-			if (length(f) >= 3 && ids[f[0]] && f[2] != "") drop[f[2]] = true;
-		}
-		if (!length(keys(drop))) { out({ ok: true, dropped: 0 }); return; }
-	}
-	else if (how != "all") fail("неизвестный режим");
-	let hit = (u) => how == "plus" ? !!drop[u] : index(lc(u), "/dushnilin/tachyon-lists") >= 0;
+	let n = 0, ch = false, c = cursor();
+	if (how != "all") fail("неизвестный режим");
+	let hit = (u) => index(lc(u), "/dushnilin/tachyon-lists") >= 0;
 	for (let x in sections(c, "section")) {
 		let sec = x[".name"];
 		for (let o in [ "zm_refs", "remote_domain_lists", "remote_subnet_lists" ]) {
@@ -49042,21 +51562,28 @@ function cmd_tchstrip(how) {
 }
 
 function cmd_tchheal() {
-	let byId = {}, ok = {}, nl = 0, c = cursor(), ch = false, fixed = 0, dropped = 0;
-	let norm = (u) => replace(s(u), /^https:\/\/cdn\.jsdelivr\.net\/gh\/Dushnilin\/tachyon-lists@main\//i, "https://raw.githubusercontent.com/Dushnilin/tachyon-lists/main/");
-	for (let l in split(s(fs.readfile(ST_DIR + "/tachyon.idx")), "\n")) {
-		let f = split(l, "|");
-		if (length(f) < 3 || f[1] != "lst" || index(lc(f[2]), "/dushnilin/tachyon-lists/") < 0) continue;
-		let id = replace(replace(f[0], /^t_/, ""), /_ip$/, "");
-		ok[f[2]] = true; nl++;
-		byId[id] = uniq([ ...(byId[id] || []), f[2] ]);
+	let byKey = {}, ok = {}, nl = 0, c = cursor(), ch = false, fixed = 0, dropped = 0, haveAll = false;
+	let kind = (u) => index(lc(s(u)), "/release/domains/") >= 0 ? "d" : (index(lc(s(u)), "/release/subnets/") >= 0 ? "s" : "");
+	let norm = (u) => lc(replace(replace(s(u), /^https:\/\/cdn\.jsdelivr\.net\/gh\/Dushnilin\/tachyon-lists@main\//i, "https://raw.githubusercontent.com/Dushnilin/tachyon-lists/main/"), /^https:\/\/raw\.githubusercontent\.com\/Dushnilin\/tachyon-lists\/refs\/heads\/main\//i, "https://raw.githubusercontent.com/Dushnilin/tachyon-lists/main/"));
+	for (let fn in [ "tachyon.all", "tachyon.idx" ]) {
+		let txt = s(fs.readfile(ST_DIR + "/" + fn));
+		if (fn == "tachyon.all" && length(txt) > 0) haveAll = true;
+		for (let l in split(txt, "\n")) {
+			let f = split(l, "|");
+			if (length(f) < 3 || f[1] != "lst" || index(lc(f[2]), "/dushnilin/tachyon-lists/") < 0) continue;
+			let id = replace(replace(f[0], /^t_/, ""), /_ip$/, ""), k = id + "|" + kind(f[2]);
+			ok[norm(f[2])] = true; nl++;
+			byKey[k] = uniq([ ...(byKey[k] || []), f[2] ]);
+		}
 	}
 	if (nl < 20) { out({ ok: true, skipped: true, fixed: 0, dropped: 0 }); return; }
 	let tch = (u) => index(lc(u), "/dushnilin/tachyon-lists/") >= 0 && match(lc(u), /\.lst$/);
 	let fix = (u) => {
-		if (!tch(u) || ok[norm(u)]) return null;
+		if (!tch(u) || ok[norm(u)] || kind(u) == "") return null;
 		let m = match(u, /\/([a-z0-9_]+)\.lst$/i), id = m ? lc(m[1]) : "";
-		return byId[id] || [];
+		let r = byKey[id + "|" + kind(u)];
+		if (r == null && !haveAll) return null;
+		return r || [];
 	};
 	for (let x in sections(c, "section")) {
 		let sec = x[".name"];
@@ -49067,7 +51594,7 @@ function cmd_tchheal() {
 				let to = fix(k != "" ? substr(e, 2) : e);
 				if (to == null) { push(r, e); continue; }
 				hit = true;
-				if (o == "zm_refs") { if (length(to)) fixed++; else dropped++; }
+				if (length(to)) fixed++; else dropped++;
 				for (let u in to) push(r, k + u);
 			}
 			if (!hit) continue;
@@ -49438,6 +51965,8 @@ list_methods() {
 	json_add_object "term_action";            json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
 	json_add_object "tsc_status";             json_close_object
 	json_add_object "tsc_action";             json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
+	json_add_object "wgr_status";             json_close_object
+	json_add_object "wgr_action";             json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
 	json_add_object "adblock_status";         json_close_object
 	json_add_object "adblock_action";         json_add_string "action" "string"; json_add_string "mode" "string"; json_close_object
 	json_add_object "steer_status";           json_close_object
@@ -49657,6 +52186,8 @@ call_method() {
 		term_action)             json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" term_action "$action" @stdin ;;
 		tsc_status)              "$BACKEND" tsc_status ;;
 		tsc_action)              json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" tsc_action "$action" @stdin ;;
+		wgr_status)              "$BACKEND" wgr_status ;;
+		wgr_action)              json_get_var action action; json_get_var mode mode; printf '%s' "$mode" | "$BACKEND" wgr_action "$action" @stdin ;;
 		monitor)                 "$BACKEND" monitor ;;
 		ui_net_get)              json_get_var dev dev; "$BACKEND" ui_net_get "$dev" ;;
 		monitor_procs)           "$BACKEND" monitor_procs ;;
@@ -49786,6 +52317,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"watch_status",
 					"term_status",
 					"tsc_status",
+					"wgr_status",
 					"adblock_status",
 					"steer_status",
 					"forkop_status",
@@ -49914,6 +52446,7 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"autoupd",
 					"term_action",
 					"tsc_action",
+					"wgr_action",
 					"adblock_action",
 					"zm_pages",
 					"steer_action",
@@ -50207,6 +52740,8 @@ var callTermStatus = zmDeclare({ object: 'zapret-manager', method: 'term_status'
 var callTermAction = zmDeclare({ object: 'zapret-manager', method: 'term_action', params: ['action', 'mode'], expect: {} });
 var callTscStatus = zmDeclare({ object: 'zapret-manager', method: 'tsc_status', expect: {} });
 var callTscAction = zmDeclare({ object: 'zapret-manager', method: 'tsc_action', params: ['action', 'mode'], expect: {} });
+var callWgrStatus = zmDeclare({ object: 'zapret-manager', method: 'wgr_status', expect: {} });
+var callWgrAction = zmDeclare({ object: 'zapret-manager', method: 'wgr_action', params: ['action', 'mode'], expect: {} });
 var callMonitor = zmDeclare({ object: 'zapret-manager', method: 'monitor', expect: {} });
 var callNetNow = zmDeclare({ object: 'zapret-manager', method: 'ui_net_get', params: ['dev'], expect: {} });
 var callMonitorProcs = zmDeclare({ object: 'zapret-manager', method: 'monitor_procs', expect: {} });
@@ -52685,6 +55220,7 @@ function routeCheck(o) {
 		]);
 		(v.lines || []).forEach(function(l) { if (l && l[1]) box.appendChild(E('div', { 'class': 'zm-route-line' }, [ E('span', { 'class': 'zm-route-k' }, l[0]), E('span', { 'class': 'zm-route-v' }, [].concat(l[1])) ])); });
 		if (v.note) box.appendChild(E('div', { 'class': 'zm-hint zm-route-note' }, [].concat(v.note)));
+		if (v.rawShow && v.raw) box.appendChild(E('pre', { 'class': 'zm-route-raw' }, String(v.raw).trim()));
 		out.appendChild(box);
 	}
 	el.appendChild(E('div', { 'class': 'zm-route-form' }, [ inp, btn ]));
@@ -53316,6 +55852,8 @@ return baseclass.extend({
 	termAction: bigArg2(callTermAction),
 	tscStatus: callTscStatus,
 	tscAction: bigArg2(callTscAction),
+	wgrStatus: callWgrStatus,
+	wgrAction: bigArg2(callWgrAction),
 	monitor: callMonitor,
 	netNow: callNetNow,
 	monitorProcs: callMonitorProcs,
@@ -53479,10 +56017,8 @@ return view.extend({
 			return E('div', { 'class': 'zm-sysline' }, [ E('span', { 'class': 'zm-label' }, 'Система') ].concat(c));
 		}
 		function renderOverview(d, doh, hosts, sys, h, bk) {
-			var hostsAi = (hosts.items || []).filter(function(it) { return /^ai_/.test(it.id); });
-			var hostsOther = (hosts.items || []).filter(function(it) { return !/^ai_/.test(it.id); });
-			var hostsEnabled = hostsOther.filter(function(it) { return it.enabled; }).length + (hostsAi.some(function(it) { return it.enabled; }) ? 1 : 0);
-			var hostsTotal = hostsOther.length + (hostsAi.length ? 1 : 0);
+			var hostsEnabled = (hosts.items || []).filter(function(it) { return it.enabled; }).length;
+			var hostsTotal = (hosts.items || []).length;
 
 			var zrSt = st(h, 'zapret', d.zapret === 'installed' ? (d.zapret_running ? 1 : 2) : 0);
 			var zr2St = st(h, 'zapret2', d.zapret2 === 'installed' ? (d.zapret2_running ? 1 : 2) : 0);
@@ -55737,13 +58273,362 @@ function code(text, okMsg, priv) {
 	]);
 }
 
+function wgrFmtSize(n) {
+	n = +n || 0;
+	if (n < 1024) return n + ' Б';
+	if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' КБ';
+	if (n < 1073741824) return (n / 1048576).toFixed(1) + ' МБ';
+	return (n / 1073741824).toFixed(2) + ' ГБ';
+}
+
+function wgrAgo(ts) {
+	ts = +ts || 0;
+	if (!ts) return '';
+	var d = Math.floor(Date.now() / 1000) - ts;
+	if (d < 0) d = 0;
+	if (d < 60) return 'только что';
+	if (d < 3600) return Math.floor(d / 60) + ' мин назад';
+	if (d < 86400) return Math.floor(d / 3600) + ' ч назад';
+	if (d < 86400 * 30) return Math.floor(d / 86400) + ' дн назад';
+	return 'давно';
+}
+
+function wgrPane() {
+	var pane = E('div', { 'class': 'zm-wgr' });
+	var mainCard = E('div', { 'class': 'zm-card' });
+	var devCard = E('div', { 'class': 'zm-card' });
+	var profCard = E('div', { 'class': 'zm-card' });
+	var setCard = E('div', { 'class': 'zm-card' });
+	var logCard = E('div', { 'class': 'zm-card' });
+	var logEl = E('pre', { 'class': 'zm-log' });
+	var data = null, loading = true, loadErr = '', busy = false, peerBusy = false;
+	var profile = null, draft = null, addName = '';
+	var timer = null;
+
+	function draftFrom(d) {
+		return {
+			port: String(d.port == null ? '' : d.port),
+			subnet: d.subnet || '',
+			endpoint: d.endpoint_auto ? '' : (d.endpoint || ''),
+			dns: d.dns_auto ? '' : (d.dns || ''),
+			full: !!d.full,
+			lan: d.lan !== false
+		};
+	}
+
+	function draftDirty() {
+		if (!data || !draft) return false;
+		var b = draftFrom(data);
+		return draft.port !== b.port || draft.subnet !== b.subnet || draft.endpoint !== b.endpoint || draft.dns !== b.dns || draft.full !== b.full || draft.lan !== b.lan;
+	}
+
+	function wbtn(cls, text, fn) {
+		return E('button', { 'type': 'button', 'class': 'cbi-button ' + cls, 'disabled': busy ? '' : null, 'click': fn }, text);
+	}
+
+	function refresh(soft) {
+		var had = !!data;
+		return zm.wgrStatus().then(function(d) {
+			data = d || {};
+			loading = false; loadErr = '';
+			if (!draft || !draftDirty()) draft = draftFrom(data);
+			renderAll();
+		}).catch(function(e) {
+			if (soft && had) return;
+			loading = false;
+			loadErr = (e && e.message) || String(e || 'нет ответа');
+			renderAll();
+		});
+	}
+
+	function act(action, mode, okText) {
+		if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return Promise.resolve(null); }
+		busy = true; renderAll();
+		return zm.wgrAction(action, mode == null ? '' : String(mode)).then(function(res) {
+			busy = false;
+			if (res && res.error) { zm.toast(res.error, 'error'); renderAll(); return res; }
+			if (okText) zm.toast(okText, 'info');
+			if (action === 'set') profile = null;
+			return refresh().then(function() { return res; });
+		}).catch(function() {
+			busy = false; zm.toast('Роутер не ответил', 'error'); renderAll(); return null;
+		});
+	}
+
+	function followJob(doneText) {
+		busy = true; renderAll();
+		zm.pollJob('wgr', logEl, function(ok) {
+			busy = false;
+			zm.toast(ok ? (doneText || 'Готово') : 'Не получилось — подробности в журнале', ok ? 'info' : 'error');
+			profile = null; draft = null;
+			refresh();
+		});
+	}
+
+	function job(action, text) {
+		if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
+		zm.wgrAction(action, '').then(function(res) {
+			if (res && res.error) { zm.toast(res.error, 'error'); return; }
+			zm.toast(text, 'warning');
+			followJob(action === 'remove' ? 'WireGuard удалён' : 'WireGuard настроен');
+		}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
+	}
+
+	function openProfile(id) {
+		if (peerBusy) return;
+		peerBusy = true; renderAll();
+		zm.wgrAction('peer_info', id).then(function(r) {
+			peerBusy = false;
+			if (!r || r.error) { zm.toast((r && r.error) || 'Не удалось получить конфиг', 'error'); renderAll(); return; }
+			profile = r; renderAll();
+			try { if (profCard.scrollIntoView) profCard.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) {}
+		}).catch(function() { peerBusy = false; zm.toast('Роутер не ответил', 'error'); renderAll(); });
+	}
+
+	function addPeer() {
+		if (busy || peerBusy) return;
+		peerBusy = true; renderAll();
+		zm.wgrAction('peer_add', addName || '').then(function(r) {
+			peerBusy = false;
+			if (!r || r.error) { zm.toast((r && r.error) || 'Не удалось добавить устройство', 'error'); renderAll(); return; }
+			addName = '';
+			zm.toast('Устройство «' + (r.name || '') + '» добавлено', 'info');
+			profile = null;
+			refresh().then(function() { openProfile(r.id); });
+		}).catch(function() { peerBusy = false; zm.toast('Роутер не ответил', 'error'); renderAll(); });
+	}
+
+	function delPeer(p) {
+		zm.ask('Удалить устройство «' + (p.name || p.id) + '»?\n\nЕго QR-код и конфиг перестанут работать.')
+			.then(function(ok) {
+				if (!ok) return;
+				if (profile && profile.id === p.id) profile = null;
+				act('peer_del', p.id, 'Устройство удалено');
+			});
+	}
+
+	function download() {
+		if (!profile) return;
+		var name = String(profile.name || profile.ip || 'wireguard').replace(/[^\w.\-\u0400-\u04ff]+/g, '_') || 'wireguard';
+		try {
+			var blob = new Blob([ profile.config || '' ], { type: 'text/plain' });
+			var url = URL.createObjectURL(blob);
+			var a = document.createElement('a');
+			a.href = url; a.download = name + '.conf';
+			document.body.appendChild(a); a.click();
+			setTimeout(function() { URL.revokeObjectURL(url); if (a.parentNode) a.parentNode.removeChild(a); }, 500);
+		} catch (e) { zm.toast('Браузер не дал сохранить файл — скопируйте конфиг кнопкой рядом', 'error'); }
+	}
+
+	function renderMain() {
+		mainCard.innerHTML = '';
+		mainCard.appendChild(E('h3', {}, 'WireGuard'));
+		if (loading) {
+			mainCard.appendChild(E('div', { 'class': 'zm-tsc-wait' }, [ E('span', { 'class': 'zm-tsc-spin' }), E('span', {}, 'Получаем состояние WireGuard…') ]));
+			return;
+		}
+		if (loadErr) {
+			mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Роутер не ответил: ' + loadErr));
+			mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { loading = true; renderAll(); refresh(); } }, 'Повторить') ]));
+			return;
+		}
+		var d = data || {};
+		if (!d.installed) {
+			mainCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Свой VPN-сервер на роутере: телефон или ноутбук подключается к домашней сети по вашему белому IP — без сторонних серверов и аккаунтов.'));
+			mainCard.appendChild(steps([
+				[ 'Панель поставит пакеты OpenWrt: ', E('b', {}, 'kmod-wireguard'), ', ', E('b', {}, 'wireguard-tools'), ' и ', E('b', {}, 'qrencode'), ' (для QR-кодов).' ],
+				[ 'Создастся интерфейс ', E('code', {}, 'zmwg'), ' с адресом в туннеле и портом UDP ', E('b', {}, '51820'), '.' ],
+				[ 'Интерфейс добавится в домашнюю зону firewall и откроется UDP-порт для входа из интернета.' ],
+				[ 'Для каждого устройства появятся ', E('b', {}, 'QR-код и файл .conf'), ' для приложения WireGuard.' ]
+			]));
+			mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Нужен белый IP у провайдера (или проброс UDP-порта до роутера) — адрес подключения задаётся в настройках.'));
+			mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [ wbtn('cbi-button-positive', 'Установить', function() { job('install', 'Устанавливаем WireGuard — ход работы в окне вывода'); }) ]));
+			return;
+		}
+		if (!d.have) {
+			mainCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Пакеты уже стоят, но интерфейс ещё не создан. Завершите установку — панель создаст интерфейс, добавит его в домашнюю зону и откроет порт.'));
+			mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [ wbtn('cbi-button-positive', 'Завершить установку', function() { job('install', 'Настраиваем WireGuard — ход работы в окне вывода'); }) ]));
+			return;
+		}
+		var st;
+		if (d.up) st = badge('zm-ok', 'работает');
+		else if (d.enabled === false) st = badge('zm-off', 'остановлен');
+		else st = badge('zm-warn', 'не запущен');
+		mainCard.appendChild(E('div', { 'class': 'zm-wgr-state' }, [ st, E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'Интерфейс ' + 'zmwg' + ' · UDP ' + d.port) ]));
+
+		var kv = E('div', { 'class': 'zm-wgr-kv' });
+		var ep = (d.endpoint || '—') + ':' + d.port;
+		kv.appendChild(row('Адрес подключения', E('span', { 'class': 'zm-wgr-ep' }, [
+			E('code', {}, ep),
+			E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { zm.copyText(ep, 'Адрес скопирован'); } }, 'Копировать')
+		])));
+		kv.appendChild(row('Порт UDP', E('span', {}, String(d.port))));
+		kv.appendChild(row('Подсеть туннеля', E('span', {}, d.subnet + (d.lan && d.lan_cidr ? ' · домашняя сеть ' + d.lan_cidr : ''))));
+		kv.appendChild(row('Режим', E('span', {}, d.full ? 'весь интернет через роутер' : 'только домашняя сеть')));
+		kv.appendChild(row('Устройств', E('span', {}, String(d.peers_count || 0))));
+		mainCard.appendChild(kv);
+
+		if (d.endpoint_auto && d.wan_grey) {
+			mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [
+				E('b', {}, 'У провайдера не белый IP'), ' (WAN ' + (d.wan_ip || '—') + '). Снаружи этот адрес не виден: попросите проброс UDP ' + d.port + ' на роутер или укажите DDNS-имя с белым IP в настройках.'
+			]));
+		} else if (d.endpoint_auto && !d.wan_ip) {
+			mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'WAN-адрес не определён — укажите домен DDNS или белый IP в настройках.' ]));
+		}
+		if (d.full && d.fwd === false) {
+			mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'Режим «весь интернет через роутер» включён, но в firewall нет пересылки из домашней зоны в WAN — интернет через туннель не заработает.' ]));
+		}
+		var fw = [];
+		if (!d.zone) fw.push('интерфейс не в домашней зоне firewall');
+		if (!d.rule_ok) fw.push('нет правила для входа UDP ' + d.port + ' с WAN');
+		if (fw.length) mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'Сеть настроена не полностью: ' + fw.join(', ') + '. Нажмите «Исправить настройки».' ]));
+
+		var b = [];
+		b.push(wbtn('cbi-button-action', 'Перезапустить', function() { act('restart', '', 'Интерфейс перезапущен'); }));
+		if (d.enabled === false) b.push(wbtn('cbi-button-positive', 'Запустить', function() { act('start', '', 'WireGuard запущен'); }));
+		else b.push(wbtn('', 'Остановить', function() { act('stop', '', 'WireGuard остановлен'); }));
+		if (!d.zone || !d.rule_ok) b.push(wbtn('cbi-button-action', 'Исправить настройки', function() { job('install', 'Исправляем сеть и firewall'); }));
+		b.push(wbtn('cbi-button-remove', 'Удалить', function() {
+			zm.ask('Удалить WireGuard?\n\nИнтерфейс, профили устройств и правило firewall будут убраны. Подключение по выданным конфигам перестанет работать.')
+				.then(function(ok) { if (ok) job('remove', 'Удаляем WireGuard'); });
+		}));
+		mainCard.appendChild(E('div', { 'class': 'zm-actions' }, b));
+	}
+
+	function renderDev() {
+		devCard.innerHTML = '';
+		var d = data || {};
+		devCard.style.display = (d.installed && d.have) ? '' : 'none';
+		if (!d.installed || !d.have) return;
+		devCard.appendChild(E('h3', {}, [ 'Устройства ', E('span', { 'class': 'zm-badge ' + ((d.peers_count || 0) ? 'zm-ok' : 'zm-off'), 'style': 'margin-left:6px' }, String(d.peers_count || 0)) ]));
+		var addRow = E('div', { 'class': 'zm-wgr-add' });
+		var inp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Название: например, Телефон', 'maxlength': '40', 'spellcheck': 'false', 'autocomplete': 'off', 'style': 'flex:1 1 200px; min-width:0' });
+		inp.value = addName;
+		inp.addEventListener('input', function() { addName = inp.value; });
+		inp.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); addPeer(); } });
+		addRow.appendChild(inp);
+		addRow.appendChild(E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'disabled': (busy || peerBusy) ? '' : null, 'click': addPeer }, 'Добавить устройство'));
+		devCard.appendChild(addRow);
+		var peers = d.peers || [];
+		if (!peers.length) {
+			devCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 0' }, 'Пока устройств нет. Добавьте телефон или ноутбук — панель покажет QR-код и готовый конфиг для приложения WireGuard.'));
+			return;
+		}
+		var list = E('div', { 'class': 'zm-wgr-peers' });
+		peers.forEach(function(p) {
+			var sub = [ p.ip || '—' ];
+			if (p.hs) sub.push('подключалось ' + wgrAgo(p.hs)); else sub.push('ещё не подключалось');
+			if (p.rx || p.tx) sub.push('↓ ' + wgrFmtSize(p.rx) + ' · ↑ ' + wgrFmtSize(p.tx));
+			if (p.has_key === false) sub.push('⚠ ключ устройства не сохранён — удалите устройство и добавьте заново');
+			list.appendChild(E('div', { 'class': 'zm-wgr-peer' + (profile && profile.id === p.id ? ' zm-wgr-peer-on' : '') }, [
+				E('div', { 'class': 'zm-wgr-peer-info' }, [ E('b', {}, p.name || p.id), E('span', { 'class': 'zm-hint' }, sub.join(' · ')) ]),
+				E('div', { 'class': 'zm-wgr-peer-btns' }, [
+					E('button', { 'type': 'button', 'class': 'cbi-button', 'disabled': peerBusy ? '' : null, 'click': function() { openProfile(p.id); } }, 'QR и конфиг'),
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-remove', 'disabled': (busy || peerBusy) ? '' : null, 'click': function() { delPeer(p); } }, 'Удалить')
+				])
+			]));
+		});
+		devCard.appendChild(list);
+	}
+
+	function renderProf() {
+		profCard.innerHTML = '';
+		profCard.style.display = profile ? '' : 'none';
+		if (!profile) return;
+		profCard.appendChild(E('div', { 'class': 'zm-wgr-prof-head' }, [
+			E('h3', {}, 'Подключение: ' + (profile.name || profile.ip || '')),
+			E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { profile = null; renderAll(); } }, 'Скрыть')
+		]));
+		profCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 8px' }, 'В приложении WireGuard: «+» → «Импорт из QR-кода» (телефон) или импорт файла .conf. Адрес устройства в туннеле: ' + (profile.ip || '—') + '.'));
+		var body = E('div', { 'class': 'zm-wgr-prof' });
+		if (profile.has_qr && profile.qr) {
+			body.appendChild(E('div', { 'class': 'zm-wgr-qrbox' }, [ E('img', { 'class': 'zm-wgr-qr', 'src': profile.qr, 'alt': 'QR-код конфигурации WireGuard' }) ]));
+		} else {
+			body.appendChild(E('div', { 'class': 'zm-wgr-warn', 'style': 'width:100%; box-sizing:border-box' }, [ 'QR-код не сформирован (нужен пакет qrencode или конфиг слишком длинный) — скопируйте конфиг кнопкой ниже.' ]));
+		}
+		var ta = E('textarea', { 'class': 'cbi-input-text zm-wgr-conf', 'readonly': '', 'rows': '11', 'spellcheck': 'false', 'aria-label': 'Конфигурация WireGuard' });
+		ta.value = profile.config || '';
+		body.appendChild(ta);
+		profCard.appendChild(body);
+		profCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+			E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { zm.copyText(profile.config || '', 'Конфиг скопирован'); } }, 'Копировать конфиг'),
+			E('button', { 'type': 'button', 'class': 'cbi-button', 'click': download }, 'Скачать .conf')
+		]));
+	}
+
+	function renderSet() {
+		setCard.innerHTML = '';
+		var d = data || {};
+		setCard.style.display = (d.installed && d.have) ? '' : 'none';
+		if (!d.installed || !d.have) return;
+		if (!draft) draft = draftFrom(d);
+		setCard.appendChild(E('h3', {}, 'Настройки'));
+		var grid = E('div', { 'class': 'zm-wgr-form' });
+		function field(label, hint, node) {
+			return E('div', { 'class': 'zm-wgr-field' }, [ E('label', { 'class': 'zm-wgr-flabel' }, label), node, hint ? E('div', { 'class': 'zm-hint' }, hint) : E([]) ]);
+		}
+		var inpPort = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'maxlength': '5', 'spellcheck': 'false', 'autocomplete': 'off' });
+		inpPort.value = draft.port;
+		inpPort.addEventListener('input', function() { var v = inpPort.value.replace(/[^0-9]/g, ''); if (v !== inpPort.value) inpPort.value = v; draft.port = v; });
+		grid.appendChild(field('Порт UDP', 'Наружный порт WireGuard. Меняется и в правиле firewall.', inpPort));
+		var inpSub = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '10.77.0.1/24', 'spellcheck': 'false', 'autocomplete': 'off' });
+		inpSub.value = draft.subnet;
+		inpSub.addEventListener('input', function() { draft.subnet = inpSub.value.trim(); });
+		grid.appendChild(field('Подсеть туннеля', 'Адрес роутера в туннеле, вида 10.77.0.1/24. При смене адреса устройств переносятся, но конфиги нужно раздать заново.', inpSub));
+		var inpEp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': d.wan_ip ? d.wan_ip : 'ваш DDNS-домен или белый IP', 'spellcheck': 'false', 'autocomplete': 'off' });
+		inpEp.value = draft.endpoint;
+		inpEp.addEventListener('input', function() { draft.endpoint = inpEp.value.trim(); });
+		grid.appendChild(field('Адрес подключения', 'Домен DDNS или белый IP без порта. Пусто — подставляется WAN-адрес роутера' + (d.wan_ip ? ' (' + d.wan_ip + ')' : '') + '.', inpEp));
+		var inpDns = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': d.lan_ip ? d.lan_ip : '1.1.1.1', 'spellcheck': 'false', 'autocomplete': 'off' });
+		inpDns.value = draft.dns;
+		inpDns.addEventListener('input', function() { draft.dns = inpDns.value.trim(); });
+		grid.appendChild(field('DNS для устройств', 'Пусто — адрес роутера' + (d.lan_ip ? ' (' + d.lan_ip + ')' : '') + ': блокировка рекламы и DNS работают как дома.', inpDns));
+		setCard.appendChild(grid);
+		setCard.appendChild(zm.swRow(!!draft.full, 'Весь интернет через роутер', 'Весь трафик устройства идёт через домашний роутер (включая обход блокировок). Выключено — только домашняя сеть.', function() { draft.full = !draft.full; renderAll(); }, busy));
+		setCard.appendChild(zm.swRow(!!draft.lan, 'Доступ к домашней сети', 'Устройство видит роутер' + (d.lan_ip ? ' (' + d.lan_ip + ')' : '') + ', панель и технику дома' + (d.lan_cidr ? ' (' + d.lan_cidr + ')' : '') + '.', function() { draft.lan = !draft.lan; renderAll(); }, busy));
+		var dirty = draftDirty();
+		setCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+			E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'disabled': (busy || !dirty) ? '' : null, 'click': function() {
+				act('set', JSON.stringify({ port: draft.port, subnet: draft.subnet, endpoint: draft.endpoint, dns: draft.dns, full: !!draft.full, lan: !!draft.lan }), 'Настройки сохранены');
+			} }, 'Сохранить настройки')
+		]));
+		if (dirty) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'После сохранения уже выданные QR-коды и конфиги нужно раздать заново' + (draft.subnet !== (d.subnet || '') ? ' (при смене подсети адреса устройств перенесутся автоматически).' : '.')));
+		if (!d.qrencode) setCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Пакет qrencode не установлен — QR-коды не показываются. Установите его: opkg install qrencode (или apk add qrencode).'));
+	}
+
+	function renderAll() {
+		renderMain();
+		renderDev();
+		renderProf();
+		renderSet();
+		logCard.style.display = (busy || (data && data.job)) ? '' : 'none';
+	}
+
+	logCard.appendChild(E('h3', {}, 'Вывод'));
+	logCard.appendChild(logEl);
+	[ mainCard, devCard, profCard, setCard, logCard ].forEach(function(n) { pane.appendChild(n); });
+	renderAll();
+	refresh().then(function() {
+		if (data && data.job && !busy) followJob('Готово');
+	});
+	timer = setInterval(function() {
+		if (!document.body.contains(pane)) { clearInterval(timer); timer = null; return; }
+		if (busy || peerBusy || loading || document.hidden) return;
+		if (draft && draftDirty()) return;
+		var ae = document.activeElement;
+		if (ae && pane.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return;
+		refresh(true);
+	}, 15000);
+	return pane;
+}
+
 return view.extend({
 	load: function() {
 		zm.injectCss();
 		return null;
 	},
 
-	render: function() {
+	renderTs: function() {
 		var data = {}, loading = true, loadErr = '', slowTimer = null;
 		var wrap = E('div', { 'class': 'zm-wrap zm-tsc' });
 		var mainCard = E('div', { 'class': 'zm-card' });
@@ -56310,8 +59195,47 @@ return view.extend({
 		[ mainCard, setCard, phoneCard, bypassCard, logEl ].forEach(function(n) { wrap.appendChild(n); });
 		firstLoad();
 		return wrap;
+	},
+
+	render: function() {
+		var self = this;
+		var page = E('div', { 'class': 'zm-wrap' });
+		var tabBar = E('div', { 'class': 'zm-actions' });
+		var tsPane = E('div'), wgPaneEl = E('div');
+		var built = { ts: false, wg: false };
+		var tab = 'ts';
+		try { tab = localStorage.getItem('zm.remote.tab') || 'ts'; } catch (e) {}
+		if (tab !== 'wg') tab = 'ts';
+		function drawTabs() {
+			tabBar.innerHTML = '';
+			[ [ 'ts', 'Tailscale' ], [ 'wg', 'WireGuard' ] ].forEach(function(t) {
+				tabBar.appendChild(E('button', { 'type': 'button', 'class': 'cbi-button' + (tab === t[0] ? ' cbi-button-positive' : ''), 'click': function() {
+					if (tab === t[0]) return;
+					tab = t[0];
+					try { localStorage.setItem('zm.remote.tab', tab); } catch (e) {}
+					drawTabs();
+				} }, t[1]));
+			});
+			tsPane.style.display = tab === 'ts' ? '' : 'none';
+			wgPaneEl.style.display = tab === 'wg' ? '' : 'none';
+			if (tab === 'ts' && !built.ts) {
+				built.ts = true;
+				try { tsPane.appendChild(self.renderTs()); } catch (e) {}
+			}
+			if (tab === 'wg' && !built.wg) {
+				built.wg = true;
+				try { wgPaneEl.appendChild(wgrPane()); } catch (e) { wgPaneEl.appendChild(E('p', { 'class': 'zm-hint' }, 'Не удалось открыть вкладку WireGuard: ' + (e && e.message ? e.message : e))); }
+			}
+		}
+		tabBar.style.margin = '0 0 2px';
+		page.appendChild(tabBar);
+		page.appendChild(tsPane);
+		page.appendChild(wgPaneEl);
+		drawTabs();
+		return page;
 	}
 });
+
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/tailscale.js'
 
@@ -56499,16 +59423,16 @@ return view.extend({
 		var keepCard = E('div', { 'class': 'zm-card' });
 		function renderKeep() {
 			keepCard.innerHTML = '';
-			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun;
-			keepCard.style.display = data.installed && !data.blocker && (warpHas || vpnHas || tunHas) ? '' : 'none';
+			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun, mqHas = !!(data.masque && data.masque.have);
+			keepCard.style.display = data.installed && !data.blocker && (warpHas || vpnHas || tunHas || mqHas) ? '' : 'none';
 			if (keepCard.style.display) return;
 			keepCard.appendChild(E('h3', {}, 'Подключения Steer'));
-			keepCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'WARP, VPN и туннель основной секции хранятся, даже когда сервисы идут через другое подключение. Ненужное можно убрать — сам Steer, сервисы и устройства останутся.'));
+			keepCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'WARP, MASQUE, VPN и туннель основной секции хранятся, даже когда сервисы идут через другое подключение. Ненужное можно убрать — сам Steer, сервисы и устройства останутся.'));
 			var mainExit = data.exit_want === 'iface' && !(data.main_tun && data.main_tun.kind) ? data.exit : data.exit_want || data.exit;
 			var useNames = function(ids) { return ids.map(function(id) { return id === 'main' ? (hasSecs() ? '«' + secName('main') + '»' : 'основная секция') : '«' + secName(id) + '»'; }); };
 			var items = [];
 			if (warpHas) {
-				var wu = warpUsers().filter(function(id) { return id !== 'main' || (mainExit !== 'vpn' && mainExit !== 'iface' && data.warp_on); });
+				var wu = warpUsers().filter(function(id) { return id !== 'main' || (mainExit !== 'vpn' && mainExit !== 'iface' && mainExit !== 'masque' && data.warp_on); });
 				items.push(E('div', { 'class': 'zm-sx-tile' }, [
 					E('div', { 'class': 'zm-sx-head' }, [ E('span', { 'class': 'zm-sx-title' }, 'WARP · ' + (data.warp_mode === 'iface' ? 'интерфейс ' + (data.warp_iface || '') : data.warp_mode === 'own' ? 'свой конфиг' : 'автоматический')),
 						wu.length ? badge('zm-ok', 'используется') : badge('zm-off', 'не используется') ]),
@@ -56559,9 +59483,23 @@ return view.extend({
 					} }, 'Убрать туннель') ])
 				]));
 			}
+			if (mqHas) {
+				var mq = data.masque || {}, mqu = [];
+				if (mainExit === 'masque' || data.exit === 'masque') mqu.push('main');
+				secIds().forEach(function(id) { if (id !== 'main' && (secObj(id) || {}).kind === 'masque') mqu.push(id); });
+				items.push(E('div', { 'class': 'zm-sx-tile' }, [
+					E('div', { 'class': 'zm-sx-head' }, [ E('span', { 'class': 'zm-sx-title' }, 'MASQUE · WARP через HTTP/3'), mqu.length ? badge('zm-ok', 'используется') : badge('zm-off', 'не используется') ]),
+					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
+					E('div', { 'class': 'zm-sx-fill' }),
+					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+					} }, 'Удалить ключи') ])
+				]));
+			}
 			keepCard.appendChild(E('div', { 'class': 'zm-sx-grid' }, items));
 		}
 		var secCard = E('div', { 'class': 'zm-card zm-kv' }), connCard = E('div', { 'class': 'zm-card zm-kv' });
+		var mqCard = E('div', { 'class': 'zm-card' }), mqDraft = null;
 		var secCur = 'main', secGen = 0, connPick = null, ifChoose = false, ifSel = null, nameDraft = null, wayOpen = false, warpExitAfter = false;
 		try { secCur = localStorage.getItem('zm.steer.sec') || 'main'; } catch (e) {}
 
@@ -56657,6 +59595,8 @@ return view.extend({
 			else if (lastAction === 'devs_set') msg = 'Готово, выбор устройств применён';
 			else if (lastAction === 'engine') msg = 'Движок Steer обновлён';
 			else if (lastAction === 'engine_ver') msg = 'Версия ядра steer сменена';
+			else if (lastAction === 'masque_set') msg = 'Настройки MASQUE сохранены и применены';
+			else if (lastAction === 'masque_autoport') msg = 'Порт MASQUE подобран';
 			else if (lastAction === 'lists_bg') msg = 'Готово, свежие списки работают';
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
@@ -56763,7 +59703,7 @@ return view.extend({
 			}).then(function(v) { return v && v.v ? v.v : null; });
 		}
 
-		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' : (secObj(id) || {}).kind === 'warp'; }); }
+		function warpUsers() { return secIds().filter(function(id) { return id === 'main' ? data.exit !== 'vpn' && data.exit !== 'iface' && data.exit !== 'masque' : (secObj(id) || {}).kind === 'warp'; }); }
 		function warpName() { return data.warp_mode === 'iface' && data.warp_iface ? data.warp_iface : data.warp_mode === 'own' ? 'Свой WARP' : 'WARP'; }
 
 		var devCard = E('div', { 'class': 'zm-card' }), devList = null, devLoading = false, devPick = null;
@@ -56958,6 +59898,7 @@ return view.extend({
 		function outName(o) {
 			if (!o) return '';
 			if (o === 'zm_warp') return warpName();
+			if (o === 'zm_masque') return 'MASQUE' + (hasSecs() ? ' · ' + secName('main') : '');
 			if (o === 'zm_vpn' || /^zmv_/.test(o)) return 'VPN' + (hasSecs() ? ' · ' + secName('main') : '');
 			if (o === 'zm_if') return (tunName('main') || 'туннель') + (hasSecs() ? ' · ' + secName('main') : '');
 			var sm = /^(?:zm_vpn|zmv|zm_if)([2-9])(?:_|$)/.exec(o);
@@ -57016,6 +59957,10 @@ return view.extend({
 				return badge('zm-bad', 'не работает');
 			}
 			if (data.steer_running && data.failopen) return badge('zm-bad', 'туннель не принят — ' + failText());
+			if (data.exit === 'masque') {
+				if (data.steer_running && data.failopen) return badge('zm-bad', 'MASQUE не принят — ' + failText());
+				return data.steer_running ? badge('zm-ok', 'работает') : badge('zm-bad', 'не работает');
+			}
 			var t = data.tunnels || [], age = parseInt(data.warp_hs_age, 10);
 			var live = t.length ? t.filter(tunnelLive).length > 0 : (!isNaN(age) && age < 300);
 			if (data.steer_running && data.warp_up && live) return badge('zm-ok', 'работает');
@@ -57029,7 +59974,7 @@ return view.extend({
 			if (busy || data.running) return badge('zm-warn', 'работаем');
 			if (data.stopped) return badge('zm-off', 'Steer выключен');
 			if (secOff(id)) return badge('zm-off', 'секция выключена');
-			if (ex === 'none') return badge('zm-warn', s && s.kind === 'vpn' ? 'нет подписки' : s && s.kind === 'iface' ? 'нет туннеля' : s ? 'WARP не подключён' : 'нет подключения');
+			if (ex === 'none') return badge('zm-warn', s && s.kind === 'vpn' ? 'нет подписки' : s && s.kind === 'iface' ? 'нет туннеля' : s && s.kind === 'masque' ? 'MASQUE выключен' : s ? 'WARP не подключён' : 'нет подключения');
 			if (!secWork(id)) {
 				var iv = s && ex === 'vpn' && data.steer_running ? (s.vpn && s.vpn.state) || {} : null;
 				if (iv && !iv.up && (iv.failed || iv.why || (iv.probe && iv.probe.state && iv.probe.state !== 'probing'))) {
@@ -57050,6 +59995,7 @@ return view.extend({
 				return badge('zm-warn', 'подключаемся');
 			}
 			if (ex === 'iface') { var tst = tunState((tunOf(id) || {}).ifs); return badge(tst[1], tst[0]); }
+			if (ex === 'masque') return badge(data.steer_running ? (data.failopen ? 'zm-bad' : 'zm-ok') : 'zm-bad', data.steer_running ? (data.failopen ? 'MASQUE не принят' : 'работает') : 'не работает');
 			var ts = tunnelState();
 			return badge(ts[1], ts[0].split(' · ')[0]);
 		}
@@ -57070,6 +60016,7 @@ return view.extend({
 				var to = tunOf(id) || {}, f = to.ifs || {};
 				return [ 'Туннель ' + (to.iface || '—'), tunSub(f).slice(0, 2).join(' · ') + ' · ' + (!f.kind ? 'не найден' : f.up ? (f.hs_age !== '' ? 'связь ' + fmtAge(f.hs_age) : f.kind === 'awg' || f.kind === 'wg' ? 'связи ещё не было' : 'подключён') : 'не подключён') ];
 			}
+			if (kind === 'masque') return [ 'MASQUE · WARP', data.masque && data.masque.have ? (data.masque.address || 'HTTP/3') + ' · ' + data.masque.server + ':' + data.masque.port : 'ключей нет' ];
 			if (!data.warp_on) return [ 'WARP', s ? 'туннели WARP ещё не подключены' : 'выберите WARP или VPN' ];
 			var t = data.tunnels || [], colos = t.map(function(x) { return x.colo; }).filter(function(c, i, a) { return c && c !== '?' && a.indexOf(c) === i; });
 			return [ warpName() + (data.warp_colo ? ' · ' + data.warp_colo : ''), t.length > 1 ? 'общие туннели · ' + (colos.join(', ') || t.length + ' шт.') : 'общий туннель WARP' ];
@@ -57332,6 +60279,7 @@ return view.extend({
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
 				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
+				else if (data.exit === 'masque') { var mqs = data.steer_running ? (data.failopen ? ['zm-bad', 'MASQUE не принят'] : ['zm-ok', 'работает']) : ['zm-bad', 'не работает']; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'MASQUE · WARP через HTTP/3 ', badge(mqs[0], mqs[1]) ]))); }
 				else if (data.exit === 'warp') mainCard.appendChild(row('Сервисы идут через', badge(ts[1], warpName() + ' · ' + ts[0])));
 				else mainCard.appendChild(row('Сервисы идут через', badge('zm-warn', 'выберите VPN или WARP')));
 				var dAll = devAllCount();
@@ -58316,7 +61264,7 @@ return view.extend({
 			}).catch(function() { viewBusy = false; viewRes = { error: 'Роутер не ответил' }; renderCheck(); });
 		}
 
-		function mainCur() { var w = data.exit_want || ''; return w === 'iface' && data.main_tun ? 'iface' : w === 'vpn' && data.has_sub ? 'vpn' : w === 'warp' && data.warp_on ? 'warp' : data.exit === 'vpn' || (data.exit === 'none' && data.has_sub) ? 'vpn' : data.exit === 'iface' && data.main_tun ? 'iface' : 'warp'; }
+		function mainCur() { var w = data.exit_want || '', mq = data.masque && data.masque.on ? 'masque' : ''; return w === 'iface' && data.main_tun ? 'iface' : w === 'vpn' && data.has_sub ? 'vpn' : w === 'masque' && mq ? 'masque' : w === 'warp' && data.warp_on ? 'warp' : data.exit === 'vpn' || (data.exit === 'none' && data.has_sub) ? 'vpn' : data.exit === 'masque' && mq ? 'masque' : data.exit === 'iface' && data.main_tun ? 'iface' : 'warp'; }
 		function mainKind() {
 			if (connPick === 'iface' && !ifChoose) connPick = null;
 			if (connPick && connPick === mainCur() && (connPick !== 'warp' || data.warp_on) && (connPick !== 'vpn' || data.has_sub)) connPick = null;
@@ -59426,8 +62374,8 @@ return view.extend({
 			if (r.probe) lines.push([ 'Проверен', [ E('b', {}, r.probe), ' — у самого ' + r.target + ' нет адреса, а правило списка действует и на поддомены' ] ]);
 			if (r.addr) lines.push([ 'Адрес', r.fake ? [ r.addr, ' (подменный — домен есть в списках Steer)' ] : r.verdict === 'exclude' ? [ r.addr, ' (настоящий — домен в исключениях)' ] : [ r.addr, ' (настоящий — домена нет в списках Steer)' ] ]);
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
-			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
-			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
+			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
+			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
 			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState) { wh[wi].win = true; break; }
 			var whl = zm.routeWhere(wh, r.verdict === 'devbyp' ? { tags: { x: 'исключение', on: 'для других устройств', off: 'сервис не выбран' } } : null);
 			if (whl) lines.push([ 'Списки', whl ]);
@@ -59451,6 +62399,11 @@ return view.extend({
 				if (r.dev) lines.push([ 'Интерфейс', r.dev ]);
 				return { tone: 'ok', cls: 'zm-ok', label: 'через VPN', title: r.src_mode === 'all' ? 'весь трафик устройства идёт через подписку' : 'идёт через подписку', lines: lines, raw: r.text };
 			}
+			if (r.verdict === 'masque') {
+				lines.push([ 'Выход', 'MASQUE · WARP через HTTP/3' + (data.masque && data.masque.have ? ' · ' + (data.masque.address || '') : '') ]);
+				if (r.dev) lines.push([ 'Интерфейс', r.dev ]);
+				return { tone: 'ok', cls: 'zm-ok', label: 'через MASQUE', title: r.src_mode === 'all' ? 'весь трафик устройства идёт через MASQUE' : 'идёт через MASQUE', lines: lines, raw: r.text };
+			}
 			if (r.verdict === 'warp') {
 				var act = data.warp_active && tl.length > 1 ? tl.filter(function(t) { return t.if === data.warp_active; })[0] : null;
 				lines.push([ 'Выход', warpName() + (act ? ' · сейчас работает туннель ' + act.n : '') ]);
@@ -59473,7 +62426,7 @@ return view.extend({
 				note: 'Нажмите «Применить» в карточке Steer — служба перезапустится. Если не поможет, загляните в системный журнал.', raw: r.text };
 			if (r.verdict === 'nodomains') return { tone: 'off', cls: 'zm-off', label: 'нет правил по доменам', title: 'имена Steer сейчас не разбирает', lines: lines,
 				note: 'Выберите сервис или добавьте домен в «Свой список» — либо проверьте IP-адрес вместо имени.', raw: r.text };
-			return { tone: 'bad', cls: 'zm-bad', label: 'не удалось определить', title: 'смотрите ответ роутера', lines: lines, raw: r.text };
+			return { tone: 'bad', cls: 'zm-bad', label: 'не удалось определить', title: 'смотрите ответ роутера', lines: lines, raw: r.text, rawShow: true };
 		}
 
 		var routeDev = false, routeSource = '', routeDevSig = '';
@@ -59605,7 +62558,8 @@ return view.extend({
 						{ type: 'choice', id: 'kind', title: 'Куда пойдут её сервисы', value: vFull ? 'warp' : 'vpn', options: [
 							{ id: 'vpn', label: 'VPN', disabled: vFull, hint: vFull ? 'Уже ' + vmax + ' ' + plural(vmax, 'секция', 'секции', 'секций') + ' с VPN — больше нельзя: каждая держит свой туннель и память роутера.' : 'Своя подписка или свои серверы — отдельный туннель только для этой секции.' },
 							{ id: 'warp', label: 'WARP', hint: data.warp_on ? 'Общие туннели WARP Steer — через них уже идут другие секции с WARP.' : 'Общие туннели WARP Steer. Их ещё нет — подключите после создания секции, с подтверждением.' },
-							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' }
+							{ id: 'iface', label: 'Туннель', disabled: !ifs.length, hint: ifs.length ? 'Готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE.' : 'Туннелей пока нет — создайте AmneziaWG на вкладке AmneziaWG или VPN-подключение в Сеть → Интерфейсы.' },
+							{ id: 'masque', label: 'MASQUE', disabled: !(data.masque && data.masque.on), hint: data.masque && data.masque.on ? 'Тот же туннель WARP через HTTP/3 — общий для всех секций, где он выбран.' : 'MASQUE ещё не включён — включите его в основной секции, у секций ключи общие.' }
 						] },
 						{ type: 'choice', id: 'iface', title: 'Туннель', value: best, show: function(v) { return v.kind === 'iface'; },
 							options: ifs.map(function(f) { return { id: f.name, label: f.name, hint: ifDesc(f) }; }) }
@@ -59722,9 +62676,9 @@ return view.extend({
 					: 'Секция — свои сервисы через своё подключение. Например, видео через VPN, нейросети через WARP, игры через туннель SSTP или AmneziaWG.'));
 			var tiles = ids.map(function(id) {
 				var s = secObj(id), ex = secExit(id), c = secSvc(id).length, w = secWork(id);
-				var foot = !s ? (ex === 'vpn' ? 'VPN' : ex === 'warp' ? warpName() : ex === 'iface' ? tunName('main') : 'не подключена')
+				var foot = !s ? (ex === 'vpn' ? 'VPN' : ex === 'masque' ? 'MASQUE' : ex === 'warp' ? warpName() : ex === 'iface' ? tunName('main') : 'не подключена')
 					: s.kind === 'vpn' ? (s.vpn && s.vpn.has ? 'VPN · ' + (s.vpn.label || 'подписка') : 'VPN · нет подписки')
-					: s.kind === 'iface' ? (s.iface || 'туннель') + (s.live ? '' : ' · нет') : 'WARP';
+					: s.kind === 'iface' ? (s.iface || 'туннель') + (s.live ? '' : ' · нет') : s.kind === 'masque' ? ('MASQUE' + (s.live ? '' : ' · выключен')) : 'WARP';
 				var right = c ? c + ' ' + plural(c, 'сервис', 'сервиса', 'сервисов') : w ? 'устройства' : 'пусто', so = secOff(id);
 				if (so) right = 'выключена';
 				var kids = [
@@ -59868,6 +62822,12 @@ return view.extend({
 				opt('iface', 'Туннель', function() {
 					if (mainCur() === 'iface' && data.main_tun && data.main_tun.kind) { mainBack(); return; }
 					connPick = 'iface'; ifChoose = true; ifSel = null; tunLoad(true); renderAll();
+				}),
+				opt('masque', 'MASQUE', function() {
+					ifChoose = false;
+					if (mainCur() === 'masque') { mainBack(); return; }
+					if (data.masque && data.masque.on) { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); return; }
+					connPick = 'masque'; renderAll();
 				})
 			];
 			else opts = [
@@ -59886,10 +62846,22 @@ return view.extend({
 					}
 					secAct('sec_kind', target + '|warp', data.warp_on ? msg : 'Сохранено — выберите ниже, как подключить WARP');
 				}),
-				opt('iface', 'Туннель', function() { ifChoose = true; ifSel = null; tunLoad(true); renderConn(); })
+				opt('iface', 'Туннель', function() { ifChoose = true; ifSel = null; tunLoad(true); renderConn(); }),
+				opt('masque', 'MASQUE', function() {
+					var target = secCur, cs = secObj(target);
+					if (!(data.masque && data.masque.on)) { zm.toast('Сначала включите MASQUE в основной секции — ключи у секций общие', 'warning'); return; }
+					var msg = 'Секция «' + secName(target) + '» теперь идёт через MASQUE';
+					if (cs && cs.kind === 'vpn' && cs.vpn && cs.vpn.has) {
+						zm.ask('Секция «' + secName(target) + '» сейчас идёт через VPN. Переключить её на MASQUE? Подписка и выбор сервера сохранятся — вернуться можно этой же кнопкой.').then(function(ok) {
+							if (ok) secAct('sec_kind', target + '|masque', msg);
+						});
+						return;
+					}
+					secAct('sec_kind', target + '|masque', msg);
+				})
 			];
 			if (ifChoose) opts.forEach(function(o, k) { o.classList.toggle('zm-active', k === 2); });
-			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : '') }, opts) ]));
+			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : opts.length === 4 ? ' zm-seg-4' : '') }, opts) ]));
 
 			if (ifChoose) {
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
@@ -59898,10 +62870,29 @@ return view.extend({
 					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
 					else secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name);
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
+				var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
+				if (to0 && to0.iface) {
+					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
+					var pl0 = PROBE_LABELS;
+					var selProbeMain = E('select', { 'class': 'cbi-input-select', 'style': 'margin-left:8px;width:auto',
+						'change': function() { act('tun_probe', 'main|' + selProbeMain.value, 'Метод проверки туннеля сохранён'); }
+					}, Object.keys(pl0).map(function(k) { return E('option', { value: k, selected: ip0 === k ? '' : null }, pl0[k]); }));
+					connCard.appendChild(row('Проверка туннеля', selProbeMain,
+						'Для AdGuard VPN, Cloudflare WARP и других L3-туннелей без ICMP выберите «Сайт через туннель»'));
+				}
 				return;
 			}
 			if (kind === 'iface') {
 				var to = tunOf(secCur) || {}, f = to.ifs || {}, fts = tunState(f);
+				// Probe method selector for iface sections
+				var secId = secCur;
+				var ip = ((data.iface_probes || {})[secId]) || 'icmp';
+				var probeLabels = PROBE_LABELS;
+				var selProbe = E('select', { 'class': 'cbi-input-select', 'style': 'margin-left:8px;width:auto',
+					'change': function() { secAct('tun_probe', secId + '|' + selProbe.value, 'Метод проверки секции «' + secName(secId) + '» сохранён'); }
+				}, Object.keys(probeLabels).map(function(k) { return E('option', { value: k, selected: ip === k ? '' : null }, probeLabels[k]); }));
+				connCard.appendChild(row('Проверка туннеля', selProbe,
+					'Для AdGuard VPN, Cloudflare WARP и других L3-туннелей без ICMP выберите «Сайт через туннель»'));
 				connCard.appendChild(row('Туннель', E('span', { 'class': 'zm-st-line' }, [
 					badge(fts[1], fts[0]),
 					E('b', {}, String(to.iface || '—')), E('span', {}, tunSub(f).join(' · ')),
@@ -59918,6 +62909,31 @@ return view.extend({
 					tunLink(f)
 				]));
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Туннель живёт ' + tunWhere(f) + '. Steer только направляет в него сервисы' + (main && !multi ? '' : ' секции') + '. Если он упадёт — ' + (data.onfail === 'drop' ? 'они остановятся' : 'они пойдут напрямую') + '.'));
+			} else if (kind === 'masque') {
+				var mq = data.masque || {};
+				if (main && mq.on && data.exit !== 'masque') connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE включён, но сервисы пока идут другим путём — нажмите «Применить MASQUE».'));
+				if (main && mq.have && data.exit === 'masque' && data.steer_running && data.failopen) connCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, 'MASQUE не принят ядром steer — ' + failText()));
+				if (!main) connCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.on ? 'MASQUE общий для всех секций: ключи и включение — в основной секции, здесь секция идёт через тот же туннель.' : 'MASQUE сейчас выключен — пока он не включён, сервисы секции идут напрямую. Включается он в основной секции.'));
+				if (main) {
+					var mqBtn = E([]);
+					if (!mq.have) mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						act('masque_register', '', 'Получаем ключи WARP (MASQUE)');
+					} }, 'Получить ключи WARP');
+					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+						if (busy) return;
+						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
+					} }, mq.on ? 'Применить MASQUE' : 'Включить MASQUE');
+					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+						mqBtn,
+						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
+						} }, 'Пересоздать') : E([]),
+						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						} }, 'Удалить') : E([])
+					]));
+				}
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
@@ -59933,6 +62949,216 @@ return view.extend({
 					secAct('sec_del', id, 'Секция удалена', function() { secTo('main'); });
 				});
 			} }, 'Удалить секцию') ]));
+		}
+
+		function mqHostOk(v) { return v.length <= 253 && /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(v) && v.indexOf('..') < 0; }
+
+		function renderMq() {
+			mqCard.innerHTML = '';
+			var mq = data.masque || {};
+			var show = !!data.installed && !data.blocker && isMain() && mainKind() === 'masque';
+			mqCard.style.display = show ? '' : 'none';
+			if (!show) { mqDraft = null; return; }
+			if (mqCard.parentNode !== panes.conn || mqCard.previousSibling !== connCard) panes.conn.insertBefore(mqCard, connCard.nextSibling);
+			var d = mqDraft || (mqDraft = { pm: mq.auto ? 'auto' : 'fixed', port: String(mq.port || '443'), server: String(mq.srv_set || ''), sni: String(mq.sni || ''), probe: mq.probe !== false });
+			var mqSt = mq.on ? [ 'zm-ok', 'включён' ] : mq.have ? [ 'zm-warn', 'выключен' ] : [ 'zm-off', 'ключей нет' ];
+			mqCard.appendChild(E('div', { 'class': 'zm-mq-hd' }, [
+				E('h3', {}, 'Настройки MASQUE'),
+				badge(mqSt[0], mqSt[1])
+			]));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, mq.have
+				? 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmbeziaWG. Для работы возможно нужен Zapret.'
+				: 'MASQUE — тот же WARP, но через HTTP/3 (CONNECT-IP), не требует установки AmbeziaWG. Для работы возможно нужен Zapret. Панель сама получит у Cloudflare ключи P-256 и адрес туннеля.'));
+			if (mq.have) mqCard.appendChild(E('div', { 'class': 'zm-mq-info' }, [
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Адрес в туннеле'), E('span', { 'class': 'zm-mq-v' }, mq.address || '—') ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Точка входа'), E('span', { 'class': 'zm-mq-v' }, (mq.server || '162.159.198.1') + ':' + String(mq.port || '443')) ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'Порт'), E('span', { 'class': 'zm-mq-v' }, mq.auto ? 'подбирается' : 'фиксированный') ]),
+				E('div', { 'class': 'zm-mq-i' }, [ E('span', { 'class': 'zm-mq-k' }, 'SNI рукопожатия'), E('span', { 'class': 'zm-mq-v' }, mq.sni || 'google.com') ])
+			]));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Провайдеры часто режут UDP/443 — тогда выберите «подбирать»: панель переберёт порты Cloudflare и запомнит рабочий. Настройки применяются, когда MASQUE включён.'));
+
+
+			function current() {
+				var p = String(d.port || '').replace(/\s+/g, ''), srv = String(d.server || '').trim(), sni = String(d.sni || '').trim();
+				if (d.pm === 'fixed') { if (!/^[0-9]+$/.test(p) || +p < 1 || +p > 65535) return null; }
+				else p = 'auto';
+				if (srv && !mqHostOk(srv)) return null;
+				if (sni && !mqHostOk(sni)) return null;
+				return { port: p, server: srv, sni: sni, probe: d.probe ? '1' : '0' };
+			}
+			function dirty() {
+				var c = current();
+				if (!c) return true;
+				return c.port !== (mq.auto ? 'auto' : String(mq.port || '443')) || c.server !== String(mq.srv_set || '') ||
+					c.sni !== String(mq.sni || '') || c.probe !== (mq.probe === false ? '0' : '1');
+			}
+			var saveBtn = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Сохранить');
+			function sync() { if (!busy && !!current() && dirty()) saveBtn.removeAttribute('disabled'); else saveBtn.setAttribute('disabled', ''); }
+
+			function segItem(id, label) {
+				var on = d.pm === id;
+				var go = function() { if (busy || d.pm === id) return; d.pm = id; renderMq(); };
+				return E('div', { 'class': 'zm-seg-item' + (on ? ' zm-active' : ''), 'role': 'radio', 'aria-checked': on ? 'true' : 'false', 'tabindex': '0',
+					'click': go, 'keydown': function(ev) { if ((ev.key === 'Enter' || ev.key === ' ') && !busy && d.pm !== id) { ev.preventDefault(); go(); } } }, label);
+			}
+			mqCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Порт входа'), E('div', { 'class': 'zm-seg', 'role': 'radiogroup', 'aria-label': 'Порт входа MASQUE' }, [
+				segItem('auto', 'Подбирать'), segItem('fixed', 'Указать порт')
+			]) ]));
+			if (d.pm === 'auto') {
+				var pl = String(mq.ports || '').split(' ').filter(function(x) { return !!x; });
+				mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-2px 0 10px' },
+					'Порты для перебора: ' + (pl.length ? pl.join(', ') : '443, 500, 1701, 4500') + '. Сейчас используется ' + String(mq.port || '443') + (mq.port_ok ? ' — он и подобран' : '') + '.'));
+			} else {
+				var portIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'autocomplete': 'off', 'spellcheck': 'false', 'placeholder': '443', 'style': 'width:110px', 'aria-label': 'Порт входа MASQUE' });
+				portIn.value = d.port;
+				portIn.addEventListener('input', function() { d.port = portIn.value; sync(); });
+				mqCard.appendChild(row('Порт', portIn));
+			}
+			var srvIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': '162.159.198.1', 'style': 'width:220px; max-width:100%', 'aria-label': 'Точка входа MASQUE' });
+			srvIn.value = d.server;
+			srvIn.addEventListener('input', function() { d.server = srvIn.value; sync(); });
+			mqCard.appendChild(row('Точка входа', srvIn));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — 162.159.198.1. Cloudflare для MASQUE: 162.159.198.1 и 162.159.198.2.'));
+			var sniIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'autocomplete': 'off', 'spellcheck': 'false', 'autocapitalize': 'off', 'placeholder': 'google.com', 'style': 'width:340px; max-width:100%', 'aria-label': 'SNI рукопожатия MASQUE' });
+			sniIn.value = d.sni;
+			sniIn.addEventListener('input', function() { d.sni = sniIn.value; sync(); });
+			mqCard.appendChild(row('SNI рукопожатия', sniIn));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 12px' }, 'Пусто — google.com. Меняют, если рукопожатие режут по имени.'));
+			mqCard.appendChild(zm.swRow(d.probe, 'Проверять рукопожатие', 'После сохранения убедиться, что туннель поднялся, и если нет — подобрать рабочий порт', function() { if (busy) return; d.probe = !d.probe; renderMq(); }, busy));
+
+			saveBtn.addEventListener('click', function() {
+				if (busy) return;
+				var c = current();
+				if (!c) { zm.toast('Проверьте поля: порт — число от 1 до 65535, точка входа и SNI — имя или IP-адрес', 'error'); return; }
+				mqDraft = null;
+				act('masque_set', 'port=' + c.port + '|server=' + c.server + '|sni=' + c.sni + '|probe=' + c.probe, 'Применяем настройки MASQUE');
+			});
+			var pickBtn = E('button', { 'class': 'cbi-button', 'disabled': (busy || !mq.on) ? '' : null, 'click': function() {
+				if (busy) return;
+				mqDraft = null;
+				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
+			} }, 'Подобрать порт');
+			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
+			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать»
+			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10);
+			var rId = 'off';
+			if ((rm === 'every' || rm === 'everym') && !isNaN(rn))
+				rId = (rm === 'every' && (rn === 1 || rn === 3 || rn === 6 || rn === 12 || rn === 24)) ? 'every' + rn : 'custom';
+			var RUNIT = { h: { min: 1, max: 23, word: [ 'час', 'часа', 'часов' ], range: 'от 1 до 23 часов' }, m: { min: 10, max: 59, word: [ 'минуту', 'минуты', 'минут' ], range: 'от 10 до 59 минут' } };
+			var rUnit = rm === 'everym' ? 'm' : 'h';
+			function rDo(v) {
+				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
+				zm.steerAction('masque_recreate', v).then(function(res) {
+					if (res && res.error) { zm.toast(res.error, 'error'); return; }
+					zm.toast(v === 'off' ? 'Пересоздание MASQUE выключено' : 'Пересоздание MASQUE по расписанию включено', 'info');
+					refresh();
+				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
+			}
+			var rNum = E('input', { 'type': 'number', 'class': 'cbi-input-text zm-auto-num', 'step': '1', 'inputmode': 'numeric', 'aria-label': 'Интервал пересоздания MASQUE',
+				'value': rId === 'custom' && !isNaN(rn) ? String(rn) : '6' });
+			var rSeg = E('div', { 'class': 'zm-seg zm-unit-seg', 'role': 'radiogroup', 'aria-label': 'Единицы интервала' });
+			var rHint = E('p', { 'class': 'zm-hint zm-unit-hint' });
+			var rWord = E('span', { 'class': 'zm-label' }, 'Каждые');
+			function rWordOf(n, u) { var w = RUNIT[u].word, a = n % 10, b = n % 100; return a === 1 && b !== 11 ? w[0] : a >= 2 && a <= 4 && (b < 12 || b > 14) ? w[1] : w[2]; }
+			function rSync() {
+				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
+				rNum.min = String(U.min); rNum.max = String(U.max);
+				rWord.textContent = !isNaN(n) && n % 10 === 1 && n % 100 !== 11 ? (rUnit === 'm' ? 'Каждую' : 'Каждый') : 'Каждые';
+				Array.prototype.forEach.call(rSeg.children, function(c) {
+					var on = c.getAttribute('data-u') === rUnit;
+					c.classList.toggle('zm-active', on);
+					c.setAttribute('aria-checked', on ? 'true' : 'false');
+					c.textContent = rWordOf(isNaN(n) ? 5 : n, c.getAttribute('data-u'));
+				});
+				var bad = isNaN(n) || n < U.min || n > U.max;
+				rHint.textContent = (bad ? 'Можно ' : 'Допустимо ') + U.range + (rUnit === 'h' ? ' — нужно чаще, выберите «минут»' : ' — нужно реже, выберите «часов»') + '.';
+				rHint.classList.toggle('zm-ab-warn', bad);
+			}
+			[ 'h', 'm' ].forEach(function(u) {
+				rSeg.appendChild(E('div', { 'class': 'zm-seg-item', 'role': 'radio', 'tabindex': '0', 'data-u': u,
+					'click': function() { rUnit = u; rSync(); rNum.focus(); },
+					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); rUnit = u; rSync(); } } }));
+			});
+			rNum.addEventListener('input', rSync);
+			function rSave() {
+				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
+				if (isNaN(n) || n < U.min || n > U.max) { zm.toast('Интервал — ' + U.range, 'warning'); rNum.focus(); return; }
+				rDo((rUnit === 'm' ? 'everym:' : 'every:') + n);
+			}
+			rNum.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
+			rSync();
+			var rCustomRow = E('div', { 'style': rId === 'custom' ? '' : 'display:none' }, [
+				E('div', { 'class': 'zm-actions zm-unit-row' }, [
+					rWord, rNum, rSeg,
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rId === 'custom' ? 'Сохранить интервал' : 'Включить')
+				]),
+				rHint
+			]);
+			var rGrid = E('div', { 'class': 'zm-grid' }, [ [ 'off', 'Выключено', 'off' ], [ 'every1', 'Каждый час', 'every:1' ], [ 'every3', 'Каждые 3 часа', 'every:3' ],
+				[ 'every6', 'Каждые 6 часов', 'every:6' ], [ 'every12', 'Каждые 12 часов', 'every:12' ], [ 'every24', 'Раз в сутки', 'every:24' ] ].map(function(t) {
+				return E('div', { 'class': 'zm-tile' + (rId === t[0] ? ' zm-active' : ''), 'click': function() { if (rId !== t[0]) rDo(t[2]); } }, t[1]);
+			}));
+			rGrid.appendChild(E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
+				if (rId === 'custom') return;
+				rCustomRow.style.display = '';
+				rNum.focus();
+			} }, rId === 'custom' ? 'Каждые ' + rn + (rm === 'everym' ? ' мин' : ' ч') : 'Свой интервал'));
+			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
+			mqCard.appendChild(rGrid);
+			mqCard.appendChild(rCustomRow);
+			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать»)
+			var fx = mq.fix || {}, fxOn = !!fx.on, fxMax = parseInt(fx.max, 10) || 3;
+			var fxTries = parseInt(fx.tries, 10) || 0, fxSince = parseInt(fx.since, 10) || 0;
+			var fxLast = parseInt(fx.last_check, 10) || 0, fxNow = parseInt(fx.now, 10) || Math.floor(Date.now() / 1000);
+			function fxDur(sec) {
+				var m = Math.max(1, Math.round(sec / 60));
+				return m >= 60 ? Math.floor(m / 60) + ' ч' + (m % 60 ? ' ' + (m % 60) + ' мин' : '') : m + ' мин';
+			}
+			function fxClock(t) { var x = new Date(t * 1000); return ('0' + x.getHours()).slice(-2) + ':' + ('0' + x.getMinutes()).slice(-2); }
+			function fxSet(v) {
+				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
+				zm.steerAction('mqfix', v).then(function(res) {
+					if (res && res.error) { zm.toast(res.error, 'error'); return; }
+					zm.toast(v === 'on' ? 'Сторож MASQUE включён' : 'Сторож MASQUE выключен', 'info');
+					refresh();
+					if (v === 'on') setTimeout(refresh, 12000);
+				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
+			}
+			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Сторож MASQUE'));
+			mqCard.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
+				'Раз в 10 минут проверяет связь через MASQUE. Если связи нет две проверки подряд — пересоздаёт ключи, как кнопкой «Пересоздать».',
+				function() { fxSet(fxOn ? 'off' : 'on'); }, busy || !mq.have));
+			if (fxOn) {
+				var fxKids = [], fxFixing = !!fx.fixing;
+				if (fxFixing) {
+					fxKids.push(badge('zm-warn', 'пересоздаём ключи…'));
+					fxKids.push(E('span', { 'style': 'opacity:.7' }, 'попытка ' + Math.min(fxTries || 1, fxMax) + ' из ' + fxMax));
+				} else if (fxSince > 0) {
+					fxKids.push(badge(fxTries >= fxMax ? 'zm-bad' : 'zm-warn', 'связи нет ' + fxDur(fxNow - fxSince)));
+					fxKids.push(E('span', { 'style': 'opacity:.7' }, fxTries >= fxMax ? fxMax + ' попытки не помогли' : 'попытка ' + Math.min(fxTries + 1, fxMax) + ' из ' + fxMax));
+				} else if (!fxLast) {
+					fxKids.push(badge('zm-off', 'ждём первой проверки'));
+				} else {
+					fxKids.push(badge('zm-ok', 'связь есть'));
+					fxKids.push(E('span', { 'style': 'opacity:.7' }, 'проверено в ' + fxClock(fxLast)));
+				}
+				mqCard.appendChild(E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label', 'style': 'min-width:60px' }, 'Сторож'),
+					E('span', { 'style': 'display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap' }, fxKids) ]));
+				if (fxTries >= fxMax) mqCard.appendChild(E('div', { 'class': 'zm-actions', 'style': 'margin:4px 0 0' }, [
+					E('button', { 'class': 'cbi-button', 'click': function() {
+						zm.steerAction('mqfix_reset', '').then(function() { zm.toast('Попытки сброшены', 'info'); refresh(); });
+					} }, 'Попробовать снова')
+				]));
+				var fxLog = (fx.log || []).slice(-3).reverse();
+				if (fxLog.length) mqCard.appendChild(E('div', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, fxLog.map(function(l) {
+					var lt = parseInt(l.t, 10) || 0, ld = new Date(lt * 1000);
+					return E('div', {}, [ ('0' + ld.getDate()).slice(-2) + '.' + ('0' + (ld.getMonth() + 1)).slice(-2) + ' ' + fxClock(lt) + ' — ' + l.text ]);
+				})));
+			}
+			if (!mq.have) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'Ключи MASQUE ещё не получены — настройки сохранятся и применятся, когда ключи появятся.'));
+			else if (!mq.on) mqCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:8px 0 0' }, 'MASQUE сейчас выключен — настройки применятся, когда вы его включите.'));
+			sync();
 		}
 
 		function renderTabs() {
@@ -59968,6 +63194,7 @@ return view.extend({
 			renderTabs();
 			renderSecs();
 			renderConn();
+			renderMq();
 			renderSub();
 			renderMain();
 			renderSet();
@@ -60146,18 +63373,7 @@ var LABELS = {
 	ntc: [ 'ntc.party', 'Форум про обход блокировок' ],
 	instagram: [ 'Instagram', 'Instagram и Facebook' ],
 	librusec: [ 'lib.rus.ec', 'Библиотека' ],
-	ai_openai: [ 'ChatGPT', 'OpenAI, Sora' ],
-	ai_claude: [ 'Claude', 'Anthropic' ],
-	ai_gemini: [ 'Gemini', 'Google' ],
-	ai_aistudio: [ 'Google AI Studio', 'AI Studio, NotebookLM, Labs' ],
-	ai_grok: [ 'Grok', 'xAI' ],
-	ai_copilot: [ 'Copilot', 'Microsoft, Bing' ],
-	ai_deepl: [ 'DeepL', 'Переводчик' ],
-	ai_elevenlabs: [ 'ElevenLabs', 'Озвучка' ],
-	ai_windsurf: [ 'Windsurf', 'Codeium' ],
-	ai_trae: [ 'Trae.ai', 'Редактор кода' ],
-	ai_manus: [ 'Manus', 'AI-агент' ],
-	ai_notion: [ 'Notion', 'Заметки' ],
+	discord: [ 'Discord', 'Адреса Discord' ],
 	twitch: [ 'Twitch', 'Стримы' ],
 	telegram: [ 'Telegram Web', 'Веб-версия' ],
 	spotify: [ 'Spotify', 'Музыка' ],
@@ -60175,7 +63391,6 @@ var LABELS = {
 };
 
 function lbl(id) { return (LABELS[id] || [ id ])[0]; }
-function isAi(id) { return /^ai_/.test(id); }
 
 return view.extend({
 	load: function() {
@@ -60207,8 +63422,6 @@ return view.extend({
 			onSave: applyPick
 		});
 
-		var aiOpen = false;
-
 		function renderGrid(items) {
 			lastItems = items || [];
 			grid.innerHTML = '';
@@ -60234,30 +63447,8 @@ return view.extend({
 					});
 				} });
 			}
-			function aiGroup(ai) {
-				var on = ai.filter(function(it) { return sel[it.id]; }).length, all = on === ai.length;
-				function setAll(v) { edit(function(p) { ai.forEach(function(it) { if (v) p[it.id] = true; else delete p[it.id]; }); }); }
-				var sw = E('div', { 'class': 'zm-switch' + (on ? ' zm-switch-on' : '') + (on && !all ? ' zm-switch-inc' : ''), 'title': all ? 'Снять все' : 'Выбрать все', 'click': function(ev) {
-					ev.stopPropagation();
-					setAll(!all);
-				} }, [ E('span') ]);
-				return zm.svcGroup({
-					name: 'AI-сервисы', sub: 'ChatGPT, Claude, Gemini', key: 'ai', open: aiOpen,
-					badge: E('span', { 'style': 'display:inline-flex; align-items:center; gap:10px' }, [
-						E('span', { 'class': 'zm-badge ' + (on ? 'zm-ok' : 'zm-off') }, on + ' из ' + ai.length),
-						sw
-					]),
-					body: zm.svcGrid(ai.map(tile)),
-					toggle: function(o) { aiOpen = o; }
-				});
-			}
-			var ai = lastItems.filter(function(it) { return isAi(it.id); });
 			grid.appendChild(E('h4', { 'style': 'margin:0' }, 'Сервисы'));
-			grid.appendChild(zm.svcGrid(lastItems.filter(function(it) { return !isAi(it.id); }).map(tile)));
-			if (ai.length) {
-				grid.appendChild(E('h4', { 'style': 'margin:18px 0 0' }, 'AI-сервисы'));
-				grid.appendChild(aiGroup(ai));
-			}
+			grid.appendChild(zm.svcGrid(lastItems.map(tile)));
 			var n = changes().length;
 			bar.set(n > 0 || busy, busy, n ? 'Есть несохранённые изменения: ' + n : '');
 		}
@@ -62461,7 +65652,7 @@ return view.extend({
 					if (d.zdoh_on) on.push(zcMark('zm-off', 'обход DoH', 'Zapret пробивает блокировку DNS over HTTPS'));
 					if (on.length) rows.push(E('div', { 'class': 'zm-zc-row' }, [ E('span', { 'class': 'zm-zc-label' }, 'Включено'), E('div', { 'class': 'zm-zc-vals' }, on) ]));
 				}
-				zCardWrap.appendChild(E('div', { 'class': 'zm-card zm-zc', 'style': 'margin-bottom:10px' }, [ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret'), E('div', { 'class': 'zm-actions zm-zc-acts' }, zActions) ]) ].concat(rows)));
+				zCardWrap.appendChild(E('div', { 'class': 'zm-card zm-zc', 'style': 'margin-bottom:10px' }, [ E('div', { 'class': 'zm-zc-head' }, [ E('h3', {}, 'Zapret') ]) ].concat(rows).concat(zActions.length ? [ E('div', { 'class': 'zm-actions zm-zc-foot' }, zActions) ] : [])));
 			}
 			var Z_PEND = { start: 'запускается…', stop: 'останавливается…', restart: 'перезапускается…' };
 			var zBoot = false;
@@ -62763,6 +65954,8 @@ return view.extend({
 					: 'Основная стратегия будет обходить блокировку только для сайтов из вашего списка /opt/zapret/ipset/zapret-hosts-user.txt' + (status.ulist_on ? ' (' + (ulN ? ulN + ' ' + (ulN % 10 === 1 && ulN % 100 !== 11 ? 'домен' : ulN % 10 >= 2 && ulN % 10 <= 4 && (ulN % 100 < 12 || ulN % 100 > 14) ? 'домена' : 'доменов') : 'список пуст') + ')' : '') + ', а не для всех сайтов, кроме исключений. Список правится на вкладке «Редактор списков». Включается что-то одно: со списками РКН ваш список уже учитывается.';
 				extraCard.appendChild(zm.swRow(!!status.ulist, extraBusy === 'userlist' ? 'Обход по пользовательским спискам — применяем…' : 'Обход по пользовательским спискам', ulHint, function() { toggleExtra('userlist', !status.ulist); }, !!extraBusy || (!!status.main_off && !status.ulist)));
 				if (status.ulist_on && !ulN) extraCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn', 'style': 'margin:-4px 0 10px 52px' }, 'Список пуст — основная стратегия сейчас не применяется ни к одному сайту. Добавьте домены на вкладке «Редактор списков».'));
+				extraCard.appendChild(zm.swRow(!!status.zmasque, extraBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE', 'Добавляет в самое начало стратегии два блока: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com (получение ключей) и UDP на тех же портах для consumer-masque.cloudflareclient.com и 162.159.198.1–2 (сам туннель MASQUE). Нужно, чтобы Zapret не мешал Steer получить ключи и поднять туннель. Сохраняется при смене стратегии. Добавляется даже в пустую стратегию; пометка #MASQUE одна — самой первой строкой стратегии, перед TCP-профилем.', function() { toggleExtra('masque', !status.zmasque); }, !!extraBusy));
+				if (status.zmasque) extraCard.appendChild(zm.swRow(!!status.zmasqueonly, extraBusy === 'masqueonly' ? 'Оставляем только стратегию MASQUE — применяем…' : 'Оставить только стратегию MASQUE', 'Удаляет из стратегии всё остальное и оставляет только два блока MASQUE: TCP 443 для api.cloudflareclient.com и UDP 443 для consumer-masque.cloudflareclient.com. Выключить нельзя — стратегию выбирают заново в списке стратегий.', function() { toggleExtra('masqueonly', !status.zmasqueonly); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.wssize, extraBusy === 'wssize' ? 'Блок --wssize 1:6 — применяем…' : 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми блокировками, но может снизить скорость и стабильность. Сохраняется при смене стратегии.', function() { toggleExtra('wssize', !status.wssize); }, !!extraBusy));
 				extraCard.appendChild(zm.swRow(!!status.hdrezka, extraBusy === 'hdrezka' ? 'Исключить домены HDRezka — применяем…' : 'Исключить домены HDRezka', 'Приложение HDRezka может не работать, пока его трафик обрабатывает Zapret. Сайты HDRezka в браузере после этого могут не открываться. Домены сохраняются при обновлении списка исключений.', function() { toggleExtra('hdrezka', !status.hdrezka); }, !!extraBusy));
 				if (status.hdrezka && status.hdrezka_used === false) extraCard.appendChild(E('p', { 'class': 'zm-hint zm-ab-warn', 'style': 'margin:-4px 0 10px 52px' }, 'Текущая стратегия не использует список исключений — домены HDRezka в нём есть, но Zapret их пока обрабатывает. Выберите стратегию из списка панели или добавьте в свою --hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt.'));
@@ -62800,8 +65993,9 @@ return view.extend({
 			}
 			function toggleExtra(what, on) {
 				if (busy || extraBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+				if (what === 'masqueonly' && !on) { zm.toast('В стратегии уже только MASQUE — другую стратегию выберите в списке стратегий', 'info'); return; }
 				extraBusy = what; renderExtra();
-				zm.toast(what === 'hdrezka' ? (on ? 'Добавляем домены HDRezka в исключения и перезапускаем Zapret' : 'Убираем домены HDRezka из исключений и перезапускаем Zapret') : what === 'doh' ? (on ? 'Добавляем блок обхода DoH и перезапускаем Zapret' : 'Убираем блок обхода DoH') : what === 'rkn' ? (on ? 'Скачиваем список РКН и перезапускаем Zapret' : 'Выключаем списки РКН') : what === 'userlist' ? (on ? 'Переводим стратегию на ваш список и перезапускаем Zapret' : 'Возвращаем обход для всех сайтов, кроме исключений') : (on ? 'Добавляем блок --wssize' : 'Убираем блок --wssize'), 'warning');
+				zm.toast(what === 'hdrezka' ? (on ? 'Добавляем домены HDRezka в исключения и перезапускаем Zapret' : 'Убираем домены HDRezka из исключений и перезапускаем Zapret') : what === 'doh' ? (on ? 'Добавляем блок обхода DoH и перезапускаем Zapret' : 'Убираем блок обхода DoH') : what === 'rkn' ? (on ? 'Скачиваем список РКН и перезапускаем Zapret' : 'Выключаем списки РКН') : what === 'userlist' ? (on ? 'Переводим стратегию на ваш список и перезапускаем Zapret' : 'Возвращаем обход для всех сайтов, кроме исключений') : what === 'masqueonly' ? 'Удаляем всё из стратегии и оставляем только MASQUE' : what === 'masque' ? (on ? 'Добавляем стратегию MASQUE и перезапускаем Zapret' : 'Убираем стратегию MASQUE') : (on ? 'Добавляем блок --wssize' : 'Убираем блок --wssize'), 'warning');
 				zm.zapretOptSet(what + ':' + (on ? 'on' : 'off')).then(function(res) {
 					extraBusy = '';
 					if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderExtra(); return; }
@@ -62811,7 +66005,7 @@ return view.extend({
 					if (lastFlowseal) renderFlowseal(lastFlowseal);
 					zm.toast(what === 'hdrezka' ? (on ? 'Домены HDRezka добавлены в исключения' : 'Домены HDRezka убраны из исключений') : what === 'doh' ? (on ? 'Обход блокировки DoH включён' : 'Обход блокировки DoH выключен') : what === 'rkn' ? (on ? (res.rkn_on ? 'Списки РКН включены' : 'Списки РКН включатся с подходящей стратегией') : 'Списки РКН выключены')
 						: what === 'userlist' ? (on ? 'Стратегия работает только по вашему списку' : 'Стратегия снова работает для всех сайтов, кроме исключений')
-						: (on ? 'Блок --wssize добавлен' : 'Блок --wssize убран'), 'info');
+						: what === 'masqueonly' ? 'В стратегии осталась только стратегия MASQUE' : what === 'masque' ? (on ? 'Стратегия MASQUE добавлена' : 'Стратегия MASQUE убрана') : (on ? 'Блок --wssize добавлен' : 'Блок --wssize убран'), 'info');
 					refreshAll();
 				}).catch(function() { extraBusy = ''; zm.toast('Роутер не ответил', 'error'); renderExtra(); });
 			}
@@ -62834,12 +66028,14 @@ return view.extend({
 			renderExtra();
 			var zsTimer = 0, zsSeen = false;
 			var zsSync = function() {
+				// пока идёт установка/обновление/удаление Zapret — карточку не трогаем: иначе названия стратегий скачут
+				if (zBusy || zPend) return;
 				if (document.body.contains(zCardWrap)) zsSeen = true;
 				else if (zsSeen) { window.removeEventListener('zm:zstatus', zsSync); document.removeEventListener('visibilitychange', zsVis); return; }
 				if (zsTimer) clearTimeout(zsTimer);
 				zsTimer = setTimeout(function() {
 					zsTimer = 0;
-					if (zPend) return;
+					if (zPend || zBusy) return;
 					zm.status().then(function(d) {
 						if (!d || d.error || zPend) return;
 						status = d; renderBanner();
@@ -65142,6 +68338,7 @@ return view.extend({
 				kids.push(xRow('ul', ul, 'Обход по пользовательским спискам', ul && !H('ul')
 					? '⚠ Стратегия секции не подходит для обхода по своему списку — он включится сам, когда вы выберете подходящую.'
 					: 'Стратегия секции будет обходить блокировку только для сайтов из /opt/zapret/ipset/zapret-hosts-user.txt' + (ul ? ' (' + (un ? un + ' ' + plural(un, 'домен', 'домена', 'доменов') : 'список пуст') + ')' : '') + '. Список общий с основной.'));
+				kids.push(xRow('masque', H('masque'), 'Стратегия MASQUE', 'Два отдельных профиля в самом начале стратегии секции: TCP на портах 443, 500, 1701, 4500, 4443, 8443, 8095 для api.cloudflareclient.com и UDP на тех же портах (QUIC) для consumer-masque.cloudflareclient.com и 162.159.198.1–2 — чтобы Zapret2 не мешал Steer получить ключи и поднять туннель MASQUE.'));
 				kids.push(xRow('wss', H('wss'), 'Блок --wssize 1:6', 'Отдельный блок в конце стратегии секции: для HTTPS уменьшает окно TCP в начале соединения. Помогает с некоторыми провайдерами.'));
 				if (!V().has || !V().has.fits) kids.push(hint('Списки РКН и свой список работают только со стратегиями, где есть список исключений (--hostlist-exclude).'));
 				subWrap.appendChild(card('Дополнения к стратегии секции', [ hint('Как у основной, но только для устройств секции. Сохраняются при смене стратегии секции. «Скопировать основную» берёт стратегию вместе с её дополнениями.') ].concat(kids)));
@@ -65586,7 +68783,7 @@ function z2StratCard(view) {
 				busy = true; draw();
 				return zm.z2StratGet().then(function(res) {
 					busy = false;
-					if (res.error) { say(res.error, true); draw(); zm.toast(res.error, 'error'); return; }
+					if (res.error) { if (view.z2Shown) { say(res.error, true); draw(); zm.toast(res.error, 'error'); } return; }
 					items = (res.items || []).map(function(x) { return { name: x.name, on: !!x.on }; });
 					orig = JSON.parse(JSON.stringify(items));
 					sumLine.textContent = 'Загружено из /etc/config/zapret2: стратегий ' + items.length + ', включено ' + items.filter(function(x) { return x.on; }).length + '.';
@@ -65656,7 +68853,7 @@ function z2StratCard(view) {
 				E('div', { 'class': 'zm-actions' }, [ saveB, resetB, defB ]),
 				note
 			]);
-			view.z2StratLoad = function() { if (!isDirty() && !drag && !settling) load(true); };
+			view.z2StratLoad = function() { if (!view.z2Shown || isDirty() || drag || settling) return; load(true); };
 			load(true);
 			return node;
 		}
@@ -66038,6 +69235,7 @@ function z2StratCard(view) {
 				if (listPoll) return;
 				var fails = 0;
 				listPoll = setInterval(function() {
+					if (!view.z2Shown) { clearInterval(listPoll); listPoll = null; return; }
 					zm.fs2List().then(function(res) {
 						fails = 0;
 						if (!res || !res.items) return;
@@ -66339,7 +69537,7 @@ function z2StratCard(view) {
 			// выбор в списке файлов не сбрасываем, частые вызовы гасим.
 			var fs2SyncAt = 0;
 			view.z2Fs2Load = function(force) {
-				if (busy) return;
+				if (busy || !view.z2Shown) return;
 				if (!force && Date.now() - fs2SyncAt < 2000) return;
 				fs2SyncAt = Date.now();
 				loadFiles(true);
@@ -66547,7 +69745,7 @@ function z2StratCard(view) {
 				E('div', { 'class': 'zm-actions' }, [ saveB, checkB, resetB ]),
 				note
 			]);
-			view.z2BlobLoad = function() { if (!isDirty() && !busy) load(true); };
+			view.z2BlobLoad = function() { if (!view.z2Shown || isDirty() || busy) return; load(true); };
 			load(true);
 			return node;
 		}
@@ -66654,7 +69852,7 @@ function z2StratCard(view) {
 			// редактор перечитать диск. Несохранённые правки не затираем — вместо этого
 			// показываем полосу «файл изменился» с кнопкой «Перечитать».
 			view.z2EditorLoad = function(force) {
-				if (busy) return;
+				if (busy || !view.z2Shown) return;
 				if (force || !bar.dirty()) { load(true); return; }
 				zm.z2ConfGet().then(function(res) {
 					if (!res || res.error) return;
@@ -66746,8 +69944,10 @@ function z2StratCard(view) {
 		// Одна точка обновления: сводка на главной карточке, панель «Сейчас в конфиге»
 		// в «Стратегиях Flowseal», список стратегий, блобы и редактор конфига.
 		view.z2RefreshAll = function(delay) {
+			if (!view.z2Shown) return;
 			z2InfoRefresh(delay);
 			setTimeout(function() {
+				if (!view.z2Shown) return;
 				if (view.z2Fs2Load) view.z2Fs2Load();
 				if (view.z2StratLoad) view.z2StratLoad();
 				if (view.z2BlobLoad) view.z2BlobLoad();
@@ -66865,6 +70065,34 @@ function z2StratCard(view) {
 							renderCards(res);
 						}).catch(function() { view.vsBusy = false; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
 					}, !!(view.busy2 || view.vsBusy)));
+				var mqOn = d.z2masque === true;
+				z2Card.appendChild(zm.swRow(mqOn, view.mqBusy === 'masque' ? 'Стратегия MASQUE — применяем…' : 'Стратегия MASQUE',
+					'Добавляет в самое начало стратегии две секции для туннеля MASQUE. Сохраняется при смене стратегии.',
+					function() {
+						if (view.busy2 || view.vsBusy || view.mqBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						view.mqBusy = 'masque'; renderCards(d);
+						zm.zapretOptSet('z2masque:' + (mqOn ? 'off' : 'on')).then(function(res) {
+							view.mqBusy = '';
+							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderCards(d); return; }
+							zm.toast(mqOn ? 'Стратегия MASQUE убрана' : 'Стратегия MASQUE добавлена', 'info');
+							renderCards(res);
+							if (view.z2RefreshAll) view.z2RefreshAll(400);
+						}).catch(function() { view.mqBusy = ''; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
+					}, !!(view.busy2 || view.vsBusy || view.mqBusy)));
+				if (mqOn) z2Card.appendChild(zm.swRow(d.z2masqueonly === true, view.mqBusy === 'masqueonly' ? 'Оставляем только стратегию MASQUE — применяем…' : 'Оставить только стратегию MASQUE',
+					'Удаляет из конфигурации Zapret2 все остальные секции strategy и оставляет только две секции MASQUE: TCP для api.cloudflareclient.com и UDP для consumer-masque.cloudflareclient.com. Выключить нельзя — другую стратегию выберите в списке стратегий.',
+					function() {
+						if (view.busy2 || view.vsBusy || view.mqBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (d.z2masqueonly === true) { zm.toast('В стратегии уже только MASQUE — другую стратегию выберите в списке стратегий', 'info'); return; }
+						view.mqBusy = 'masqueonly'; renderCards(d);
+						zm.zapretOptSet('z2masqueonly:on').then(function(res) {
+							view.mqBusy = '';
+							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); renderCards(d); return; }
+							zm.toast('В стратегии осталась только стратегия MASQUE', 'info');
+							renderCards(res);
+							if (view.z2RefreshAll) view.z2RefreshAll(400);
+						}).catch(function() { view.mqBusy = ''; zm.toast('Роутер не ответил', 'error'); renderCards(d); });
+					}, !!(view.busy2 || view.vsBusy || view.mqBusy)));
 				// Что применено сейчас: строки заполняются, когда роутер ответит
 				z2InfoCache = { at: 0, data: null };   // после перерисовки сводка читается заново
 				z2Card.appendChild(E('hr', { 'class': 'zm-z2-sep' }));
@@ -66941,7 +70169,7 @@ function z2StratCard(view) {
 				zm.status().then(function(d) {
 					if (!d || d.error) return;
 					view.renderCards(d);
-					if (ok && view.z2RefreshAll) view.z2RefreshAll(600);
+					if (ok && action !== 'remove' && view.z2RefreshAll) view.z2RefreshAll(600);
 				});
 				if (ok && (action === 'install' || action === 'remove')) {
 					view.bannerEl.innerHTML = '';
@@ -67014,6 +70242,8 @@ html.zm-theme-dark .zm-card {
 .zm-zr-set .zm-seg { flex-wrap: wrap; }
 .zm-zc-vals { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
 .zm-zc-acts { margin: 0 !important; justify-content: flex-end; }
+/* Кнопки главной карточки Zapret — под строками состояния, как у Zapret2 */
+.zm-zc-foot { margin: 14px 0 0 !important; row-gap: 8px; }
 .zm-zc-part { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; max-width: 100%; padding: 4px 10px; border-radius: 9px; border: 1px solid rgba(127,127,127,.25); background: rgba(127,127,127,.07); font-weight: 600; overflow-wrap: anywhere; }
 
 /* Главная карточка Zapret2: та же сетка, что у карточки Zapret — подписи в одну колонку. */
@@ -68784,6 +72014,7 @@ html.zm-theme-dark .zm-au-wait { color: #d29922; }
 .zm-route-k { flex-shrink: 0; width: 120px; opacity: .65; }
 .zm-route-v { min-width: 0; overflow-wrap: anywhere; }
 .zm-route-note { margin: 8px 0 0; }
+.zm-route-raw { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: rgba(127,127,127,.1); font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .zm-route-where { line-height: 1.5; overflow-wrap: anywhere; }
 .zm-route-where + .zm-route-where { margin-top: 2px; }
 .zm-route-where-off { opacity: .6; }
@@ -69010,6 +72241,8 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 	.zm-afix-row .zm-afix-st .zm-badge { white-space: normal; }
 }
 .zm-seg.zm-seg-3 { display: inline-grid; grid-template-columns: repeat(3, auto); }
+.zm-seg.zm-seg-4 { display: inline-grid; grid-template-columns: repeat(4, auto); }
+.zm-seg-4 .zm-seg-item { text-align: center; }
 .zm-seg.zm-seg-wrap { flex-wrap: wrap; max-width: 100%; }
 .zm-seg-3 .zm-seg-item { text-align: center; }
 .zm-st-ext-list { margin-top: 12px; }
@@ -69025,6 +72258,13 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-st-ext-line { margin: -4px 0 6px; overflow-wrap: anywhere; }
 .zm-st-name { display: flex; flex: 1 1 auto; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .zm-st-line { display: inline-flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.zm-mq-hd { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin: 0 0 8px; }
+.zm-mq-hd h3 { margin: 0 !important; }
+.zm-mq-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; margin: 12px 0 10px; }
+.zm-mq-i { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06); }
+.zm-mq-k { font-size: 11px; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
+.zm-mq-v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .zm-mq-info { grid-template-columns: minmax(0, 1fr); } }
 .zm-st-secdel { margin-top: 16px; }
 .zm-st-ext-link { font-size: 13px; color: inherit; opacity: .75; text-decoration: underline; text-underline-offset: 2px; }
 .zm-st-ext-link:hover { opacity: 1; }
@@ -69034,6 +72274,8 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 #zmw-view .zm-swrow.zm-st-ext-row:focus-visible { box-shadow: 0 0 0 3px var(--ring); }
 @media (max-width: 600px) {
 	.zm-seg.zm-seg-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
+	.zm-seg.zm-seg-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+	.zm-seg-4 .zm-seg-item { white-space: normal; line-height: 1.25; padding: 7px 4px; display: flex; align-items: center; justify-content: center; overflow: visible; }
 	.zm-seg-3 .zm-seg-item { white-space: normal; line-height: 1.25; padding: 7px 6px; display: flex; align-items: center; justify-content: center; overflow: visible; }
 	.zm-st-mode { flex-wrap: wrap; }
 }
@@ -69668,6 +72910,45 @@ body:not(.zmw-body) .zm-node.zm-node-live:not(.zm-active)::after {
 	content: 'сейчас'; position: absolute; z-index: 2; top: -9px; right: 10px; padding: 0 8px; border-radius: 999px; pointer-events: none;
 	font-size: 10.5px; font-weight: 700; line-height: 17px; background: var(--zm-l-sel); color: var(--zm-l-ink); box-shadow: 0 0 0 3px var(--zm-l-bg);
 }
+
+/* WireGuard — вкладка удалённого доступа */
+.zm-wgr { display: flex; flex-direction: column; gap: 16px; }
+.zm-wgr-state { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -2px 0 10px; }
+.zm-wgr-kv { display: flex; flex-direction: column; gap: 2px; }
+.zm-wgr-ep { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.zm-wgr-ep code { padding: 2px 8px; border-radius: 8px; background: rgba(127,127,127,.12); font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 13px; user-select: all; -webkit-user-select: all; }
+.zm-wgr-ep .cbi-button { margin: 0; }
+.zm-wgr-warn { margin: 10px 0 2px; padding: 9px 12px; border-radius: 12px; font-size: 13px; line-height: 1.5; background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); }
+html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
+.zm-wgr-add { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 4px 0 10px; }
+.zm-wgr-add .cbi-button { margin: 0; }
+.zm-wgr-peers { display: flex; flex-direction: column; gap: 8px; }
+.zm-wgr-peer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.05); }
+.zm-wgr-peer-on { border-color: rgba(46,160,67,.55); background: rgba(46,160,67,.08); }
+.zm-wgr-peer-info { display: flex; flex-direction: column; gap: 2px; min-width: 180px; flex: 1 1 auto; }
+.zm-wgr-peer-info .zm-hint { margin: 0; }
+.zm-wgr-peer-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.zm-wgr-peer-btns .cbi-button { margin: 0; }
+.zm-wgr-prof-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.zm-wgr-prof-head h3 { margin: 0; }
+.zm-wgr-prof-head .cbi-button { margin: 0; }
+.zm-wgr-prof { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin: 6px 0 4px; }
+.zm-wgr-qrbox { padding: 10px; border-radius: 14px; background: #fff; border: 1px solid rgba(127,127,127,.25); flex: none; }
+.zm-wgr-qr { display: block; width: 236px; height: 236px; max-width: 60vw; max-height: 60vw; image-rendering: pixelated; image-rendering: crisp-edges; }
+.zm-wgr-conf { flex: 1 1 320px; width: 100%; min-width: 0; min-height: 210px; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12.5px; line-height: 1.45; resize: vertical; box-sizing: border-box; }
+.zm-wgr-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px 16px; margin: 4px 0 10px; }
+.zm-wgr-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.zm-wgr-flabel { font-size: 12.5px; font-weight: 600; opacity: .85; }
+.zm-wgr-field .zm-hint { margin: 0; font-size: 12px; line-height: 1.4; }
+.zm-wgr-field .cbi-input-text { width: 100%; box-sizing: border-box; }
+.zm-wgr .zm-swrow { margin-top: 4px; }
+@media (max-width: 600px) {
+	.zm-wgr-qr { width: 200px; height: 200px; }
+	.zm-wgr-peer-btns { width: 100%; }
+	.zm-wgr-peer-btns .cbi-button { flex: 1 1 auto; }
+	.zm-wgr-ep { justify-content: flex-start; }
+}
+
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/style.css'
 
@@ -70659,7 +73940,7 @@ return view.extend({
 			bkCard.innerHTML = '';
 			var d = bkD, items = (d && d.items) || [], on = !d || d.auto !== false, off = bkBusy || !d ? '' : null;
 			bkCard.appendChild(E('h3', {}, 'Резервная копия'));
-			bkCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Сохраняет всё, что настроено через Zapret Manager: компоненты и их пакеты, стратегии, Steer, Forkozz, AmneziaWG, DNS, блокировку рекламы, расписания и настройки самой панели. Натворили дел — нажмите «Восстановить», и всё вернётся как было в момент копии.'));
+			bkCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Сохраняет всё, что настроено через Zapret Manager: компоненты и их пакеты, стратегии, Steer, Forkozz, AmneziaWG, PodKapot, DNS, блокировку рекламы, расписания и настройки самой панели. Натворили дел — нажмите «Восстановить», и всё вернётся как было в момент копии.'));
 			bkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': off, 'click': bkCreate }, bkBusy === 'create' ? 'Сохраняем…' : 'Создать копию'),
 				E('button', { 'class': 'cbi-button', 'disabled': off || (d && !d.b64) ? '' : null, 'click': function() { bkFile.click(); } }, bkBusy === 'upload' ? 'Загружаем…' : 'Загрузить файл копии'),
@@ -73591,7 +76872,8 @@ return view.extend({
 			if (id === 'socks5') return { installed: d.socks5 === 'installed', running: d.socks5_running === true, secret: '', version: d.socks5_version, latest: d.socks5_latest, newer: d.socks5_newer === true,
 				port: d.socks5_port, edit: true, args: d.socks5_args || '', argsDef: (d.args_def || {}).socks5 || '' };
 			return { installed: d.rust === 'installed', running: d.rust_running === true, secret: d.secret_rust, version: d.rust_version, latest: d.rust_latest, newer: d.rust_newer === true,
-				uci: d.rust_uci === true, enabled: d.rust_enabled !== false, port: d.rust_port, host: d.rust_host, key: d.rust_key || '', edit: d.rust_uci !== true, ext: (d.ext || {}).rust || null, args: d.rust_args || '', argsDef: (d.args_def || {}).rust || '', socks: d.rust_socks || null };
+				uci: d.rust_uci === true, enabled: d.rust_enabled !== false, port: d.rust_port, host: d.rust_host, key: d.rust_key || '', edit: d.rust_uci !== true, ext: (d.ext || {}).rust || null, args: d.rust_args || '', argsDef: (d.args_def || {}).rust || '', socks: d.rust_socks || null,
+				vpn: { on: d.rust_vpn === true, mark: d.rust_vpn_mark || '', ok: d.rust_vpn_ok === true } };
 		}
 
 		var editOpen = {}, editDraft = {}, portSeq = 0;
@@ -73935,6 +77217,30 @@ return view.extend({
 				zm.toast(on ? 'Прозрачный режим включён — перехват Telegram с устройств LAN работает' : 'Прозрачный режим выключен', 'info', 8000);
 				zm.tgStatus().then(function(d) { data = d; renderCards(d); renderLinks(d); });
 			}, function() { busyMap.rust = false; renderCards(data); zm.toast('Роутер не ответил', 'error'); });
+		}
+		function vpnApply(st, on) {
+			if (busyMap.rust) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
+			busyMap.rust = true; renderCards(data);
+			zm.tgAction('rust', 'vpn=' + (on ? 'on' : 'off')).then(function(r) {
+				busyMap.rust = false;
+				if (!r || r.error) { renderCards(data); zm.toast((r && r.error) || 'Роутер не ответил', 'error', 12000); return; }
+				zm.toast(on ? 'Исходящие соединения прокси пойдут через VPN Steer' : 'Прокси снова выходит напрямую', 'info', 8000);
+				zm.tgStatus().then(function(d) { data = d; renderCards(d); renderLinks(d); });
+			}, function() { busyMap.rust = false; renderCards(data); zm.toast('Роутер не ответил', 'error'); });
+		}
+		function vpnBlock(v, st) {
+			var vp = st.vpn || {}, on = !!vp.on, busy = !!busyMap.rust, can = !!vp.ok;
+			var hint = !can ? 'Нужен Rust 2.9.0 или новее и включённый VPN в Steer.'
+				: on ? 'Включено: прокси выходит в Telegram через VPN Steer (метка ' + vp.mark + '). Белый IP, порт и ключ остаются прежними.'
+				: 'Направлять исходящие соединения прокси в туннель VPN Steer (метка ' + vp.mark + ') — поможет, если провайдер режет Telegram.';
+			return E('div', { 'class': 'zm-tg-socks-strip' + (on ? ' zm-tg-socks-strip-open' : '') }, [
+				E('div', { 'class': 'zm-tg-socks-line' }, [
+					zm.swRow(on, 'Выход через VPN Steer', hint, function() {
+						if (!can) { zm.toast('Нужен Rust 2.9.0 или новее и включённый VPN в Steer', 'warning'); return; }
+						vpnApply(st, !on);
+					}, busy || (!can && !on))
+				])
+			]);
 		}
 		function txBlock(v, st) {
 			var on = argsHas(st.args, TG_TX_FLAG), busy = !!busyMap.rust, lan = (data && data.lan_dev) || '';
@@ -74341,6 +77647,7 @@ return view.extend({
 					E('div', { 'class': 'zm-actions' }, actions),
 					st.installed && st.edit && editOpen[v.id] ? editPanel(v, st) : E([]),
 					st.installed && v.id === 'rust' && hasArgs(v, st) ? txBlock(v, st) : E([]),
+					st.installed && v.id === 'rust' && !st.uci && st.vpn ? vpnBlock(v, st) : E([]),
 					st.installed && v.id === 'rust' && st.socks ? socksBlock(v, st) : E([]),
 					st.installed && v.kind === 'proto' && st.ext ? extFold(v, st) : E([])
 				]));
@@ -74626,8 +77933,7 @@ function pickFromCfg(c) {
 	toks.forEach(function(t) { present[refNorm(t)] = true; });
 	lists.forEach(function(u) { present[refNorm('l:' + u)] = true; });
 	items.forEach(function(it) {
-		var opt = it.opt || [];
-		if (!it.targets.every(function(t) { return opt.indexOf(t) >= 0 || present[refNorm(t)]; })) return;
+		if (!it.targets.every(function(t) { return present[refNorm(t)]; })) return;
 		sel[it.id] = true;
 		it.targets.forEach(function(t) { covered[refNorm(t)] = true; });
 	});
@@ -79517,6 +82823,7 @@ function btn(text, cls, fn, off) {
 	return E('button', { 'class': 'cbi-button ' + (cls || 'cbi-button-action'), 'disabled': off ? '' : null, 'click': fn }, text);
 }
 function hint(t) { return E('div', { 'class': 'zm-hint' }, t); }
+var PK_NOTE = 'Установка и управление podkop-exp. В веб-интерфейсе — только добавление подписки и управление ею.';
 
 // конфликты с соседними разделами: та же плашка, что и в остальном Zapret Manager
 var BLOCKERS = {
@@ -79601,6 +82908,7 @@ function headCard(st, draw) {
 		? zm.badge(!!st.running, st.running ? 'работает' : 'остановлен', st.running ? '' : 'не запущен')
 		: zm.badge(false, '', 'не установлен');
 	var rows = [
+		hint(PK_NOTE),
 		row('Состояние', badge),
 		row('Автозапуск', st.installed ? (st.enabled ? 'включён' : 'выключен') : '—'),
 		row('Podkop', st.installed ? (shortVer(st.version) || 'установлен') : 'не установлен')
@@ -79720,6 +83028,7 @@ function installCard(st, draw) {
 	}
 	// не установлен: только состояние и кнопка — без строк про пакеты/архитектуру и пояснений
 	var kids = [
+		hint(PK_NOTE),
 		row('Состояние', zm.badge(false, '', 'не установлен')),
 		acts,
 		log
@@ -82622,6 +85931,19 @@ function radioEl(cors) {
 		else if (radio.ncPend) { if (radio.ncPend === RADIO[radio.idx][0]) radioNoCorsAdd(radio.ncPend); radio.ncPend = ''; }
 		radioPaint();
 	});
+	// Edge (и другие Chromium-браузеры) при потоке без Content-Length набирают
+	// стартовый буфер ~1 МБ до первого воспроизведения — это занимает до 45 с.
+	// progress/loadedmetadata подтверждают, что сервер ответил и данные идут:
+	// сбрасываем таймер ошибки, чтобы не убить живое соединение раньше времени.
+	// Реальный обрыв сети поймает событие error ниже.
+	a.addEventListener('progress', function () {
+		if (radio.audio !== a || radio.state !== 'wait') return;
+		clearTimeout(radio.waitT);
+	});
+	a.addEventListener('loadedmetadata', function () {
+		if (radio.audio !== a || radio.state !== 'wait') return;
+		clearTimeout(radio.waitT);
+	});
 	a.addEventListener('waiting', function () {
 		if (radio.audio !== a || radio.state !== 'play') return;
 		radio.state = 'wait';
@@ -82640,7 +85962,7 @@ function radioEl(cors) {
 }
 function radioWaitGuard() {
 	clearTimeout(radio.waitT);
-	radio.waitT = setTimeout(function () { if (radio.state === 'wait') radioFail(); }, 20000);
+	radio.waitT = setTimeout(function () { if (radio.state === 'wait') radioFail(); }, 90000);
 }
 function radioHlsDrop() {
 	if (!radio.hls) return;
