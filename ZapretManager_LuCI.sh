@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.135
+# Version: 5.136
 ZM_VERSION_EOF
 set -e
 
@@ -36335,8 +36335,8 @@ _st_outs_text() {
 	BEGIN { while ((getline l < M) > 0) { split(l, a, "\t"); LB[a[1]] = a[2]; IF[a[1]] = a[4] } close(M) }
 	{
 		out = ""; t = $0
-		while (match(t, /выход (zm_vpn[2-9]?|zm_if[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*|zm_direct)/)) {
-			o = substr(t, RSTART, RLENGTH); sub(/^выход /, "", o); s = secof(o)
+		while (match(t, /(выход|output) (zm_vpn[2-9]?|zm_if[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*|zm_direct)/)) {
+			o = substr(t, RSTART, RLENGTH); sub(/^(выход|output) /, "", o); s = secof(o)
 			if (s != "") lab = (LB[s] != "" ? LB[s] " · " : "") ((o ~ /^zm_if/) ? "туннель" (IF[s] != "" ? " " IF[s] : "") : "VPN")
 			else lab = (o == "zm_direct") ? "Мимо Steer" : "WARP"
 			out = out substr(t, 1, RSTART - 1) lab; t = substr(t, RSTART + RLENGTH)
@@ -39496,7 +39496,8 @@ _st_selfcheck0() {
 		if _st_failopen; then
 			if [ "$(_st_onfail)" = drop ]; then echo "[FAIL] Туннель: ядро steer не может пустить через него трафик — выбранные сервисы остановлены"
 			else echo "[FAIL] Туннель: ядро steer не может пустить через него трафик — сервисы идут напрямую, через провайдера"; fi
-			logread 2>/dev/null | grep -F 'steer[warn]' | tail -n 6 | sed 's/^[^]]*\]: /   /' | _st_outs_text
+			# 2.8.2+: «steer[1234]: WARN failover: output X: …» (syslog от самого ядра), до 2.8.2 — «steer[warn] … выход X …»
+			logread 2>/dev/null | grep -E 'steer\[warn\]|steer\[[0-9]+\]: (WARN|ERROR) ' | tail -n 6 | sed 's/^[^]]*\]: /   /' | _st_outs_text
 			bad=1
 		else
 			echo "[ OK ] Ядро steer снова ведёт трафик в туннель"
