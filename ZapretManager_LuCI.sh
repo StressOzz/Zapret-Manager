@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.139
+# Version: 5.141
 ZM_VERSION_EOF
 set -e
 
@@ -235,6 +235,7 @@ if [ "$1" = zm_watch ]; then
 fi
 
 CONF="/etc/config/zapret"
+Z2_CONF="/etc/config/zapret2"
 ZM_VERSION="@ZM_VERSION@"
 ZM_SCRIPT_URL="https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/ZapretManager_LuCI.sh"
 ZM_STATS_URL="http://89.191.225.101:8787"
@@ -7000,18 +7001,21 @@ ST_MASQUE_ON="$ST_MASQUE_DIR/on"
 # Настройки MASQUE (порт входа, точка входа, SNI рукопожатия, проверка рукопожатия) — отдельно от creds:
 # там ключи и адреса, выданные Cloudflare, и перезапись creds не должна терять выбор пользователя.
 ST_MASQUE_SET="$ST_MASQUE_DIR/settings"
-# Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать»): отдельная cron-строка со своим тегом.
+# Пересоздание ключей MASQUE по расписанию (как кнопка «Пересоздать MASQUE»): отдельная cron-строка со своим тегом.
 ST_MQ_CRON_TAG="# zm-masque"
 ST_MQ_CRON_CMD="/opt/zapret-manager-luci/backend.sh steer_action masque_cron x >/dev/null 2>&1"
 ST_MQ_CRON_KEEP="$ST_MASQUE_DIR/recreate"
-# Сторож MASQUE: раз в 10 минут проверяет связь через туннель и, если её нет, пересоздаёт ключи (как кнопка «Пересоздать»).
+# Сторож MASQUE: раз в 10 минут проверяет связь через туннель и, если её нет, пересоздаёт ключи (как кнопка «Пересоздать MASQUE»).
 ST_MQFIX="$ST_DIR/mqfix"
 ST_MQFIX_STATE="$ST_DIR/mqfix.state"
 ST_MQFIX_LOG="$ST_DIR/mqfix.log"
 ST_MQFIX_TAG="# zm-mqfix"
 ST_MQFIX_CMD="/opt/zapret-manager-luci/backend.sh steer_action mqfix_tick x >/dev/null 2>&1"
 ST_MQFIX_TRIES=3
-ST_MQFIX_ACT=600
+# Пауза между двумя проверками связи через MASQUE (секунд). Обе неудачны — пересоздаём ключи.
+ST_MQFIX_RECHECK="${ST_MQFIX_RECHECK:-15}"
+# Как часто cron будит сторожа. Раньше было раз в 10 минут — пропажу связи ждали долго.
+ST_MQFIX_EVERY="${ST_MQFIX_EVERY:-*/2 * * * *}"
 # Порты, которые Cloudflare слушает для MASQUE. 443 провайдеры режут чаще всего (QUIC), 500/1701/4500 — запасные.
 STL_MASQUE_PORTS="443 500 1701 4500 4443 8443 8095"
 # Устройство туннеля MASQUE создаёт ядро steer, а не netifd: имя = имя выхода (zm_masque).
@@ -7047,6 +7051,17 @@ _stl_ctl() {
 	if [ -S "$STL_SOCK" ]; then _stl_t "$t" steer ctl --socket "$STL_SOCK" "$@"; return $?; fi
 	_stl_t "$t" steer "$@"
 }
+# `steer ctl --socket` отвечает конвертом: {"v":1,"cmd":"…","code":0,"stdout":"<ответ>"}.
+# Достаём сам ответ; отказ (error) — пусто и код 1.
+_stl_ctl_unwrap() {
+	case "$1" in '{"v":'*) ;; *) printf '%s' "$1"; return 0 ;; esac
+	if [ -n "$(printf '%s' "$1" | jsonfilter -e '@.error' 2>/dev/null)" ]; then return 1; fi
+	case "$(printf '%s' "$1" | jsonfilter -e '@.code' 2>/dev/null)" in
+		''|*[!0-9]*) printf '%s' "$1"; return 0 ;;   # не конверт — отдаём как есть
+	esac
+	printf '%s' "$1" | jsonfilter -e '@.stdout' 2>/dev/null
+}
+
 _stl_json_ok() {
 	# Ответ ctl --socket принимаем, только если в нём есть ожидаемые поля.
 	case "$1" in
@@ -7058,6 +7073,7 @@ _stl_json_ok() {
 _stl_ctl_json() {
 	local t="$1" o; shift
 	o="$(_stl_ctl "$t" "$@" 2>/dev/null)"
+	o="$(_stl_ctl_unwrap "$o")"
 	case "$o" in '{'*) _stl_json_ok "$1" "$o" && { printf '%s' "$o"; return 0; } ;; esac
 	o="$(_stl_t "$t" steer "$@" 2>/dev/null)"
 	case "$o" in '{'*) printf '%s' "$o"; return 0 ;; esac
@@ -7068,6 +7084,7 @@ _stl_steer_explain() {
 	local t="$1" o; shift
 	if [ -S "$STL_SOCK" ] && [ "$#" -eq 1 ]; then
 		o="$(_stl_t "$t" steer ctl --socket "$STL_SOCK" explain "$1" 2>&1)"
+		o="$(_stl_ctl_unwrap "$o")"
 		case "$o" in *' -> '*) printf '%s\n' "$o"; return 0 ;; esac
 	fi
 	_stl_t "$t" steer explain "$@"
@@ -7098,6 +7115,7 @@ stl_version() {
 	local o v=""
 	if [ -S "$STL_SOCK" ]; then
 		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
+		o="$(_stl_ctl_unwrap "$o")"
 		case "$o" in '{'*) v="$(printf '%s' "$o" | jsonfilter -e '@.core' 2>/dev/null)" ;; esac
 		[ -n "$v" ] || v="$(printf '%s\n' "$o" | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i ~ /^[vV]?[0-9]+(\.[0-9]+)+/) { print $i; exit } }')"
 		[ -n "$v" ] && { printf '%s\n' "$v"; return 0; }
@@ -7328,6 +7346,45 @@ stl_diag() {
 	d="$(_stl_ctl_json 30 diag | tr '\n' ' ')"
 	case "$d" in '{'*'}'*) printf '%s' "$d" ;; *) echo null ;; esac
 }
+
+# Строки вывода ядра (steer outputs) — в JSON-массив.
+_st_outs_json() {
+	[ -n "$1" ] || return 0
+	printf '%s\n' "$1" | awk 'NF { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s\"%s\"", (k++ ? "," : ""), $0 }'
+}
+# Имена выходов, которые наша спека объявляет: ключи объекта "outputs".
+_st_spec_outs_json() {
+	local f="${1:-$STL_SPEC}"
+	[ -s "$f" ] || return 0
+	awk '
+	{ buf = buf $0 }
+	END {
+		p = index(buf, "\"outputs\":{")
+		if (p == 0) exit
+		i = p + 11; n = length(buf); d = 1
+		while (i <= n && d > 0) {
+			c = substr(buf, i, 1)
+			if (c == "\"") {
+				s = ""; i++
+				while (i <= n) {
+					c = substr(buf, i, 1)
+					if (c == "\\") { s = s substr(buf, i, 2); i += 2; continue }
+					if (c == "\"") break
+					s = s c; i++
+				}
+				i++
+				j = i
+				while (j <= n && (substr(buf, j, 1) == " " || substr(buf, j, 1) == "\t" || substr(buf, j, 1) == "\n")) j++
+				if (d == 1 && substr(buf, j, 1) == ":") { k[++nk] = s }
+				continue
+			}
+			if (c == "{") d++
+			else if (c == "}") d--
+			i++
+		}
+		for (t = 1; t <= nk; t++) { printf "%s\"%s\"", (t > 1 ? "," : ""), k[t] }
+	}' "$f"
+}
 _stl_diag_tsv() {
 	local n i=0
 	n="$(jsonfilter -i "$1" -e '@.checks[*].id' 2>/dev/null | wc -l)"
@@ -7371,6 +7428,7 @@ BEGIN {
 	FS = "\t"; OFS = U
 	while ((getline l < M) > 0) { split(l, a, "\t"); LB[a[1]] = a[2]; ST[a[1]] = a[3]; IF[a[1]] = a[4] }
 	close(M)
+	if (Z != "") { while ((getline l < Z) > 0) { gsub(/^[ \t]+|[ \t]+$/, "", l); if (l != "") ZD[l] = 1 } close(Z) }
 	T = "(zm_vpn[2-9]?|zmv[2-9]?_[A-Za-z0-9]+|zm_warp[0-9]*|zmwarp[0-9]*)"
 }
 {
@@ -7387,6 +7445,11 @@ BEGIN {
 		else if (o == "zm_direct") lab = "Мимо Steer"
 		else if (o ~ /^zm_fo[0-9]+$/) lab = "Запасной путь секций"
 		if (lab != "") {
+			if (rest ~ ("^" T " вне зоны фаервола$")) {
+				d = rest; sub(/ вне зоны фаервола$/, "", d)
+				if (d in ZD) next     # на самом деле в зоне — ядро смотрит только network-списки, это не ошибка
+				if (s != "" && ST[s] != "" && ST[s] != "work") next   # секция не работает — на работу это не влияет
+			}
 			sub("^устройство " T " в зоне, NAT есть$", "туннель подключён, NAT есть", rest)
 			sub("^устройство " T " в зоне$", "туннель подключён", rest)
 			sub("^устройства " T " нет$", "туннель не поднят", rest)
@@ -7443,22 +7506,67 @@ _stl_explain_run() {
 	_stl_steer_explain 30 "$1"
 }
 
+# Члены группы «zm_foN» (подложка секции): первым в списке стоит выход, через который пойдёт трафик,
+# остальные — запасные. Возвращает имя выхода и члены группы через пробел.
+_st_out_alts() {
+	local o="$1" m=""
+	printf '%s' "$o"
+	case "$o" in zm_fo[0-9]*) ;; *) return 0 ;; esac
+	[ -s "$STL_SPEC" ] || return 0
+	m="$(sed -n "s/.*\"$o\":{\"kind\":\"group\"[^}]*\"members\":\[\([^]]*\)\].*/\1/p" "$STL_SPEC" 2>/dev/null | head -n 1 | tr -d '"' | tr ',' ' ')"
+	[ -n "$m" ] && printf ' %s' "$m"
+	return 0
+}
+# Первый член группы — тот, через который ядро ведёт трафик, пока он жив.
+_st_out_primary() {
+	local a m
+	a="$(_st_out_alts "$1")"
+	m="${a#* }"
+	[ -n "$m" ] && [ "$m" != "$a" ] || return 0
+	set -- $m
+	printf '%s' "$1"
+}
+# Вердикт по имени выхода — без привязки к языку и формату текста ядра.
+_stl_out_verdict() {
+	case "$1" in
+		"$STL_WARP_OUT") echo warp ;;
+		"$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) echo masque ;;
+		zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) echo vpn ;;
+		zm_if|zm_if[2-9]) echo iface ;;
+		"$ST_DIRECT_OUT") echo direct ;;
+		*) echo other ;;
+	esac
+}
 stl_explain() {
-	local t line
-	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false
-	t="$(_stl_explain_run "$1")"
-	STL_X_TEXT="$t"
-	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> (output|выход) "' | sed 's/-> выход "/-> output "/; s/-> устройство /-> dev /')"
+	local t raw line _v _g
+	STL_X_VERDICT=unknown; STL_X_OUT=""; STL_X_DEV=""; STL_X_SET=""; STL_X_ADDR=""; STL_X_FAKE=false; STL_X_GRP=""
+	raw="$(_stl_explain_run "$1")"
+	STL_X_TEXT="$raw"
+	# Ядро до 2.8.2 отвечает по-русски («-> выход "X"», «-> устройство X»), новое — по-английски.
+	t="$(printf '%s\n' "$raw" | sed -e 's/-> выход /-> output /g' -e 's/-> вывод /-> output /g' -e 's/-> устройство /-> dev /g' -e 's/-> напрямую/-> direct/g')"
+	line="$(printf '%s\n' "$t" | grep -m1 -E -- '-> output([ "]|$)' | head -n 1)"
 	STL_X_ADDR="$(printf '%s\n' "$t" | head -n1 | sed -n 's/^[^ ]* -> \([0-9a-fA-F.:]*\) (.*/\1/p')"
 	printf '%s\n' "$t" | head -n1 | grep -qE 'fake-IP|подменн' && STL_X_FAKE=true
 	if [ -n "$line" ]; then
 		STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output "\([^"]*\)".*/\1/p')"
-		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)" -> output ".*/\1/p')"
-		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^ ]*\).*/\1/p')"
-		case "$STL_X_OUT" in "$STL_WARP_OUT") STL_X_VERDICT=warp ;; "$STL_MASQUE_OUT"|"$STL_MASQUE_OUT"[~0-9_]*) STL_X_VERDICT=masque ;; zm_vpn|zm_vpn[2-9]|zmv_*|zmv[2-9]_*) STL_X_VERDICT=vpn ;; zm_if|zm_if[2-9]) STL_X_VERDICT=iface ;; "$ST_DIRECT_OUT") STL_X_VERDICT=direct ;;
-			zm_fo[0-9]*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
-			*) STL_X_VERDICT=other ;; esac
-		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> (direct|напрямую)' && STL_X_VERDICT=direct
+		[ -n "$STL_X_OUT" ] || STL_X_OUT="$(printf '%s' "$line" | sed -n 's/.*-> output[[:space:]]\{1,\}\([^"[:space:],;]*\).*/\1/p')"
+		STL_X_SET="$(printf '%s' "$line" | sed -n 's/.*"\([^"]*\)"[[:space:]]*-> output .*/\1/p')"
+		STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev "\([^"]*\)".*/\1/p')"
+		[ -n "$STL_X_DEV" ] || STL_X_DEV="$(printf '%s' "$line" | sed -n 's/.*-> dev \([^"[:space:]]*\).*/\1/p')"
+		_v="$(_stl_out_verdict "$STL_X_OUT")"
+		case "$STL_X_OUT" in zm_fo[0-9]*)
+			# «zm_foN» — подложка секции: трафик идёт через первого члена группы, а не через «zm_foN».
+			_g="$(_st_out_primary "$STL_X_OUT")"
+			if [ -n "$_g" ]; then
+				_v="$(_stl_out_verdict "$_g")"
+				if [ "$_v" != other ]; then STL_X_GRP="$STL_X_OUT"; STL_X_OUT="$_g"; else _v=other; fi
+			fi ;;
+		esac
+		case "$_v" in
+			vpn|warp|masque|iface|direct) STL_X_VERDICT="$_v" ;;
+			*) case "$STL_X_DEV" in zmwarp*) STL_X_VERDICT=warp ;; zm_vpn*|zmv*) STL_X_VERDICT=vpn ;; zm_if*) STL_X_VERDICT=iface ;; '') STL_X_VERDICT=other ;; *) STL_X_VERDICT=iface ;; esac ;;
+		esac
+		[ -z "$STL_X_DEV" ] && printf '%s' "$line" | grep -qE -- '-> direct' && STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -qE 'no channel matches|ни один канал'; then STL_X_VERDICT=direct
 	elif printf '%s' "$t" | grep -q 'резолвер ответил, но адреса не дал'; then STL_X_VERDICT=noaddr
 	elif printf '%s' "$t" | grep -q 'резолвер steer не ответил'; then STL_X_VERDICT=nodns
@@ -9030,7 +9138,7 @@ _st_vpn_devs_all() { local s; _st_sec_with main eval 'echo $STL_VPN_DEVS'; for s
 _st_feats_all() { local s; { _st_sec_with main _st_use_vpn && _st_sec_with main _st_sub_feats; for s in $(_st_secs_vpn); do _st_sec_with "$s" _st_sub_feats; done; } | tr ' ' '\n' | grep . | awk '!x[$0]++' | tr '\n' ' '; }
 
 _st_checkall() {
-	local f b n ex
+	local f b n ex sx sr xk xx
 	mkdir -p "$ST_RUN" 2>/dev/null
 	f="$ST_RUN/chk.$$"
 	: > "$f" 2>/dev/null || { echo '{"error":"на роутере некуда записать проверку"}'; return 1; }
@@ -9075,7 +9183,22 @@ _st_checkall() {
 		vpn)   printf 'net\tok\tГлавный выход — подписка (VPN)\t\t\n' >> "$f" ;;
 		iface) printf 'net\tok\tГлавный выход — туннель-интерфейс\t\t\n' >> "$f" ;;
 		masque) printf 'net\tok\tГлавный выход — MASQUE (WARP через HTTP/3)\t\t\n' >> "$f" ;;
-		*)     printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f" ;;
+		*)
+			# Выхода нет у основной секции, но трафик может идти через выход секции.
+			sx=""; sr=""
+			for xx in $(_st_secs); do _st_sec_live "$xx" && _st_sec_work "$xx" || continue; sx="$xx"; sr="$sr${sr:+ }«$(_st_sec_name "$xx")»"; done
+			if [ -n "$sx" ]; then
+				xk="$(_st_sec_kind "$sx")"
+				case "$xk" in
+					vpn)    xk="подписка (VPN)" ;;
+					iface)  xk="туннель-интерфейс" ;;
+					masque) xk="MASQUE (WARP через HTTP/3)" ;;
+					*)      xk="WARP" ;;
+				esac
+				printf 'net\tok\tВыход выбран в секции %s — %s\t\t\n' "$sr" "$xk" >> "$f"
+			else
+				printf 'net\twarn\tВыход не выбран\tтрафик идёт напрямую\tвыберите выход на вкладке «Подключение»\n' >> "$f"
+			fi ;;
 	esac
 	if pidof dnsmasq >/dev/null 2>&1; then
 		printf 'dns\tok\tDNS-сервер роутера работает\t\t\n' >> "$f"
@@ -9502,6 +9625,22 @@ steer_action() {
 			printf '%s\n' "$w" > "$ST_RUN/dnslog.$$"
 			_st_dnslog_fix "$ST_RUN/dnslog.$$" 2>/dev/null | grep . || printf '%s\n' "$w"
 			rm -f "$ST_RUN/dnslog.$$" ;;
+		outs)
+			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
+			w="$(_stl_t 10 steer outputs 2>/dev/null | tr -d '\r' | grep .)"
+			[ -n "$w" ] || { echo '{"error":"ядро Steer не отдало список выходов — нужна версия 2.1 или новее"}'; return 1; }
+			printf '{"outputs":[%s],"spec":[%s],"devices":[%s]}\n' \
+				"$(_st_outs_json "$w")" "$(_st_spec_outs_json)" \
+				"$(_st_outs_json "$(_stl_t 10 steer outputs --devices 2>/dev/null | tr -d '\r' | grep .)")" ;;
+		stllog)
+			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
+			case "$mode" in
+				''|get) ;;
+				*[!a-z:,]*) echo '{"error":"уровень журнала — error, warn, info или debug"}'; return 1 ;;
+				*) _stl_t 10 steer log-level "$mode" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$mode" >/dev/null 2>&1 ;;
+			esac
+			w="$(_stl_t 10 steer log-level 2>/dev/null | head -n 1)"
+			printf '{"level":"%s"}\n' "$(esc "$w")" ;;
 		mqfix_reset)
 			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
@@ -35977,17 +36116,26 @@ _stl_overs() {
 		case "$a" in main|s[2-9]) ;; *) continue ;; esac
 		case "$b" in
 			warp) t="$STL_WARP_OUT" ;;
-			main) t="$STL_VPN_OUT" ;;
+			main)
+				# «через основную» — это её текущий выход: при MASQUE это zm_masque, а не zm_vpn.
+				t=""
+				case "$(awk -F'\t' '$1 == "main" { print $2; exit }' "$mf")" in
+					masque) t="$STL_MASQUE_OUT" ;;
+					iface) t="zm_if" ;;
+					warp) t="$STL_WARP_OUT" ;;
+					none) t="" ;;
+					*) t="$STL_VPN_OUT" ;;
+				esac ;;
 			s[2-9])
 				t=""
 				sb="$(awk -F'\t' -v s="$b" '$1 == "so" && $2 == s { print $3; exit }' "$mf")"
-				case "$sb" in vpn) t="zm_vpn${b#s}" ;; iface) t="zm_if${b#s}" ;; esac
+				case "$sb" in vpn) t="zm_vpn${b#s}" ;; iface) t="zm_if${b#s}" ;; masque) t="$STL_MASQUE_OUT" ;; warp) t="$STL_WARP_OUT" ;; esac
 				awk -F'\t' -v s="$b" -v id="$a" '$1 == "over" && $2 == s && $3 == id { f = 1 } END { exit !f }' "$mf" && t="" ;;
 			*) t="" ;;
 		esac
 		[ -n "$t" ] && t="$(_stl_over_name "$o" "$t")"
 		printf '%s' "$t" | grep -qE '^[A-Za-z0-9_.-]{1,32}$' || t=""
-		[ "$a" = main ] && [ "$t" = "$STL_VPN_OUT" ] && t=""
+		[ "$a" = main ] && [ "$b" = main ] && t=""
 		if [ -z "$t" ]; then
 			echo "   ! Секция «$(_st_sec_name "$a")»: то, через что она выходит, сейчас не работает — её VPN подключается напрямую" >&2
 			continue
@@ -36177,6 +36325,7 @@ _stl_check() {
 	local r c
 	if stl_running && [ -S "$STL_SOCK" ]; then
 		r="$(_stl_t 150 steer ctl --socket "$STL_SOCK" check 2>/dev/null < "$1")"
+		if [ -n "$(printf '%s' "$r" | jsonfilter -e '@.error' 2>/dev/null)" ]; then r=""; fi
 		c="$(printf '%s' "$r" | jsonfilter -e '@.code' 2>/dev/null)"
 		if [ -z "$c" ]; then
 			r="$(_stl_t 150 steer ctl check 2>/dev/null < "$1")"
@@ -36184,7 +36333,9 @@ _stl_check() {
 		fi
 		case "$c" in
 			0) return 0 ;;
-			[1-9]*) printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null; return 1 ;;
+			[1-9]*) c="$(printf '%s' "$r" | jsonfilter -e '@.stderr' 2>/dev/null)"
+				[ -n "$c" ] || c="$(printf '%s' "$r" | jsonfilter -e '@.stdout' 2>/dev/null)"
+				printf '%s' "$c"; return 1 ;;
 		esac
 	fi
 	_stl_t 150 steer apply --dry-run --spec "$1" 2>&1 >/dev/null
@@ -36335,12 +36486,35 @@ _st_diag_map() {
 	done
 }
 
+# Имена интерфейсов и устройств, которые сейчас в зонах firewall: списки device и network в uci
+# плюс имена из живых правил fw4. Нужно, чтобы не показывать ложное «вне зоны фаервола» от ядра:
+# оно смотрит только network-списки зон, а VPN-туннели лежат в зоне zmvpn списком device.
+_st_fw_zone_devs() {
+	local z v out=""
+	if [ -n "${ZM_FW_ZDEV+x}" ]; then printf '%s\n' "$ZM_FW_ZDEV"; return 0; fi
+	for z in $(uci -q -X show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)=zone\$/\1/p"); do
+		for v in $(uci -q get "firewall.$z.device") $(uci -q get "firewall.$z.network"); do
+			case "$v" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
+			out="$out$v
+"
+		done
+	done
+	if command -v nft >/dev/null 2>&1; then
+		out="$out$(nft list chain inet fw4 input 2>/dev/null | grep -o '"[A-Za-z0-9_.-]*"' | tr -d '"')
+"
+	fi
+	ZM_FW_ZDEV="$out"
+	printf '%s\n' "$ZM_FW_ZDEV"
+	return 0
+}
+
 _st_diag_human() {
-	local m="$ST_RUN/diag.map.$$"
+	local m="$ST_RUN/diag.map.$$" zf="$ST_RUN/diag.zones.$$"
 	mkdir -p "$ST_RUN"
 	_st_diag_map > "$m" 2>/dev/null
-	awk -v M="$m" -v U="$(printf '\037')" "$ZM_ST_DIAG_AWK"
-	rm -f "$m"
+	_st_fw_zone_devs > "$zf" 2>/dev/null
+	awk -v M="$m" -v Z="$zf" -v U="$(printf '\037')" "$ZM_ST_DIAG_AWK"
+	rm -f "$m" "$zf"
 }
 
 _st_outs_text() {
@@ -37413,7 +37587,7 @@ do_steer_masque_set() {
 
 do_steer_masque_autoport() {
 	_st_phase rules
-	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Получить ключи WARP»"; return 1; }
+	_st_masque_on || { echo "ОШИБКА: ключи MASQUE ещё не получены — сначала «Подключить MASQUE»"; return 1; }
 	_st_installed && [ ! -f "$ST_OFF" ] && [ -z "$(_st_blocker)" ] || { echo "ОШИБКА: Steer не запущен — подбирать порт нечего"; return 1; }
 	_st_masque_in_spec || { echo "ОШИБКА: MASQUE сейчас не выбран выходом — включите MASQUE и повторите"; return 1; }
 	_st_masque_autoport_run
@@ -38971,7 +39145,8 @@ _st_cron_set() {
 }
 
 # ---- пересоздание ключей MASQUE по расписанию ----
-# Значение настройки: every:N (1..24 ч), everym:N (10..59 мин). Дублируется в $ST_MQ_CRON_KEEP,
+# Значение настройки: every:N (1..24 ч), everym:N (10..59 мин), daily:Ч:ММ (время суток).
+# Дублируется в $ST_MQ_CRON_KEEP,
 # чтобы расписание можно было восстановить, если cron-строку затёрли (sync).
 _st_mq_cron_get() {
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null || return 0
@@ -38979,20 +39154,33 @@ _st_mq_cron_get() {
 }
 
 _st_mq_cron_set() {
-	local mode="${1%%:*}" value="${1#*:}" spec keep="$1"
+	local mode="${1%%:*}" value="${1#*:}" spec keep="$1" h m
+	local errh='{"error":"введите интервал от 1 до 24 часов"}'
+	local errm='{"error":"введите интервал от 10 до 59 минут"}'
+	local errt='{"error":"введите время от 00:00 до 23:59"}'
 	case "$mode" in
 		off) spec="" ;;
 		every)
-			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1 ;; esac
+			case "$value" in ''|*[!0-9]*|???*) echo "$errh"; return 1 ;; esac
 			value="${value#0}"
-			[ "${value:-0}" -ge 1 ] && [ "$value" -le 24 ] || { echo '{"error":"введите интервал от 1 до 24 часов"}'; return 1; }
+			[ "${value:-0}" -ge 1 ] && [ "$value" -le 24 ] || { echo "$errh"; return 1; }
 			if [ "$value" = 24 ]; then spec="0 0 * * *"; else spec="0 */$value * * *"; fi
 			keep="every:$value" ;;
 		everym)
-			case "$value" in ''|*[!0-9]*|???*) echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1 ;; esac
-			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo '{"error":"введите интервал от 10 до 59 минут"}'; return 1; }
+			case "$value" in ''|*[!0-9]*|???*) echo "$errm"; return 1 ;; esac
+			[ "$value" -ge 10 ] && [ "$value" -le 59 ] || { echo "$errm"; return 1; }
 			spec="*/$value * * * *"
 			keep="everym:$value" ;;
+		daily)
+			h="${value%%:*}"; m=0
+			case "$value" in *:*) m="${value#*:}" ;; esac
+			case "$h" in ''|*[!0-9]*|???*) echo "$errt"; return 1 ;; esac
+			case "$m" in ''|*[!0-9]*|???*) echo "$errt"; return 1 ;; esac
+			case "$h" in 0?) h="${h#0}" ;; esac
+			case "$m" in 0?) m="${m#0}" ;; esac
+			[ "$h" -le 23 ] && [ "$m" -le 59 ] || { echo "$errt"; return 1; }
+			spec="$m $h * * *"
+			if [ "$m" = 0 ]; then keep="daily:$h"; elif [ "$m" -lt 10 ]; then keep="daily:$h:0$m"; else keep="daily:$h:$m"; fi ;;
 		*) echo '{"error":"неизвестный режим"}'; return 1 ;;
 	esac
 	mkdir -p "$ST_MASQUE_DIR" "$(dirname "$CRON_FILE")" 2>/dev/null
@@ -39026,7 +39214,8 @@ _st_mq_cron_tick() {   # cron: пересоздать ключи, если MASQU
 	[ -z "$(_st_blocker)" ] || return 0
 	_st_running && return 0
 	logger -t zm-masque "плановое пересоздание ключей MASQUE" 2>/dev/null
-	job_start steer do_steer_masque_register ""
+	# keep: пересоздание ключей не меняет выбранный выход (без keep он писал masque в exit)
+	job_start steer do_steer_masque_register keep
 }
 
 # ---- сторож MASQUE: связь пропала — пересоздать ключи ----
@@ -39057,7 +39246,7 @@ _st_mqfix_alive() {
 
 _st_mqfix_cron() {
 	local want=""
-	_st_mqfix_on && want="*/10 * * * * $ST_MQFIX_CMD $ST_MQFIX_TAG"
+	_st_mqfix_on && want="$ST_MQFIX_EVERY $ST_MQFIX_CMD $ST_MQFIX_TAG"
 	if [ -n "$want" ]; then
 		grep -qxF "$want" "$CRON_FILE" 2>/dev/null && return 0
 	else
@@ -39074,7 +39263,8 @@ _st_mqfix_cron() {
 
 _st_mqfix_refresh() {
 	_st_mqfix_on || return 0
-	grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && return 0
+	# сверяем строку целиком: если интервал поменялся (было */10, стало */2), перепишем
+	grep -qxF "$ST_MQFIX_EVERY $ST_MQFIX_CMD $ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && return 0
 	_st_mqfix_cron
 	return 0
 }
@@ -39091,65 +39281,78 @@ _st_mqfix_set() {
 	printf '{"ok":true}\n'
 }
 
-_st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
-	local now since tries last
-	_st_mqfix_on || return 0
-	_st_installed || return 0
-	[ -f "$ST_OFF" ] && return 0
-	[ -n "$(_st_blocker)" ] && return 0
+# Сторожу можно работать: включён, steer стоит, не выключен, MASQUE — выход, ничего не идёт.
+# Если MASQUE перестал быть выходом — старое «связи нет» больше не в счёт.
+_st_mqfix_ready() {
+	_st_mqfix_on || return 1
+	_st_installed || return 1
+	[ -f "$ST_OFF" ] && return 1
+	[ -n "$(_st_blocker)" ] && return 1
 	if ! _st_masque_on || ! _st_masque_in_spec || [ "$(_st_exit)" != masque ]; then
-		rm -f "$ST_MQFIX_STATE"     # MASQUE не выход — старое «связи нет» больше не в счёт
-		return 0
+		rm -f "$ST_MQFIX_STATE"
+		return 1
 	fi
-	_st_running && return 0
+	_st_running && return 1
+	return 0
+}
+
+_st_mqfix_tick() {   # cron: связь через MASQUE пропала — пересоздать ключи
+	local now since tries recheck="${ST_MQFIX_RECHECK:-15}"
+	_st_mqfix_ready || return 0
 	now="$(date +%s)"
 	mkdir -p "$ST_RUN"; echo "$now" > "$ST_RUN/mqfix.last"
 	if _st_mqfix_alive; then
 		[ -s "$ST_MQFIX_STATE" ] && { rm -f "$ST_MQFIX_STATE"; _st_mqfix_say "MASQUE снова работает"; }
 		return 0
 	fi
-	since=""; tries=""; last=""
-	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; last="$(_st_mqfix_get 3)"; }
-	if [ -z "$since" ]; then
-		_st_mqfix_put "$now" 0 0
-		_st_mqfix_say "связи через MASQUE нет — проверяем ещё раз"
+	since=""; tries=0
+	[ -s "$ST_MQFIX_STATE" ] && { since="$(_st_mqfix_get 1)"; tries="$(_st_mqfix_get 2)"; }
+	case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+	[ "$tries" -ge "$ST_MQFIX_TRIES" ] && return 0     # попытки кончились — ждём «Попробовать снова»
+	# Одна неудача бывает случайной (узел моргнул, пакет потерялся): ждём recheck секунд
+	# и проверяем ещё раз. Две неудачи подряд — пересоздаём ключи сразу.
+	[ -n "$since" ] || _st_mqfix_say "связи через MASQUE нет — проверяем ещё раз через $recheck с"
+	sleep "$recheck"
+	_st_mqfix_ready || return 0
+	if _st_mqfix_alive; then
+		_st_mqfix_say "связи через MASQUE нет — но через $recheck с связь вернулась, ключи не трогаем"
 		return 0
 	fi
-	[ "${tries:-0}" -ge "$ST_MQFIX_TRIES" ] && return 0
-	[ $((now - since)) -ge "$ST_MQFIX_ACT" ] || return 0
-	[ $((now - ${last:-0})) -ge "$ST_MQFIX_ACT" ] || return 0
+	[ -n "$since" ] || since="$now"
 	if ! _st_wfix_net_ok; then
+		_st_mqfix_put "$since" "$tries" 0
 		[ -f "$ST_RUN/mqfix.nonet" ] || { touch "$ST_RUN/mqfix.nonet"; _st_mqfix_say "нет интернета — пересоздание отложено"; }
 		return 0
 	fi
 	rm -f "$ST_RUN/mqfix.nonet"
-	_st_mqfix_put "$since" $(( ${tries:-0} + 1 )) "$now"
+	_st_mqfix_put "$since" $((tries + 1)) "$now"
 	job_start steer do_steer_mqfix "$since" >/dev/null
 }
 
-do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать»
-	local since="$1" mins tries
+do_steer_mqfix() {   # сторож: пересоздать ключи MASQUE, как кнопкой «Пересоздать MASQUE»
+	local since="$1" mins tries durtxt
 	_st_masque_on || return 0
 	_st_masque_in_spec || return 0
 	[ "$(_st_exit)" = masque ] || return 0
 	[ -f "$ST_OFF" ] && return 0
 	[ -n "$(_st_blocker)" ] && return 0
 	mins=$(( ($(date +%s) - ${since:-$(date +%s)}) / 60 ))
+	[ "$mins" -ge 1 ] && durtxt="$mins мин" || durtxt="меньше минуты"
 	tries="$(_st_mqfix_get 2)"
 	_st_phase rules
 	rm -f "$ST_STOP_FLAG"
 	mkdir -p "$ST_RUN"; echo 1 > "$ST_RUN/mqfix.busy"
-	_rb_say "Сторож MASQUE: связи нет $mins мин — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
-	if do_steer_masque_register ""; then
+	_rb_say "Сторож MASQUE: связи нет ($durtxt) — пересоздаём ключи (попытка ${tries:-1} из $ST_MQFIX_TRIES)"
+	if do_steer_masque_register keep; then
 		rm -f "$ST_RUN/mqfix.busy"
 		_st_masque_wait_up 14 >/dev/null 2>&1
 		if _st_mqfix_alive; then
 			rm -f "$ST_MQFIX_STATE"
-			_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, связь есть"
+			_st_mqfix_say "MASQUE не работал $durtxt — ключи пересозданы, связь есть"
 			_rb_say "Готово"
 			return 0
 		fi
-		_st_mqfix_say "MASQUE не работал $mins мин — ключи пересозданы, но связи всё ещё нет (попытка $tries из $ST_MQFIX_TRIES)"
+		_st_mqfix_say "MASQUE не работал $durtxt — ключи пересозданы, но связи всё ещё нет (попытка $tries из $ST_MQFIX_TRIES)"
 		return 1
 	fi
 	rm -f "$ST_RUN/mqfix.busy"
@@ -42873,6 +43076,30 @@ _st_sec_out() {
 	esac
 }
 
+# Имя выхода основной секции (для сверки с тем, что назвало ядро).
+_st_main_out() {
+	case "$(_st_exit)" in
+		vpn) echo "$STL_VPN_OUT" ;;
+		masque) echo "$STL_MASQUE_OUT" ;;
+		iface) echo zm_if ;;
+		warp) echo "$STL_WARP_OUT" ;;
+	esac
+}
+# Секция, чей выход совпадает с названным ядром. У секций MASQUE и WARP выход
+# общий с основной (zm_masque / zm_warp), поэтому по имени выхода секцию видно
+# только тогда, когда она одна и основная в этот выход не выходит.
+_st_sec_by_out() {
+	local s n=0 r=""
+	[ -n "$1" ] || return 0
+	for s in $(_st_secs); do
+		[ "$(_st_sec_out "$s")" = "$1" ] || continue
+		r="$s"; n=$((n + 1))
+	done
+	[ "$n" = 1 ] || return 0
+	[ "$(_st_main_out)" = "$1" ] && return 0
+	printf '%s' "$r"
+}
+
 _zm_tun_json() {
 	local i="$1" k d up=false alive=false age="" ep="" warp=false route=false p port
 	k="$(_zm_tun_kind "$i")" || k=""
@@ -43652,6 +43879,43 @@ do_steer_lanset() {
 
 # Секция из результата _st_where: id секции первого действующего («on») списка.
 _st_where_wsec() { printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); exit } }'; }
+# Секция, если среди действующих («on») строк _st_where все строки из одной секции и она не основная.
+_st_where_wsec_uniq() {
+	printf '%s' "$1" | tr '}' '\n' | awk -F'"' '/"state":"on"/ { for (i = 1; i <= NF; i++) if ($i == "wsec") { print $(i + 2); break } }' \
+		| awk '!x[$0]++' | awk '{ n++; v = $0 } END { if (n == 1 && v != "") printf "%s", v }'
+}
+
+# Секция по строке _st_where. Строки идут в порядке модели, а это тот же порядок, в котором ядро
+# проверяет правила, поэтому берём первую подходящую, а не «единственную».
+# $1 — JSON из _st_where, $2 — выход, который назвало ядро (может быть пустым).
+# Без выхода — первая действующая («on») строка, у которой есть своя секция (основная не в счёт).
+# С выходом — первая строка, чей выход совпадает с названным ядром (или с членом его группы): так
+# общий «zm_masque» основной секции не путается с секцией-MASQUE, а секция-VPN не приписывается MASQUE.
+# Печатает id секции; пусто — подходящей нет (трафик ведёт основная секция).
+_st_where_sec() {
+	local rows sec id alts="" so out="${2:-}"
+	rows="$(printf '%s' "${1:-}" | tr '}' '\n' | awk -F'"' '/"state":"on"/ {
+		id = ""; w = ""
+		for (i = 1; i <= NF; i++) { if ($i == "id" && id == "") id = $(i + 2); if ($i == "wsec") w = $(i + 2) }
+		printf "%s\t%s\n", w, id
+	}')"
+	[ -n "$rows" ] || return 0
+	[ -n "$out" ] && alts="$(_st_out_alts "$out")"
+	while IFS="$(printf '\t')" read -r sec id; do
+		[ -n "$sec" ] || sec=main
+		if [ -n "$alts" ]; then
+			case "$sec" in main) so="$(_st_main_out)" ;; *) _st_sec_ok "$sec" || continue; so="$(_st_sec_out "$sec")" ;; esac
+			case " $alts " in *" $so "*) printf '%s' "$sec"; return 0 ;; esac
+		else
+			case "$sec" in main) continue ;; esac
+			_st_sec_ok "$sec" || continue
+			printf '%s' "$sec"; return 0
+		fi
+	done <<ZM_ROWS
+$rows
+ZM_ROWS
+	return 0
+}
 
 _st_where() {
 	local host="$1" ip="$2" man="$ST_RUN/where.$$" res="$ST_RUN/where.$$.r" on id name f3 f4 f5 f6 f7 f8 rest x f n=0 st path ent sep="" lab
@@ -43903,15 +44167,46 @@ steer_explain() {
 		done
 		[ -n "$probe" ] || stl_explain "$q"
 	fi
-	local xs=""
-	case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)" ;; esac
-	[ -z "$xs" ] && case "$STL_X_SET" in s[2-9]_*) xs="${STL_X_SET%%_*}" ;; esac
-	_st_sec_ok "$xs" || xs=""
+	local xs="" xsrc=""
+	# 1. Ядро назвало набор, по которому повело трафик: у секций он с id вида «s2_geoblock» — секция в имени.
+	#    Ядро 2.8.2 зовёт наборы по выходу: «zm_vpn2_dom_c0r», «zmv2_vless_dom_c0» — секция тоже в имени.
+	[ -n "$STL_X_SET" ] && case "$STL_X_SET" in
+		s[2-9]_*) xs="${STL_X_SET%%_*}"; xsrc=set ;;
+		zm_vpn[2-9]*|zm_if[2-9]*|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_SET" | tr -cd '0-9' | cut -c1)"; xsrc=set ;;
+	esac
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# 2. Выход, который бывает только у секции (zm_vpn2, zm_if2, zmv2_*).
+	[ -n "$xs" ] || case "$STL_X_OUT" in zm_vpn[2-9]|zm_if[2-9]|zmv[2-9]_*) xs="s$(printf '%s' "$STL_X_OUT" | tr -cd '0-9' | cut -c1)"; xsrc=out ;; esac
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# 3. Общий выход (zm_masque / zm_warp) — только если он ровно у одной секции и не у основной.
+	[ -n "$xs" ] || { xs="$(_st_sec_by_out "$STL_X_OUT")"; [ -n "$xs" ] && xsrc=out; }
+	_st_sec_ok "$xs" || { xs=""; xsrc=""; }
+	# Секция известна по набору из ответа ядра — это её правило, значит и выход её. Ядро могло назвать
+	# общий выход (MASQUE/WARP) или группу с подложкой, и карточка показывала чужой выход.
+	if [ "$xsrc" = set ]; then
+		case "$STL_X_VERDICT" in
+			vpn|warp|masque|iface|other)
+				STL_X_OUT="$(_st_sec_out "$xs")"; STL_X_DEV=""
+				case "$(_st_sec_kind "$xs")" in
+					vpn) STL_X_VERDICT=vpn ;;
+					iface) STL_X_VERDICT=iface; STL_X_DEV="$(_st_sec_iface "$xs")" ;;
+					masque) STL_X_VERDICT=masque ;;
+					*) STL_X_VERDICT=warp ;;
+				esac ;;
+		esac
+	fi
 	node="$(_st_sec_with "${xs:-main}" _st_x_node)"
 	fd="$(printf '%s\n' "$STL_X_TEXT" | sed -n 's/^[[:space:]]*поддельный адрес имени \([^ ]*\).*/\1/p' | head -n1)"
 	[ -z "$host" ] && [ -n "$fd" ] && host="$fd" && ip=""
 	[ -z "$ip" ] && [ "$STL_X_FAKE" != true ] && printf '%s' "$STL_X_ADDR" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' && ip="$STL_X_ADDR"
 	where="$(_st_where "$host" "$ip")"
+	# Секцию по выходу не видно (он общий у основной и у секции) — смотрим, чей список сработал:
+	# берём первую строку модели, чей выход совпадает с тем, что назвало ядро.
+	if [ -z "$xs" ] && [ -n "$STL_X_OUT" ]; then
+		wsec="$(_st_where_sec "$where" "$STL_X_OUT")"
+		_st_sec_ok "$wsec" || wsec=""
+		if [ -n "$wsec" ]; then xs="$wsec"; node="$(_st_sec_with "$wsec" _st_x_node)"; fi
+	fi
 	[ "$STL_X_VERDICT" = direct ] && [ "$STL_X_OUT" = "$ST_DIRECT_OUT" ] && case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; esac
 	# Ядро не назвало выход (оборвалось по таймауту, не нашло набор, не ответило) — решаем по своим
 	# же правилам: действующий список -> текущий выход, исключение -> мимо, ни одного правила -> напрямую.
@@ -43921,7 +44216,7 @@ steer_explain() {
 			*'"state":"on"'*)
 				# Список сработал в конкретной секции — выход берём у неё. Раньше здесь всегда
 				# брался выход основной секции, и при двух секциях карточка показывала чужой выход.
-				wsec="$(_st_where_wsec "$where")"
+				wsec="$(_st_where_sec "$where")"
 				_st_sec_ok "$wsec" || wsec=""
 				fb=true
 				if [ -n "$wsec" ]; then
@@ -43947,7 +44242,7 @@ steer_explain() {
 	elif [ "$smode" = all ]; then
 		case "$where" in *'"state":"x"'*) STL_X_VERDICT=exclude ;; *)
 			if [ -n "$ip" ] && _st_lan_ip "$ip"; then STL_X_VERDICT=devlan
-			elif [ -n "$ssec" ]; then
+			elif [ -n "$ssec" ] && [ "$ssec" != main ]; then
 				xs="$ssec"; STL_X_DEV=""; STL_X_OUT="$(_st_sec_out "$ssec")"
 				case "$(_st_sec_kind "$ssec")" in
 					vpn) STL_X_VERDICT=vpn; node="$(_st_sec_with "$ssec" _st_x_node)" ;;
@@ -59385,7 +59680,7 @@ return view.extend({
 		data = data || {};
 		var wrap = E('div', { 'class': 'zm-wrap' });
 		var hostsWarn = zm.hostsWarn('Steer');
-		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false;
+		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false, logLevel = null, logBusy = false;
 		var warpPick = null, ownTa = null, ownOpen = false, ownLoaded = false;
 		var extPick = null, awgData = null, awgAt = 0, awgBusy = false;
 		function awgLoad(force) {
@@ -61196,12 +61491,15 @@ return view.extend({
 			if (!data.installed || data.blocker) return;
 			checkCard.appendChild(E('h3', {}, 'Проверка'));
 			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Одна кнопка проверяет всё сразу: ядро и службу, подключение, правила и DNS.'));
+			loadLogLevel();
 			var busyAll = diagBusy || chkBusy;
 			checkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-action zm-chk-run', 'disabled': busyAll || busy ? '' : null, 'click': function() { runDiag(false); } },
 					busyAll ? 'Проверяем…' : 'Проверить всё'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'conns' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('conns'); } }, 'Соединения'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'dnslog' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('dnslog'); } }, 'Недавние сайты'),
+				E('button', { 'class': 'cbi-button' + (viewKind === 'outs' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('outs'); } }, 'Выходы ядра'),
+				E('button', { 'class': 'cbi-button' + (logLevel === 'debug' ? ' cbi-button-action' : ''), 'disabled': busy ? '' : null, 'click': function() { setLogLevel(logLevel === 'debug' ? 'info' : 'debug'); } }, logLevel === 'debug' ? 'Журнал: подробный' : 'Журнал: обычный'),
 				viewKind ? E('button', { 'class': 'cbi-button', 'click': function() { viewKind = null; viewRes = null; renderCheck(); } }, 'Скрыть') : ''
 			]));
 			if (busyAll) {
@@ -61247,13 +61545,25 @@ return view.extend({
 				checkCard.appendChild(sec);
 			});
 			if (!viewKind) return;
-			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, viewKind === 'conns'
+			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, viewKind === 'outs'
+				? 'Выходы, которые ядро Steer применило (steer outputs). Зелёные — есть и у нас в спеке, красные — спека их просит, а ядро не видит.'
+				: viewKind === 'conns'
 				? 'Что прямо сейчас идёт через туннель: устройство, адрес назначения и выход. Список берётся из памяти роутера в момент нажатия, никуда не сохраняется и не отправляется.'
 				: 'Какие сайты недавно запрашивались и попали ли они в туннель. Журнал живёт только в памяти Steer, на диск не пишется, никуда не отправляется и обнуляется при перезапуске; кто именно спрашивал, в нём нет.'));
 			if (viewBusy || !viewRes) { checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Загружаем…')); return; }
 			if (viewRes.error) { checkCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, viewRes.error)); return; }
 			var lines = [], total = 0, LIMIT = 200;
-			if (viewKind === 'conns') {
+			if (viewKind === 'outs') {
+				var so = viewRes.outputs || [], sp = viewRes.spec || [], sd = viewRes.devices || [];
+				total = so.length;
+				so.slice(0, LIMIT).forEach(function(nm) {
+					var notours = sp.length && sp.indexOf(nm) < 0;
+					lines.push([ badge(notours ? 'zm-warn' : 'zm-ok', outName(nm) || nm), String(nm) + (notours ? ' · в нашей спеке его нет' : '') ]);
+				});
+				sp.forEach(function(nm) { if (so.indexOf(nm) < 0) lines.push([ badge('zm-bad', 'нет в ядре'), String(nm) ]); });
+				if (!total) checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ядро не перечислило ни одного выхода — проверьте, что спека применена.'));
+				else checkCard.appendChild(row('Выходов в ядре', E('span', {}, String(total) + (sp.length ? ' · в спеке ' + sp.length : '') + (sd.length ? ' · устройств ' + sd.length : ''))));
+			} else if (viewKind === 'conns') {
 				var agg = {}, keys = [];
 				(viewRes.conns || []).forEach(function(c) {
 					var k = [ c.src, c.dst, c.dport || '', c.proto, c.out || '' ].join('|');
@@ -61289,6 +61599,25 @@ return view.extend({
 			}
 		}
 
+		function loadLogLevel() {
+			if (logBusy || logLevel !== null) return;
+			logBusy = true;
+			zm.steerAction('stllog', 'get').then(function(r) {
+				logBusy = false;
+				if (r && r.level != null && String(r.level) !== '') { logLevel = String(r.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase(); renderCheck(); }
+			}).catch(function() { logBusy = false; });
+		}
+		function setLogLevel(v) {
+			if (busy) return;
+			busy = true;
+			zm.steerAction('stllog', v).then(function(res) {
+				busy = false;
+				if (res && res.error) { zm.toast(res.error, 'warning'); renderCheck(); return; }
+				logLevel = (res && res.level) ? String(res.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase() : v;
+				zm.toast(logLevel === 'debug' ? 'Журнал Steer подробный — смотрите logread -e steer' : 'Журнал Steer обычный', 'info');
+				renderCheck();
+			}).catch(function() { busy = false; zm.toast('Роутер не ответил', 'error'); renderCheck(); });
+		}
 		function loadView(kind) {
 			if (viewBusy) return;
 			viewKind = kind; viewRes = null; viewBusy = true;
@@ -62411,10 +62740,16 @@ return view.extend({
 			var wh = (r.where || []).map(function(x) { var y = {}; for (var k in x) y[k] = x[k]; return y; });
 			var winState = r.verdict === 'exclude' ? 'x' : (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface' || r.verdict === 'other') ? 'on' : '';
 			var secLn = hasSecs() && (r.verdict === 'warp' || r.verdict === 'masque' || r.verdict === 'vpn' || r.verdict === 'iface') ? [ 'Секция', E('b', {}, r.sec_name || secName('main')) ] : null;
-			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState) { wh[wi].win = true; break; }
+			var winSec = r.sec || 'main';
+			for (var wi = 0; winState && wi < wh.length; wi++) if (wh[wi].state === winState && (wh[wi].wsec || 'main') === winSec) { wh[wi].win = true; break; }
+			if (winState && !wh.some(function(x) { return x.win; })) {
+				var anyWsec = wh.some(function(x) { return !!x.wsec; });
+				if (!anyWsec) for (var wj = 0; wj < wh.length; wj++) if (wh[wj].state === winState) { wh[wj].win = true; break; }
+			}
 			var whl = zm.routeWhere(wh, r.verdict === 'devbyp' ? { tags: { x: 'исключение', on: 'для других устройств', off: 'сервис не выбран' } } : null);
 			if (whl) lines.push([ 'Списки', whl ]);
 			else if (r.channel && !/^(zm_|s[2-9]_)/.test(r.channel)) lines.push([ 'Правило', r.channel ]);
+			else if (r.channel) lines.push([ 'Набор', r.channel ]);
 			var offSvc = wh.filter(function(x) { return x.state === 'off'; }).map(function(x) { return x.name; }).filter(function(n, i, a) { return n && a.indexOf(n) === i; });
 			var onSvc = wh.filter(function(x) { return x.state === 'on'; }).length > 0;
 			if (r.verdict === 'off') return { tone: 'off', cls: 'zm-off', label: 'Steer выключен', title: 'запрос пойдёт напрямую', lines: lines, note: 'Запустите Steer, чтобы сервисы шли через WARP или VPN.' };
@@ -62953,7 +63288,7 @@ return view.extend({
 					if (!mq.have) mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
 						act('masque_register', '', 'Получаем ключи WARP (MASQUE)');
-					} }, 'Получить ключи WARP');
+					} }, 'Подключить MASQUE');
 					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
 						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
@@ -62961,8 +63296,8 @@ return view.extend({
 					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 						mqBtn,
 						mq.have ? E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', '', 'Получаем новые ключи WARP (MASQUE)'); });
-						} }, 'Пересоздать') : E([]),
+							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
+						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
@@ -63073,13 +63408,18 @@ return view.extend({
 				act('masque_autoport', '', 'Подбираем порт MASQUE — перебираем порты Cloudflare');
 			} }, 'Подобрать порт');
 			mqCard.appendChild(E('div', { 'class': 'zm-actions' }, [ saveBtn, pickBtn ]));
-			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать»
-			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10);
+			// Пересоздание ключей по расписанию — то же, что кнопка «Пересоздать MASQUE»
+			var rv = String(mq.recreate || ''), rp = rv.split(':'), rm = rp[0], rn = parseInt(rp[1], 10), rmn = parseInt(rp[2] || '0', 10);
 			var rId = 'off';
-			if ((rm === 'every' || rm === 'everym') && !isNaN(rn))
-				rId = (rm === 'every' && (rn === 1 || rn === 3 || rn === 6 || rn === 12 || rn === 24)) ? 'every' + rn : 'custom';
-			var RUNIT = { h: { min: 1, max: 23, word: [ 'час', 'часа', 'часов' ], range: 'от 1 до 23 часов' }, m: { min: 10, max: 59, word: [ 'минуту', 'минуты', 'минут' ], range: 'от 10 до 59 минут' } };
-			var rUnit = rm === 'everym' ? 'm' : 'h';
+			if (rm === 'every' && (rn === 1 || rn === 3 || rn === 6 || rn === 12 || rn === 24)) rId = 'every' + rn;
+			else if (rm === 'every' || rm === 'everym' || rm === 'daily') rId = 'custom';
+			function rTwo(n) { return (n < 10 ? '0' : '') + n; }
+			var rH = (rm === 'daily' && !isNaN(rn)) ? rn : 3, rM = (rm === 'daily' && !isNaN(rmn)) ? rmn : 0;
+			if (rH < 0 || rH > 23) rH = 3;
+			if (rM < 0 || rM > 59) rM = 0;
+			var rCurTxt = rm === 'every' && !isNaN(rn) ? 'Сейчас — каждые ' + rn + ' ч'
+				: rm === 'everym' && !isNaN(rn) ? 'Сейчас — каждые ' + rn + ' мин'
+				: rm === 'daily' ? 'Сейчас — раз в сутки' : 'Сейчас пересоздание по расписанию выключено';
 			function rDo(v) {
 				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 				zm.steerAction('masque_recreate', v).then(function(res) {
@@ -63088,43 +63428,36 @@ return view.extend({
 					refresh();
 				}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 			}
-			var rNum = E('input', { 'type': 'number', 'class': 'cbi-input-text zm-auto-num', 'step': '1', 'inputmode': 'numeric', 'aria-label': 'Интервал пересоздания MASQUE',
-				'value': rId === 'custom' && !isNaN(rn) ? String(rn) : '6' });
-			var rSeg = E('div', { 'class': 'zm-seg zm-unit-seg', 'role': 'radiogroup', 'aria-label': 'Единицы интервала' });
+			var rTime = E('input', { 'type': 'time', 'lang': 'ru', 'class': 'cbi-input-text zm-ab-time', 'value': rTwo(rH) + ':' + rTwo(rM), 'aria-label': 'Время пересоздания MASQUE' });
 			var rHint = E('p', { 'class': 'zm-hint zm-unit-hint' });
-			var rWord = E('span', { 'class': 'zm-label' }, 'Каждые');
-			function rWordOf(n, u) { var w = RUNIT[u].word, a = n % 10, b = n % 100; return a === 1 && b !== 11 ? w[0] : a >= 2 && a <= 4 && (b < 12 || b > 14) ? w[1] : w[2]; }
+			var rWord = E('span', { 'class': 'zm-label' }, 'Во сколько');
+			var rTile = null;
+			function rNow() {
+				var m = /^(\d{1,2}):(\d{1,2})/.exec(rTime.value || '');
+				if (!m) return '';
+				var h = +m[1], mi = +m[2];
+				if (h > 23 || mi > 59) return '';
+				return rTwo(h) + ':' + rTwo(mi);
+			}
 			function rSync() {
-				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
-				rNum.min = String(U.min); rNum.max = String(U.max);
-				rWord.textContent = !isNaN(n) && n % 10 === 1 && n % 100 !== 11 ? (rUnit === 'm' ? 'Каждую' : 'Каждый') : 'Каждые';
-				Array.prototype.forEach.call(rSeg.children, function(c) {
-					var on = c.getAttribute('data-u') === rUnit;
-					c.classList.toggle('zm-active', on);
-					c.setAttribute('aria-checked', on ? 'true' : 'false');
-					c.textContent = rWordOf(isNaN(n) ? 5 : n, c.getAttribute('data-u'));
-				});
-				var bad = isNaN(n) || n < U.min || n > U.max;
-				rHint.textContent = (bad ? 'Можно ' : 'Допустимо ') + U.range + (rUnit === 'h' ? ' — нужно чаще, выберите «минут»' : ' — нужно реже, выберите «часов»') + '.';
-				rHint.classList.toggle('zm-ab-warn', bad);
+				var t = rNow();
+				if (!t) rHint.textContent = 'Введите время от 00:00 до 23:59.';
+				else if (rm === 'daily') rHint.textContent = 'Ключи пересоздаются раз в сутки — в ' + t + '.';
+				else rHint.textContent = rCurTxt + '. После сохранения — раз в сутки, в ' + t + '.';
+				rHint.classList.toggle('zm-ab-warn', !t);
+				if (rTile) rTile.textContent = rm === 'daily' && t ? 'В ' + t : 'Свой интервал';
 			}
-			[ 'h', 'm' ].forEach(function(u) {
-				rSeg.appendChild(E('div', { 'class': 'zm-seg-item', 'role': 'radio', 'tabindex': '0', 'data-u': u,
-					'click': function() { rUnit = u; rSync(); rNum.focus(); },
-					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); rUnit = u; rSync(); } } }));
-			});
-			rNum.addEventListener('input', rSync);
+			rTime.addEventListener('input', rSync);
 			function rSave() {
-				var n = parseInt(rNum.value, 10), U = RUNIT[rUnit];
-				if (isNaN(n) || n < U.min || n > U.max) { zm.toast('Интервал — ' + U.range, 'warning'); rNum.focus(); return; }
-				rDo((rUnit === 'm' ? 'everym:' : 'every:') + n);
+				var t = rNow();
+				if (!t) { zm.toast('Введите время от 00:00 до 23:59', 'warning'); rTime.focus(); return; }
+				rDo('daily:' + t);
 			}
-			rNum.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
-			rSync();
+			rTime.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); rSave(); } });
 			var rCustomRow = E('div', { 'style': rId === 'custom' ? '' : 'display:none' }, [
 				E('div', { 'class': 'zm-actions zm-unit-row' }, [
-					rWord, rNum, rSeg,
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rId === 'custom' ? 'Сохранить интервал' : 'Включить')
+					rWord, rTime,
+					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': rSave }, rm === 'daily' ? 'Сохранить время' : 'Включить')
 				]),
 				rHint
 			]);
@@ -63132,16 +63465,18 @@ return view.extend({
 				[ 'every6', 'Каждые 6 часов', 'every:6' ], [ 'every12', 'Каждые 12 часов', 'every:12' ], [ 'every24', 'Раз в сутки', 'every:24' ] ].map(function(t) {
 				return E('div', { 'class': 'zm-tile' + (rId === t[0] ? ' zm-active' : ''), 'click': function() { if (rId !== t[0]) rDo(t[2]); } }, t[1]);
 			}));
-			rGrid.appendChild(E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
+			rTile = E('div', { 'class': 'zm-tile' + (rId === 'custom' ? ' zm-active' : ''), 'click': function() {
 				if (rId === 'custom') return;
 				rCustomRow.style.display = '';
-				rNum.focus();
-			} }, rId === 'custom' ? 'Каждые ' + rn + (rm === 'everym' ? ' мин' : ' ч') : 'Свой интервал'));
+				rTime.focus();
+			} }, 'Свой интервал');
+			rGrid.appendChild(rTile);
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Пересоздание ключей по расписанию'));
-			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
+			mqCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Ключи MASQUE пересоздаются сами — как кнопкой «Пересоздать MASQUE». Связь прервётся на пару секунд. Помогает, если Cloudflare перестал пускать.'));
 			mqCard.appendChild(rGrid);
 			mqCard.appendChild(rCustomRow);
-			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать»)
+			rSync();
+			// Сторож MASQUE: проверяет связь и пересоздаёт ключи, если её нет (как кнопка «Пересоздать MASQUE»)
 			var fx = mq.fix || {}, fxOn = !!fx.on, fxMax = parseInt(fx.max, 10) || 3;
 			var fxTries = parseInt(fx.tries, 10) || 0, fxSince = parseInt(fx.since, 10) || 0;
 			var fxLast = parseInt(fx.last_check, 10) || 0, fxNow = parseInt(fx.now, 10) || Math.floor(Date.now() / 1000);
@@ -63161,7 +63496,7 @@ return view.extend({
 			}
 			mqCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Сторож MASQUE'));
 			mqCard.appendChild(zm.swRow(fxOn, 'Пересоздавать, если не работает',
-				'Раз в 10 минут проверяет связь через MASQUE. Если связи нет две проверки подряд — пересоздаёт ключи, как кнопкой «Пересоздать».',
+				'Раз в 2 минуты проверяет связь через MASQUE. Если связи нет две проверки подряд (вторая — через 15 секунд) — сразу пересоздаёт ключи, как кнопкой «Пересоздать MASQUE».',
 				function() { fxSet(fxOn ? 'off' : 'on'); }, busy || !mq.have));
 			if (fxOn) {
 				var fxKids = [], fxFixing = !!fx.fixing;
@@ -74101,7 +74436,7 @@ return view.extend({
 				: (d.install || []).length ? 'программы скачаются свежих версий, а не тех, что были в копии; настройки при этом будут как в копии' : 'не меняются: восстанавливаются только настройки' ]);
 			if ((d.install || []).length) risk.push([ 'Нужен интернет', 'без него ' + d.install.map(function(x) { return x.name; }).join(', ') + ' не установится — настройки всё равно вернутся, поставите позже' ]);
 			if (d.secrets && d.secrets.tsc) risk.push([ 'Tailscale', 'если вход истёк или роутер удалили из аккаунта — войдите заново на вкладке Tailscale' ]);
-			if (d.secrets && d.secrets.warp) risk.push([ 'WARP', 'Cloudflare мог отозвать старые ключи — тогда нажмите «Пересоздать» на вкладке Steer' ]);
+			if (d.secrets && d.secrets.warp) risk.push([ 'WARP', 'Cloudflare мог отозвать старые ключи — тогда нажмите «Пересоздать MASQUE» на вкладке Steer' ]);
 			if (d.secrets && d.secrets.subs) risk.push([ 'Подписки VPN', 'ссылки из копии могли устареть или закончиться у провайдера' ]);
 			if (pf.otherhw) risk.push([ 'Копия с другого роутера', (pf.otherhw.was || 'другая модель') + ', а здесь ' + (pf.otherhw.now || 'другая') + '. Сеть, firewall и DHCP останутся как сейчас — туннели AmneziaWG и WARP пересоздайте на их вкладках' ]);
 			else risk.push([ 'Правки не через панель', 'изменения в сети, firewall, DHCP и hosts после копии откатятся вместе с ними. Wi‑Fi, пароль роутера и остальные настройки OpenWrt не трогаются' ]);
