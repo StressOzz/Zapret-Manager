@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.141
+# Version: 5.142
 ZM_VERSION_EOF
 set -e
 
@@ -35419,20 +35419,30 @@ _st_dnsopt_save() {
 # "quic":"block" в правилах с srs, поэтому UDP/443 на tun-интерфейсы
 # режем в nft напрямую — клиенты сразу идут по TCP/HTTPS.
 _st_quic_nft_sync() {
-	local f="/usr/share/nftables.d/chain-pre/forward/40-zm-steer-quic.nft" d t new old
+	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new old
+	f="$base/chain-pre/forward/40-zm-steer-quic.nft"
 	command -v nft >/dev/null 2>&1 || return 0
-	[ -d /usr/share/nftables.d ] || return 0
+	[ -d "$base" ] || return 0
 	if [ "$(_st_quic)" = block ] && _st_installed && [ ! -f "$ST_OFF" ] \
 		&& { _st_work || _st_owns "steer-spec"; }; then
-		t="$f.$$.zm"; : > "$t"; new=""
+		# Временный файл — в свой каталог: писать рядом с целью нельзя, каталога chain-pre/forward
+		# может не быть (ядро пакета без подкаталогов), и тогда `: > файл` роняет весь скрипт.
+		mkdir -p "$ST_RUN" 2>/dev/null
+		t="$ST_RUN/quic.$$.nft"
+		( : > "$t" ) 2>/dev/null || return 0
 		for d in $(_st_out_tun_devs 2>/dev/null); do
 			printf 'oifname "%s" udp dport 443 counter reject comment "zm-steer-quic"\n' "$d" >> "$t"
 			new=1
 		done
 		if [ -z "$new" ]; then rm -f "$t" "$f"; return 0; fi
-		mkdir -p /usr/share/nftables.d/chain-pre/forward
+		mkdir -p "${f%/*}" 2>/dev/null
 		old="$(cat "$f" 2>/dev/null)"
-		cat "$t" > "$f"; rm -f "$t"; chmod 644 "$f"
+		if ! cp "$t" "$f.$$.zm" 2>/dev/null || ! mv -f "$f.$$.zm" "$f" 2>/dev/null; then
+			rm -f "$t" "$f.$$.zm"
+			_rb_warn "Не удалось записать правило QUIC в $base/chain-pre/forward — пропускаем блокировку QUIC"
+			return 0
+		fi
+		rm -f "$t"; chmod 644 "$f" 2>/dev/null
 		[ "$old" = "$(cat "$f")" ] || _zm_fw_reload >/dev/null 2>&1
 	else
 		[ -f "$f" ] && { rm -f "$f"; _zm_fw_reload >/dev/null 2>&1; }
