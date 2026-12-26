@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.145
+# Version: 5.147
 ZM_VERSION_EOF
 set -e
 
@@ -6884,9 +6884,14 @@ _rb_rpcd_ensure() {
 
 ST_DIR="/etc/zm-steer"
 ST_OWNED="$ST_DIR/owned"
-# openssl-util ставится только ради ключа P-256 в MASQUE, но тянет за собой libopenssl3 (мегабайты флеша).
-# Сюда пишем, что приехало вместе с ним, — чтобы убрать всё это при удалении Steer.
+# 5.216: пакет-помощник ради ключа P-256 больше не ставим — ключ считаем сами на busybox awk
+# (только /dev/urandom + awk, они есть в любом OpenWrt). Если openssl или mbedtls-util (gen_key)
+# уже стоят — берём их, но при их отсутствии ничего не устанавливаем.
+# Здесь — только для уборки того, что поставили прошлые версии (до 5.216): убираем при удалении Steer.
 ST_SSL_DEPS="$ST_DIR/ssl.pkg"
+ST_SSL_NAME="$ST_DIR/ssl.name"
+ST_SSL_HELPERS="openssl-util mbedtls-util"
+ST_SSL_LIBS="libopenssl3 libmbedtls12 libmbedtls21"
 ST_SEL="$ST_DIR/services"
 ST_CAT_SVC="$ST_DIR/services.remote"
 ST_CAT_IDX="$ST_DIR/catalog.idx"
@@ -7689,53 +7694,64 @@ _fw_commit() {
 }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
-_st_ssl_snap() { [ -n "${1:-}" ] && _awg_pkg_list "$1" 2>/dev/null; return 0; }
-_st_ssl_track() {   # $1 — список пакетов, снятый до установки openssl-util
-	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new
-	[ -s "$b" ] || { rm -f "$b"; return 0; }
-	_awg_pkg_list "$now" 2>/dev/null
-	[ -s "$now" ] || { rm -f "$b" "$now"; return 0; }
-	new="$(grep -vxF -f "$b" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u)"
-	rm -f "$b" "$now"
-	printf '%s\n' "$new" | grep -qx openssl-util || return 0
-	mkdir -p "$ST_DIR" 2>/dev/null
-	{ cat "$ST_SSL_DEPS" 2>/dev/null; printf '%s\n' "$new"; } | awk 'NF && !s[$0]++' > "$ST_SSL_DEPS.zm" &&
-		mv -f "$ST_SSL_DEPS.zm" "$ST_SSL_DEPS"
-	chmod 644 "$ST_SSL_DEPS" 2>/dev/null
-	_st_own "pkg openssl-util"
-	return 0
+_st_ssl_name() {   # какой пакет-помощник для ключа P-256 мы поставили (установки до 5.214 — openssl-util)
+	local p=""
+	[ -f "$ST_SSL_NAME" ] && read -r p < "$ST_SSL_NAME" 2>/dev/null
+	case "$p" in openssl-util|mbedtls-util) printf '%s' "$p" ;; *) printf '%s' openssl-util ;; esac
 }
-_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (openssl-util, который мы убираем, не в счёт)
+_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (пакеты-помощники для ключа P-256, которые мы убираем, не в счёт)
 	local p="${1:-}" u
 	[ -n "$p" ] && _pkg_is_installed "$p" || return 1
-	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vx openssl-util | grep .)"
+	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vxE 'openssl-util|mbedtls-util' | grep .)"
 	[ -z "$u" ]
 }
-_st_ssl_purge() {   # убрать openssl-util и то, что приехало с ним, если это больше никому не нужно
-	local p pass=0 gone rc=0
+_st_ssl_purge() {   # убрать пакет-помощник и то, что приехало с ним, если это больше никому не нужно
+	local p pass=0 gone rc=0 hp
 	[ -s "$ST_SSL_DEPS" ] || return 0
-	if _pkg_is_installed openssl-util; then
-		_zm_pkg_purge openssl-util >/dev/null 2>&1 || rc=1
-		# openssl-util остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
-		_pkg_is_installed openssl-util && rc=1
+	# снимаем только тот помощник, который ставили мы (а не тот, что стоял у человека до нас)
+	hp="$(_st_ssl_name)"
+	if _pkg_is_installed "$hp"; then
+		# он ещё кому-то нужен — не трогаем ничего, список оставляем на повтор
+		_st_ssl_orphan "$hp" || return 1
+		_zm_pkg_purge "$hp" >/dev/null 2>&1 || rc=1
+		# помощник остался — зависимость не трогаем, иначе он сам сломается
+		_pkg_is_installed "$hp" && rc=1
 		[ "$rc" = 0 ] || return 1
 	fi
 	# apk сам снимает осиротевшие зависимости; на opkg их приходится убирать по одной и только ненужные
 	while [ "$pass" -lt 4 ]; do
 		pass=$((pass + 1)); gone=0
 		for p in $(cat "$ST_SSL_DEPS" 2>/dev/null); do
-			[ "$p" = openssl-util ] && continue
+			case "$p" in openssl-util|mbedtls-util) continue ;; esac
 			_st_ssl_orphan "$p" || continue
 			_zm_pkg_purge "$p" >/dev/null 2>&1 && gone=$((gone + 1)) || rc=1
 		done
 		[ "$gone" = 0 ] && break
 	done
-	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" 2>/dev/null
+	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" "$ST_SSL_NAME" 2>/dev/null
 	return $rc
 }
-_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: openssl-util и осиротевшая libopenssl3
-	_pkg_is_installed openssl-util && echo "pkg:openssl-util"
-	_st_ssl_orphan libopenssl3 && echo "dep:libopenssl3"
+_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: пакет-помощник и осиротевшая библиотека
+	local hp
+	# без списка установленного нами помощника хвостов Steer тут нет
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	hp="$(_st_ssl_name)"
+	_pkg_is_installed "$hp" && echo "pkg:$hp"
+	for hp in $ST_SSL_LIBS; do _st_ssl_orphan "$hp" && echo "dep:$hp"; done
+	return 0
+}
+_st_ssl_cleanup() {   # убрать поставленный нами пакет для ключа P-256 и его зависимости; $1=say|echo — чем сказать
+	local hp
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	hp="$(_st_ssl_name)"
+	if _st_ssl_purge; then
+		case "${1:-say}" in
+			echo) echo "   ✓ $hp (ставили его для ключа MASQUE) и его зависимости убраны" ;;
+			*) _rb_say "$hp (ставили его для ключа MASQUE) и его зависимости убраны" ;;
+		esac
+	else
+		_rb_warn "$hp (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del $hp (или opkg remove $hp)"
+	fi
 	return 0
 }
 _st_running() { _job_alive steer; }
@@ -7916,7 +7932,7 @@ AWG_DEPS="$ZM_STATE_DIR/awg.deps"
 # пакеты, которые ставились вместе с AmneziaWG до этого исправления
 AWG_DEPS_LEGACY="wireguard-tools kmod-wireguard luci-proto-wireguard"
 # системные пакеты, которые чистка не трогает никогда, даже если они «новые»
-AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util)$'
+AWG_DEPS_PROTECT='^(kernel|kernel[0-9.]*|libc|libgcc[0-9]*|libpthread|libstdcpp[0-9]*|libustream[0-9a-z-]*|ca-bundle|ca-certificates|dnsmasq[0-9a-z-]*|odhcpd[0-9a-z-]*|odhcp6c|firewall[0-9]*|nftables[0-9a-z-]*|ubus|ubox|rpcd[0-9a-z-]*|uci|netifd|procd|base-files|busybox|logd|mtd|opkg|apk|libapk|wpad[0-9a-z-]*|hostapd[0-9a-z-]*|libuci[0-9a-z-]*|libubus[0-9a-z-]*|libubox[0-9a-z-]*|libnl[0-9a-z-]*|libmnl|jsonfilter|jshn|jsonschema|dropbear|ppp[0-9a-z-]*|zlib|zlib-ng|libopenssl[0-9a-z-]*|openssl-util|libmbedtls[0-9a-z-]*|mbedtls-util)$'
 
 _awg_pkg_list() {
 	if [ -f /lib/apk/db/installed ]; then sed -n 's/^P://p' /lib/apk/db/installed
@@ -10030,6 +10046,17 @@ _st_out_tun_devs() {
 	_st_warp_ext && _st_ext_if
 	return 0
 }
+# 5.212: все устройства выходов Steer — для nft-запрета QUIC (_st_quic_nft_sync).
+# В _st_out_tun_devs() попадают только iface-секции; WARP-группа, vpn-секции и MASQUE
+# выходят своими устройствами, поэтому у srs-правил QUIC оставался открытым.
+_st_out_devs_all() {
+	{ _st_out_tun_devs
+	  _st_vpn_devs_all
+	  _st_wifs_all
+	  echo "$STL_MASQUE_OUT"
+	} 2>/dev/null | tr -s ' \t\r' '\n' | grep -E '^[A-Za-z0-9_.-]{1,15}$' | awk '!x[$0]++'
+	return 0
+}
 
 ST_LAN_EXTRA="$ST_DIR/lan.extra"
 ST_LAN_MAX=8
@@ -10094,7 +10121,7 @@ _zm_plural() {
 FK_ZASH_MARK=".zm-zashboard"
 
 FK_REPO="yandexru45/netshift"
-FK_PIN="0.9.13"
+FK_PIN="0.9.17"
 FK_MARK="/usr/lib/netshift/zm-managed"
 FK_UC="/opt/zapret-manager-luci/netshift.uc"
 ZM_AG_JQ="/opt/zapret-manager-luci/autogrp.jq"
@@ -13493,7 +13520,7 @@ _pg_found() {
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pg_pkg "${t#pkg:}" && echo "пакет ${t#pkg:}" ;;
-			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость openssl-util, больше никому не нужна)" ;;
+			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость пакета для ключа MASQUE, больше никому не нужна)" ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && echo "правила nft ${t#nft:}" ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (# ${t#cron:})" ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (${t#cronrx:})" ;;
@@ -15885,92 +15912,13 @@ _fk_ip_clean() {
 }
 
 _fk_fast_patch() {
-	local f=/usr/lib/netshift/rulesets.sh n
-	[ -f "$f" ] && [ -f /usr/lib/netshift/nft.sh ] && [ -f /usr/lib/netshift/helpers.sh ] || return 0
-	# 0.9.17+: движок сам грузит пачки через `nft -f -` и достаёт ip_cidr из
-	# логических OR-правил — старые копии функций только откатывали бы это.
-	if grep -q '^_nft_load_chunks_stdin() {$' /usr/lib/netshift/nft.sh && grep -q 'def walk_rules' "$f"; then
-		grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
-		return 0
-	fi
-	grep -q '^# zm-fast-begin 3$' "$f" && return 0
-	for n in patch_source_ruleset_rules import_plain_domain_list_to_local_source_ruleset_chunked import_plain_subnet_list_to_local_source_ruleset_chunked extract_ip_cidr_from_json_ruleset_to_file; do
-		grep -q "^$n() {" "$f" || return 0
-	done
-	grep -q '^nft_add_set_elements() {' /usr/lib/netshift/nft.sh && grep -q '^nft_add_set_elements_from_file_chunked() {' /usr/lib/netshift/nft.sh || return 0
-	grep -q '^comma_string_to_json_array() {' /usr/lib/netshift/helpers.sh || return 0
+	local f=/usr/lib/netshift/rulesets.sh
+	# 5.211: движок 0.9.17+ сам грузит пачки через `nft -f -` (_nft_load_chunks_stdin) и достаёт ip_cidr
+	# из логических OR-правил (walk_rules). Прежний блок zm-fast подменял эти функции своими копиями
+	# и только откатывал бы новое поведение, поэтому его больше не пишем — только убираем, если он
+	# остался от старых версий Forkozz.
+	[ -f "$f" ] || return 0
 	grep -q '^# zm-fast-begin' "$f" && sed -i '/^# zm-fast-begin/,/^# zm-fast-end$/d' "$f"
-	cat >> "$f" << 'ZM_FK_FAST_EOF'
-# zm-fast-begin 3
-_zm_fast_subnets() {
-	awk -v n="$2" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
-		m = split($0, p, "/"); if (m > 2) next
-		if (m == 2 && (p[2] !~ /^[0-9]+$/ || length(p[2]) > 2 || p[2] + 0 > 32)) next
-		if (split(p[1], o, ".") != 4) next
-		ok = 1; for (i = 1; i <= 4; i++) if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] + 0 > 255) ok = 0
-		if (!ok || ($0 in seen)) next
-		seen[$0] = 1; buf = buf (c ? "," : "") $0
-		if (++c == n) { print buf; buf = ""; c = 0 } }
-		END { if (c) print buf }' "$1"
-}
-
-_zm_fast_domains() {
-	awk -v n="$2" -v px="$3" '{ gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == "") next
-		d = tolower($0); if (px && d ~ /^(full|keyword|regexp?):/) next
-		sub(/^(full|domain|suffix):/, "", d); t = d; sub(/^\./, "", t)
-		if (t !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/) next
-		if (t ~ /^[0-9.]+$/ || (d in seen)) next
-		seen[d] = 1; buf = buf (c ? "," : "") d
-		if (++c == n) { print buf; buf = ""; c = 0 } }
-		END { if (c) print buf }' "$1"
-}
-
-import_plain_domain_list_to_local_source_ruleset_chunked() {
-	local plain_list_filepath="$1" ruleset_filepath="$2" chunk_size="${3:-1000}" zm_tmp zm_line zm_px="" zm_work
-	command -v _import_plain_domain_list_into >/dev/null 2>&1 && command -v domain_rule_normalize >/dev/null 2>&1 && zm_px=1
-	zm_tmp="$(mktemp)"
-	_zm_fast_domains "$plain_list_filepath" "$chunk_size" "$zm_px" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		patch_source_ruleset_rules "$ruleset_filepath" "domain_suffix" "$(comma_string_to_json_array "$zm_line")"
-	done < "$zm_tmp"
-	if [ -n "$zm_px" ]; then
-		tr -d '\r' < "$plain_list_filepath" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Ei '^(full|keyword|regexp?):' > "$zm_tmp"
-		if [ -s "$zm_tmp" ] && zm_work="$(mktemp -d)"; then
-			( _import_plain_domain_list_into "$zm_work" "$zm_tmp" "$ruleset_filepath" "$chunk_size" )
-			rm -rf "$zm_work"
-		fi
-	fi
-	rm -f "$zm_tmp"
-}
-
-import_plain_subnet_list_to_local_source_ruleset_chunked() {
-	local plain_list_filepath="$1" ruleset_filepath="$2" chunk_size="${3:-1000}" zm_tmp zm_line
-	zm_tmp="$(mktemp)"
-	_zm_fast_subnets "$plain_list_filepath" "$chunk_size" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		patch_source_ruleset_rules "$ruleset_filepath" "ip_cidr" "$(comma_string_to_json_array "$zm_line")"
-	done < "$zm_tmp"
-	rm -f "$zm_tmp"
-}
-
-nft_add_set_elements_from_file_chunked() {
-	local filepath="$1" nft_table_name="$2" nft_set_name="$3" chunk_size="${4:-5000}" zm_tmp zm_line
-	zm_tmp="$(mktemp)"
-	_zm_fast_subnets "$filepath" "$chunk_size" > "$zm_tmp"
-	while IFS= read -r zm_line; do
-		[ -n "$zm_line" ] || continue
-		nft_add_set_elements "$nft_table_name" "$nft_set_name" "$zm_line"
-	done < "$zm_tmp"
-	rm -f "$zm_tmp"
-}
-
-extract_ip_cidr_from_json_ruleset_to_file() {
-	jq -r '.rules[]? | .ip_cidr? // empty | if type == "array" then .[] else . end' "$1" > "$2" 2>/dev/null
-}
-# zm-fast-end
-ZM_FK_FAST_EOF
 	return 0
 }
 
@@ -16098,56 +16046,41 @@ _fk_dup_collapse() {
 }
 
 _fk_updl_patch() {
-	local f=/usr/lib/netshift/updater.sh t
-	[ -f "$f" ] || return 0
-
-	# 5.115: до этой версии блок дописывался без маркеров, поэтому патч
-	# применялся повторно на каждом из четырёх вызовов. Второй вызов
-	# переименовывал обёртку в zm_updates_download_to_file_raw, она начинала
-	# вызывать сама себя, стек заканчивался и шелл падал с SIGSEGV (rc=139).
-	# Схлопываем такие дубли и дальше пишем блок с маркерами, как в 5.109.
-	_fk_dup_collapse "$f" zm_updates_download_to_file_raw
-
-	grep -q '^# zm-updl-begin 1$' "$f" && return 0
-	if grep -q '^# zm-updl-begin' "$f"; then
-		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' "$f"
-	fi
-
-	if grep -q '^zm_updates_download_to_file_raw() {$' "$f"; then
-		if grep -q '^updates_download_to_file() {$' "$f"; then
-			t="$f.zm-wrap.$$"
-			awk '
-				skip { if ($0 == "}") skip = 0; next }
-				/^updates_download_to_file\(\) \{/ { skip = 1; next }
-				{ print }
-			' "$f" > "$t" 2> /dev/null
-			if [ -s "$t" ]; then
-				mv -f "$t" "$f" 2> /dev/null || rm -f "$t"
-			fi
-			rm -f "$t"
+	local m ours="$ZM_STATE_DIR/fk.mirrors" cur old keep="" want="" final
+	[ -f /etc/config/netshift ] && command -v uci >/dev/null 2>&1 || return 0
+	# 5.211: у движка 0.9.15+ своя настройка зеркал для компонентов и обновлений
+	# (updater.sh: updates_download_to_file → прокси → напрямую → update_mirror). Вместо обёртки над
+	# updates_download_to_file просто записываем туда наши зеркала GitHub; чужие записи не трогаем.
+	grep -q 'updates_download_via_mirrors' /usr/lib/netshift/updater.sh 2>/dev/null || return 0
+	# Старый блок zm-updl (обёртка над updates_download_to_file) убираем: движок сам умеет зеркала.
+	if grep -q '^# zm-updl-begin' /usr/lib/netshift/updater.sh 2>/dev/null; then
+		sed -i '/^# zm-updl-begin/,/^# zm-updl-end$/d' /usr/lib/netshift/updater.sh
+		_fk_dup_collapse /usr/lib/netshift/updater.sh zm_updates_download_to_file_raw
+		if grep -q '^zm_updates_download_to_file_raw() {$' /usr/lib/netshift/updater.sh &&
+			! grep -q '^updates_download_to_file() {$' /usr/lib/netshift/updater.sh; then
+			sed -i 's/^zm_updates_download_to_file_raw() {$/updates_download_to_file() {/' /usr/lib/netshift/updater.sh
 		fi
-	else
-		[ "$(grep -c '^updates_download_to_file() {$' "$f")" = 1 ] || return 0
-		sed -i 's/^updates_download_to_file() {$/zm_updates_download_to_file_raw() {/' "$f"
 	fi
-	grep -q '^zm_updates_download_to_file_raw() {$' "$f" || return 0
-	cat >> "$f" << 'ZM_FK_UPDL_EOF'
-# zm-updl-begin 1
-updates_download_to_file() {
-	case "$1" in
-		https://github.com/*|https://raw.githubusercontent.com/*) ;;
-		*) zm_updates_download_to_file_raw "$@"; return ;;
-	esac
-	if [ "$3" = nomirror ] || [ ! -x /opt/zapret-manager-luci/backend.sh ] || [ -n "$(updates_components_proxy_address 2> /dev/null)" ]; then
-		zm_updates_download_to_file_raw "$@"
-		return
+	[ -s "$ours" ] && old="$(cat "$ours" 2>/dev/null)"
+	cur="$(uci -q get netshift.settings.update_mirror 2>/dev/null)"
+	for m in $cur; do
+		case " $old " in *" $m "*) ;; *) keep="$keep $m" ;; esac
+	done
+	for m in $(gh_mirrors 2>/dev/null); do
+		case "$m" in
+			http://*|https://*) m="${m%/}/" ;;
+			*) m="https://${m%/}/" ;;
+		esac
+		want="$want $m"
+	done
+	final="$(printf '%s' "$keep$want" | sed 's/^ *//; s/ *$//')"
+	if [ "$final" != "$(printf '%s' "$cur" | sed 's/^ *//; s/ *$//')" ]; then
+		uci -q delete netshift.settings.update_mirror
+		for m in $final; do uci -q add_list netshift.settings.update_mirror="$m"; done
+		uci -q commit netshift
 	fi
-	/opt/zapret-manager-luci/backend.sh gh_get "$1" "$2" 240 > /dev/null 2>&1 && [ -s "$2" ] && return 0
-	rm -f "$2" 2> /dev/null
-	command -v updates_download_via_mirrors > /dev/null 2>&1 && updates_download_via_mirrors "$1" "$2"
-}
-# zm-updl-end
-ZM_FK_UPDL_EOF
+	mkdir -p "$ZM_STATE_DIR"
+	if [ -n "$want" ]; then printf '%s\n' "${want# }" > "$ours"; else rm -f "$ours"; fi
 	return 0
 }
 
@@ -17898,7 +17831,7 @@ _fk_resume() {
 }
 
 do_fk_install() {
-	local mode="$1" tag tmp="$JOBS_DIR/netshift-src" tgz src rel major b need="" p free was_run=0 was_en=0 fresh=1 sbfree=0
+	local mode="$1" tag tmp="$JOBS_DIR/netshift-src" tgz src rel major b need="" p free was_run=0 was_en=0 fresh=1 sbfree=0 pkg pkgtag
 	local keep="$JOBS_DIR/netshift.conf.keep"
 	_fk_say "Проверяем роутер: версию OpenWrt, свободную память и конфликты"
 	rel="$(awk -F\' '/DISTRIB_RELEASE/ {print $2}' /etc/openwrt_release)"
@@ -17917,7 +17850,7 @@ do_fk_install() {
 	echo "   ✓ OpenWrt $rel, свободно ${free:+$((free / 1024)) МБ}, конфликтов нет"
 
 	_zm_net_prepare "$(_zm_feed_host)" || return 1
-	_zm_dns_ok codeload.github.com || _zm_net_heal
+	{ _zm_dns_ok github.com || _zm_dns_ok codeload.github.com; } || _zm_net_heal
 	_fk_say "Обновляем список пакетов"
 	$UPDATE || { echo "ОШИБКА: список пакетов не обновился — проверьте интернет"; return 1; }
 	_fk_say "Проверяем нужные пакеты"
@@ -17938,24 +17871,49 @@ do_fk_install() {
 	_fk_say "Скачиваем движок Forkozz $tag с GitHub"
 	rm -rf "$tmp"
 	mkdir -p "$tmp"
-	tgz="$tmp/src.tar.gz"
-	_zm_gh_get "https://codeload.github.com/$FK_REPO/tar.gz/refs/tags/$tag" "$tgz" ||
-		_zm_gh_get "https://github.com/$FK_REPO/archive/refs/tags/$tag.tar.gz" "$tgz" || {
-		rm -rf "$tmp"
-		echo "ОШИБКА: GitHub не отвечает — ни напрямую, ни через WARP"
-		return 1
-	}
-	if ! tar -xzf "$tgz" -C "$tmp" 2>/dev/null; then
-		rm -rf "$tmp"
-		echo "ОШИБКА: архив скачался битым — попробуйте ещё раз"
-		return 1
+	case "$tag" in v[0-9]*) tag="${tag#v}" ;; esac
+	pkgtag="$tag"
+	# 5.211: движок берём из готового пакета релиза (netshift-<тег>-r1-all.ipk), а не сборкой из
+	# исходников репозитория: в пакете версия уже проставлена, а состав файлов ровно тот, что проверил
+	# апстрим. Сам пакет только распаковываем (data.tar.gz) и дальше раскладываем через zm-new, как
+	# раньше — поэтому установка остаётся такой же атомарной. Если пакета нет, запасной путь —
+	# исходники тега из репозитория.
+	src=""
+	pkg="$tmp/netshift.ipk"
+	_zm_gh_get "https://github.com/$FK_REPO/releases/download/$pkgtag/netshift-$pkgtag-r1-all.ipk" "$pkg" || rm -f "$pkg"
+	if [ -s "$pkg" ] && mkdir -p "$tmp/ipk" "$tmp/pkg" "$tmp/src/usr/lib" "$tmp/src/usr/bin" "$tmp/src/etc/init.d" "$tmp/src/etc/config" &&
+		tar -xzf "$pkg" -C "$tmp/ipk" 2>/dev/null && [ -s "$tmp/ipk/data.tar.gz" ] &&
+		tar -xzf "$tmp/ipk/data.tar.gz" -C "$tmp/pkg" 2>/dev/null &&
+		cp -R "$tmp/pkg/usr/lib/netshift/." "$tmp/src/usr/lib/" 2>/dev/null &&
+		cp -f "$tmp/pkg/usr/bin/netshift" "$tmp/src/usr/bin/netshift" 2>/dev/null &&
+		cp -f "$tmp/pkg/etc/init.d/netshift" "$tmp/src/etc/init.d/netshift" 2>/dev/null &&
+		cp -f "$tmp/pkg/etc/config/netshift" "$tmp/src/etc/config/netshift" 2>/dev/null &&
+		[ -f "$tmp/src/usr/bin/netshift" ] && [ -f "$tmp/src/usr/lib/constants.sh" ]; then
+		[ -f "$tmp/pkg/etc/init.d/netshift-naive" ] && cp -f "$tmp/pkg/etc/init.d/netshift-naive" "$tmp/src/etc/init.d/netshift-naive"
+		src="$tmp/src"
+		echo "   ✓ Пакет релиза скачан ($(ls -l "$pkg" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
 	fi
-	echo "   ✓ Архив скачан ($(ls -l "$tgz" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
-	rm -f "$tgz"
-	src="$(ls -d "$tmp"/*/netshift/files 2>/dev/null | head -n1)"
+	rm -f "$pkg"
+	if [ -z "$src" ]; then
+		tgz="$tmp/src.tar.gz"
+		_zm_gh_get "https://codeload.github.com/$FK_REPO/tar.gz/refs/tags/$tag" "$tgz" ||
+			_zm_gh_get "https://github.com/$FK_REPO/archive/refs/tags/$tag.tar.gz" "$tgz" || {
+			rm -rf "$tmp"
+			echo "ОШИБКА: GitHub не отвечает — ни напрямую, ни через WARP"
+			return 1
+		}
+		if ! tar -xzf "$tgz" -C "$tmp" 2>/dev/null; then
+			rm -rf "$tmp"
+			echo "ОШИБКА: архив скачался битым — попробуйте ещё раз"
+			return 1
+		fi
+		echo "   ✓ Архив скачан ($(ls -l "$tgz" 2>/dev/null | awk '{ printf "%d КБ", ($5 + 1023) / 1024 }')), распаковываем"
+		rm -f "$tgz"
+		src="$(ls -d "$tmp"/*/netshift/files 2>/dev/null | head -n1)"
+	fi
 	if [ ! -f "$src/usr/bin/netshift" ] || [ ! -f "$src/usr/lib/constants.sh" ] || [ ! -f "$src/etc/init.d/netshift" ] || [ ! -f "$src/etc/config/netshift" ]; then
 		rm -rf "$tmp"
-		echo "ОШИБКА: в архиве движка Forkozz нет нужных файлов"
+		echo "ОШИБКА: в пакете движка Forkozz нет нужных файлов"
 		return 1
 	fi
 	sed -i "s#__COMPILED_VERSION_VARIABLE__#$tag#g" "$src/usr/lib/constants.sh"
@@ -18061,6 +18019,7 @@ do_fk_install() {
 		_fk_say "DNS по умолчанию: Quad9 9.9.9.9 (обычный UDP). Сменить можно в «Настройках»"
 	fi
 	chmod 0644 /etc/config/netshift
+	_fk_updl_patch
 	_fk_log_default
 	_fk_sync
 
@@ -19885,6 +19844,7 @@ zm_watch() {
 		_fk_ghdl_patch
 		_fk_subck_patch
 		_fk_hdr_patch
+		_fk_updl_patch
 		_fk_b4_watch
 		_fk_ru_watch
 		_fk_rs_watch
@@ -35808,7 +35768,7 @@ _st_dnsopt_save() {
 # "quic":"block" в правилах с srs, поэтому UDP/443 на tun-интерфейсы
 # режем в nft напрямую — клиенты сразу идут по TCP/HTTPS.
 _st_quic_nft_sync() {
-	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new old
+	local base="${ST_NFT_D:-/usr/share/nftables.d}" f t d new="" old=""
 	f="$base/chain-pre/forward/40-zm-steer-quic.nft"
 	command -v nft >/dev/null 2>&1 || return 0
 	[ -d "$base" ] || return 0
@@ -35819,7 +35779,7 @@ _st_quic_nft_sync() {
 		mkdir -p "$ST_RUN" 2>/dev/null
 		t="$ST_RUN/quic.$$.nft"
 		( : > "$t" ) 2>/dev/null || return 0
-		for d in $(_st_out_tun_devs 2>/dev/null); do
+		for d in $(_st_out_devs_all 2>/dev/null); do
 			printf 'oifname "%s" udp dport 443 counter reject comment "zm-steer-quic"\n' "$d" >> "$t"
 			new=1
 		done
@@ -37549,31 +37509,89 @@ _st_masque_zone() {
 }
 
 _st_masque_b64f() {
-	# base64 из файла: busybox/coreutils, а если их нет — сам openssl.
+	# base64 из файла: busybox/coreutils, а если их нет — сам openssl ($2, если он есть).
 	local f="$1" t="$2" s=""
 	[ -s "$f" ] || return 0
 	if command -v base64 >/dev/null 2>&1; then s="$(base64 < "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
-	[ -n "$s" ] || s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""
+	if [ -z "$s" ] && [ -n "$t" ]; then s="$("$t" base64 -A -in "$f" 2>/dev/null | tr -d '\n\r ')" || s=""; fi
 	printf '%s' "$s"
 }
-_st_masque_keygen() {
-	local tool pem der pder
-	tool="$(command -v openssl 2>/dev/null)"
-	if [ -z "$tool" ]; then
-		echo "   ставим openssl-util — им создаём ключ P-256"
-		_st_ssl_snap "/tmp/zm-ssl-before.$$"
-		$UPDATE >/dev/null 2>&1
-		$INSTALL openssl-util >&2 || true
-		_st_ssl_track "/tmp/zm-ssl-before.$$"
-		tool="$(command -v openssl 2>/dev/null)"
+_st_mq_b64hex() {   # hex → base64 одной строкой (только текст: без бинарных файлов и NUL в переменных)
+	printf '%s' "$1" | tr 'A-F' 'a-f' | awk '
+		BEGIN { hx = "0123456789abcdef"; b6 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+		{ s = s $0 }
+		END {
+			n = 0
+			for (i = 1; i + 1 <= length(s); i += 2) {
+				hi = index(hx, substr(s, i, 1)) - 1
+				lo = index(hx, substr(s, i + 1, 1)) - 1
+				if (hi < 0 || lo < 0) exit 1
+				n++; B[n] = hi * 16 + lo
+			}
+			if (n == 0) exit 1
+			for (i = 1; i <= n; i += 3) {
+				a = B[i]; b = (i + 1 <= n) ? B[i + 1] : 0; c = (i + 2 <= n) ? B[i + 2] : 0
+				v = a * 65536 + b * 256 + c
+				r = r substr(b6, int(v / 262144) % 64 + 1, 1) substr(b6, int(v / 4096) % 64 + 1, 1)
+				r = r (i + 1 <= n ? substr(b6, int(v / 64) % 64 + 1, 1) : "=")
+				r = r (i + 2 <= n ? substr(b6, v % 64 + 1, 1) : "=")
+			}
+			print r
+		}'
+}
+_st_mq_rand32() {   # 32 случайных байта hex (64 символа): hexdump → od → uuid из /proc
+	local h=""
+	if command -v hexdump >/dev/null 2>&1; then h="$(hexdump -v -e '1/1 "%02x"' -n 32 /dev/urandom 2>/dev/null | tr -d ' \n')"
+	elif command -v od >/dev/null 2>&1; then h="$(od -An -v -tx1 -N 32 /dev/urandom 2>/dev/null | tr -d ' \n')"
 	fi
-	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
-	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	[ "${#h}" = 64 ] || h="$( (cat /proc/sys/kernel/random/uuid 2>/dev/null; cat /proc/sys/kernel/random/uuid 2>/dev/null) | tr -d '-\n' )"
+	[ "${#h}" = 64 ] || h=""
+	printf '%s' "$h"
+}
+_st_mq_hexf() {   # файл → hex одной строкой: hexdump (в busybox OpenWrt он есть, а od и base64 — нет)
+	local f="$1" h=""
+	[ -s "$f" ] || return 0
+	if command -v hexdump >/dev/null 2>&1; then h="$(hexdump -v -e '1/1 "%02x"' "$f" 2>/dev/null | tr -d ' \n')"
+	elif command -v od >/dev/null 2>&1; then h="$(od -An -v -tx1 "$f" 2>/dev/null | tr -d ' \n')"
+	fi
+	printf '%s' "$h"
+}
+_st_mq_b64d() {   # base64 (одной строкой) → hex: в OpenWrt busybox нет base64 -d, поэтому сами на awk
+	printf '%s' "$1" | tr -d '\r\n \t' | awk '
+		BEGIN { b6 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; hx = "0123456789abcdef" }
+		{ s = s $0 }
+		END {
+			gsub(/[^A-Za-z0-9+\/]/, "", s)
+			n = length(s); out = ""
+			for (i = 1; i <= n; i += 4) {
+				v1 = index(b6, substr(s, i, 1)) - 1
+				v2 = (i + 1 <= n) ? index(b6, substr(s, i + 1, 1)) - 1 : 0
+				v3 = (i + 2 <= n) ? index(b6, substr(s, i + 2, 1)) - 1 : 0
+				v4 = (i + 3 <= n) ? index(b6, substr(s, i + 3, 1)) - 1 : 0
+				if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) exit 1
+				b1 = v1 * 4 + int(v2 / 16); b2 = (v2 % 16) * 16 + int(v3 / 4); b3 = (v3 % 4) * 64 + v4
+				out = out substr(hx, int(b1 / 16) + 1, 1) substr(hx, b1 % 16 + 1, 1)
+				if (i + 2 <= n) out = out substr(hx, int(b2 / 16) + 1, 1) substr(hx, b2 % 16 + 1, 1)
+				if (i + 3 <= n) out = out substr(hx, int(b3 / 16) + 1, 1) substr(hx, b3 % 16 + 1, 1)
+			}
+			if (out == "") exit 1
+			print out
+		}'
+}
+
+_st_mq_kind() {   # чем создаём ключ P-256: openssl | mbedtls (gen_key) | пусто (тогда awk, см. _st_mq_keygen_awk)
+	if command -v openssl >/dev/null 2>&1; then echo openssl; return 0; fi
+	if command -v gen_key >/dev/null 2>&1; then echo mbedtls; return 0; fi
+	return 1
+}
+_st_mq_keygen_openssl() {   # $1 — путь к openssl; кладёт M_PRIV/M_PUB: SEC1 DER 121 Б → base64, SPKI DER 91 Б → base64
+	local tool="$1" pem der pder
+	[ -n "$tool" ] || return 1
 	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"; pder="$ST_MASQUE_DIR/key.$$.pub.der"
 	rm -f "$pem" "$der" "$pder"
 	( umask 077; "$tool" ecparam -name prime256v1 -genkey -noout -out "$pem" ) 2>/dev/null ||
 	( umask 077; "$tool" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$pem" ) 2>/dev/null ||
-	{ rm -f "$pem"; echo "   openssl не создал ключ P-256"; return 1; }
+	{ rm -f "$pem"; return 1; }
 	# Закрытый ключ — SEC1 DER (как x509.MarshalECPrivateKey у ядра steer), у P-256 это 121 байт.
 	( umask 077; "$tool" ec -in "$pem" -outform DER -out "$der" ) 2>/dev/null || rm -f "$der"
 	if [ ! -s "$der" ] || [ "$(wc -c < "$der" 2>/dev/null | tr -d ' ')" != 121 ]; then
@@ -37593,14 +37611,375 @@ _st_masque_keygen() {
 	M_PRIV="$(_st_masque_b64f "$der" "$tool")"
 	M_PUB="$(_st_masque_b64f "$pder" "$tool")"
 	rm -f "$pem" "$der" "$pder"
+	return 0
+}
+_st_mq_keygen_mbedtls() {   # gen_key (+ cert_req запасным путём): те же 121 Б SEC1 DER и 91 Б SPKI DER, что у openssl
+	local gk cr pem der out b64 hex x y pubhex pre
+	pre='3059301306072a8648ce3d020106082a8648ce3d030107034200'
+	gk="$(command -v gen_key 2>/dev/null)"; cr="$(command -v cert_req 2>/dev/null)"
+	[ -n "$gk" ] || return 1
+	pem="$ST_MASQUE_DIR/key.$$.pem"; der="$ST_MASQUE_DIR/key.$$.priv.der"
+	rm -f "$pem" "$der"
+	# gen_key печатает приватный ключ (D, X, Y) в stdout — перехватываем в переменную и наружу не отдаём
+	out="$( ( umask 077; "$gk" type=ec ec_curve=secp256r1 filename="$der" format=der ) 2>/dev/null )"
+	[ -s "$der" ] || { rm -f "$der"; return 1; }
+	# Открытый ключ — из X_Q/Y_Q, которые gen_key печатает: hex без ведущих нулей, добиваем до 32 Б.
+	# SPKI P-256 = префикс (26 Б) + 04 + X (32 Б) + Y (32 Б) = 91 Б.
+	pubhex="$(printf '%s\n' "$out" | awk -v pre="$pre" '
+		{ l = $1; v = $2 }
+		l == "X_Q:" { x = v } l == "Y_Q:" { y = v }
+		END {
+			x = tolower(x); y = tolower(y)
+			gsub(/[^0-9a-f]/, "", x); gsub(/[^0-9a-f]/, "", y)
+			if (x == "" || y == "") exit 1
+			while (length(x) < 64) x = "0" x
+			while (length(y) < 64) y = "0" y
+			if (length(x) != 64 || length(y) != 64) exit 1
+			print pre "04" x y
+		}')"
+	out=""
+	# Запасной путь, если в выводе gen_key не нашлось X_Q/Y_Q: SPKI из CSR, который делает cert_req (он умеет только PEM)
+	if [ -z "$pubhex" ] && [ -n "$cr" ]; then
+		( umask 077; "$cr" filename="$der" output_file="$pem" subject_name=CN=zm ) >/dev/null 2>&1
+		if [ -s "$pem" ]; then
+			b64="$(grep -v -- '-----' "$pem" 2>/dev/null | tr -d '\r\n \t')"
+			hex="$(_st_mq_b64d "$b64")"
+			pubhex="$(printf '%s' "$hex" | awk -v pre="$pre" '{ t = tolower($0); i = index(t, pre); if (i < 1) exit 1; print substr(t, i, 182) }')"
+		fi
+		rm -f "$pem"
+	fi
+	case "$pubhex" in
+		"$pre"*) [ "${#pubhex}" = 182 ] || pubhex="" ;;
+		*) pubhex="" ;;
+	esac
+	if [ -z "$pubhex" ]; then rm -f "$der"; return 1; fi
+	M_PRIV="$(_st_masque_b64f "$der" "")"
+	[ -n "$M_PRIV" ] || M_PRIV="$(_st_mq_b64hex "$(_st_mq_hexf "$der")")"
+	M_PUB="$(_st_mq_b64hex "$pubhex")"
+	rm -f "$der"
+	return 0
+}
+_st_mq_keygen_awk() {   # ключ P-256 на busybox awk: /dev/urandom + awk, без пакетов и без openssl
+	# Считает P-256 сам: умножение точки G на случайное d (256 бит) в 16-битных лимбах awk.
+	# Таблица comb: база G всегда одна и та же, поэтому V[u] = u * (2^(32j)) * G посчитаны заранее
+	# (255 точек). Скалярное умножение — 32 удвоения и до 32 сложений вместо 256 удвоений и 128 сложений;
+	# квадрат считается отдельно (136 умножений вместо 256), инверсия — по цепочке под p-2 (13 умножений).
+	# На роутере это единицы секунд, поэтому только когда openssl/gen_key не установлены.
+	local hex out d x y sec1 spki i ok="" N="ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+	i=0
+	while [ "$i" -lt 4 ]; do
+		i=$((i + 1))
+		hex="$(_st_mq_rand32)"
+		[ "${#hex}" = 64 ] || { echo "   !! нет 32 случайных байт из /dev/urandom"; return 1; }
+		out="$(awk -v D="$hex" '
+# P-256 (secp256r1) keygen на busybox awk: d из -v D=<64 hex> → печатает d, X, Y (hex)
+# Только целочисленная арифметика в double (лимбы 16 бит, произведения < 2^53): без пакетов.
+function geqp(a,   i) {
+	for (i = 15; i >= 0; i--) {
+		if (a[i] > P[i]) return 1
+		if (a[i] < P[i]) return 0
+	}
+	return 1
+}
+function subp(a,   i, x, br) {
+	br = 0
+	for (i = 0; i < 16; i++) {
+		x = a[i] - P[i] - br
+		if (x < 0) { x += 65536; br = 1 } else br = 0
+		a[i] = x
+	}
+}
+function cp(a, b,   i) { for (i = 0; i < 16; i++) b[i] = a[i] }
+function zero(a,   i) { for (i = 0; i < 16; i++) a[i] = 0 }
+function isz(a,   i) { for (i = 0; i < 16; i++) if (a[i] != 0) return 0; return 1 }
+function fold(t, r,   i, W, x, h, c, q, rr, pass) {
+	# 16-битные лимбы -> 32-битные слова; W[16] всегда 0 (произведение < 2^512)
+	c = 0
+	for (i = 0; i < 16; i++) {
+		x = t[2*i] + 65536 * t[2*i+1] + c
+		q = int(x / 4294967296); W[i] = x - q * 4294967296; c = q
+	}
+	W[16] = c
+	# 2^256 = 2^224 - 2^192 - 2^96 + 1 (mod p): старшие слова уводим вниз за один проход сверху вниз
+	for (i = 16; i >= 8; i--) {
+		h = W[i]; if (h == 0) continue
+		W[i] = 0
+		W[i-8] += h; W[i-5] -= h; W[i-2] -= h; W[i-1] += h
+	}
+	# младшие 8 слов нормализуем; перенос снова уводим вниз — он мал, хватает пары кругов
+	for (pass = 0; pass < 8; pass++) {
+		c = 0
+		for (i = 0; i < 8; i++) {
+			x = W[i] + c; q = int(x / 4294967296); rr = x - q * 4294967296
+			if (rr < 0) { rr += 4294967296; q-- }
+			W[i] = rr; c = q
+		}
+		if (c == 0) break
+		W[0] += c; W[3] -= c; W[6] -= c; W[7] += c
+	}
+	for (i = 0; i < 8; i++) { r[2*i] = W[i] % 65536; r[2*i+1] = int(W[i] / 65536) }
+	while (geqp(r)) subp(r)
+}
+function fmul(a, b, r,   t, i, j, ai) {
+	for (i = 0; i < 32; i++) t[i] = 0
+	for (i = 0; i < 16; i++) {
+		ai = a[i]; if (ai == 0) continue
+		for (j = 0; j < 16; j++) t[i+j] += ai * b[j]
+	}
+	fold(t, r)
+}
+function fsqr(a, r,   t, i, j, ai, a2) {
+	for (i = 0; i < 32; i++) t[i] = 0
+	for (i = 0; i < 16; i++) {
+		ai = a[i]; if (ai == 0) continue
+		t[2*i] += ai * ai
+		a2 = 2 * ai
+		for (j = i + 1; j < 16; j++) t[i+j] += a2 * a[j]
+	}
+	fold(t, r)
+}
+function fadd(a, b, r,   i, s, c) {
+	c = 0
+	for (i = 0; i < 16; i++) { s = a[i] + b[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s }
+	if (c) { c = 0; for (i = 0; i < 16; i++) { s = r[i] + C[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s } }
+	while (geqp(r)) subp(r)
+}
+function fsub(a, b, r,   i, s, br, c) {
+	br = 0
+	for (i = 0; i < 16; i++) { s = a[i] - b[i] - br; if (s < 0) { s += 65536; br = 1 } else br = 0; r[i] = s }
+	if (br) { c = 0; for (i = 0; i < 16; i++) { s = r[i] + P[i] + c; if (s >= 65536) { s -= 65536; c = 1 } else c = 0; r[i] = s } }
+}
+# x^(p-2), p = 2^256 - 2^224 + 2^192 + 2^96 - 1. Цепочка под p-2:
+#   p-2 = FFFFFFFF 00000001 00000000 00000000 00000000 FFFFFFFF FFFFFFFF FFFFFFFD
+# 271 возведение в квадрат и 13 умножений (у двоичного метода 256 и 128).
+function sq(a, b, n,   i, t, u) {
+	cp(a, t)
+	for (i = 0; i < n; i++) { fsqr(t, u); cp(u, t) }
+	cp(t, b)
+}
+function finv(x, r,   p2, p4, p8, p16, p32, p24, p28, p30, g, t) {
+	fsqr(x, t); fmul(t, x, p2)
+	sq(p2, t, 2); fmul(t, p2, p4)
+	sq(p4, t, 4); fmul(t, p4, p8)
+	sq(p8, t, 8); fmul(t, p8, p16)
+	sq(p16, t, 16); fmul(t, p16, p32)
+	sq(p16, t, 8); fmul(t, p8, p24)
+	sq(p24, t, 4); fmul(t, p4, p28)
+	sq(p28, t, 2); fmul(t, p2, p30)
+	sq(p30, t, 2); fmul(t, x, g)
+	sq(p32, t, 32); fmul(t, x, r)
+	sq(r, t, 32); cp(t, r)
+	sq(r, t, 32); cp(t, r)
+	sq(r, t, 32); cp(t, r)
+	sq(r, t, 32); fmul(t, p32, r)
+	sq(r, t, 32); fmul(t, p32, r)
+	sq(r, t, 32); fmul(t, g, r)
+}
+function dbl(   d, g, be, al, t1, t2, x3, y3, z3) {
+	if (isz(PZ)) return
+	fmul(PZ, PZ, d)
+	fmul(PY, PY, g)
+	fmul(PX, g, be)
+	fsub(PX, d, t1); fadd(PX, d, t2); fmul(t1, t2, al)
+	fadd(al, al, t1); fadd(t1, al, al)
+	fmul(al, al, x3)
+	fadd(be, be, t1); fadd(t1, t1, t2); fadd(t2, t2, t1)
+	fsub(x3, t1, x3)
+	fadd(PY, PZ, t1); fmul(t1, t1, z3); fsub(z3, g, z3); fsub(z3, d, z3)
+	fadd(be, be, t1); fadd(t1, t1, t2)
+	fsub(t2, x3, t1); fmul(al, t1, y3)
+	fmul(g, g, t2); fadd(t2, t2, t1); fadd(t1, t1, t2); fadd(t2, t2, t1)
+	fsub(y3, t1, y3)
+	cp(x3, PX); cp(y3, PY); cp(z3, PZ)
+}
+function madd(x2, y2,   zz, u2, s2, h, hh, ii, jj, r, v, t, x3, y3, z3, t1) {
+	if (isz(PZ)) { cp(x2, PX); cp(y2, PY); zero(PZ); PZ[0] = 1; return }
+	fmul(PZ, PZ, zz)
+	fmul(x2, zz, u2)
+	fmul(PZ, zz, t)
+	fmul(y2, t, s2)
+	fsub(u2, PX, h)
+	if (isz(h)) {
+		fsub(s2, PY, t1)
+		if (isz(t1)) { dbl(); return }
+		zero(PX); zero(PY); zero(PZ); return
+	}
+	fmul(h, h, hh)
+	fadd(hh, hh, ii); fadd(ii, ii, ii)
+	fmul(h, ii, jj)
+	fsub(s2, PY, t); fadd(t, t, r)
+	fmul(PX, ii, v)
+	fmul(r, r, x3); fsub(x3, jj, x3); fsub(x3, v, x3); fsub(x3, v, x3)
+	fsub(v, x3, t); fmul(r, t, y3)
+	fmul(PY, jj, t); fadd(t, t, t); fsub(y3, t, y3)
+	fadd(PZ, h, t); fmul(t, t, z3); fsub(z3, zz, z3); fsub(z3, hh, z3)
+	cp(x3, PX); cp(y3, PY); cp(z3, PZ)
+}
+# Таблица comb (база G всегда одна): 255 точек, 8 рядов по 32 бита.
+# V[u] = сумма по битам u от (2^(32*j)) * G, j = 0..7.
+# d = сумма по t=0..31 от 2^t * V[u_t], где u_t — биты d на местах t, t+32, ..., t+224.
+# По Горнеру: 32 удвоения и не больше 32 сложений вместо 256 удвоений и 128 сложений.
+function loadt(u,   k) { for (k = 0; k < 16; k++) { TX0[k] = TX[u, k]; TY0[k] = TY[u, k] } }
+function cmbmul(h,   k, t, m, r, u, j, v) {
+	for (k = 0; k < 64; k++) NIB[k] = index("0123456789abcdef", substr(h, 64 - k, 1)) - 1
+	zero(PX); zero(PY); zero(PZ)
+	for (t = 31; t >= 0; t--) {
+		m = int(t / 4); r = t - 4 * m
+		u = 0
+		for (j = 0; j < 8; j++) {
+			v = int(NIB[j * 8 + m] / (2 ^ r)) % 2
+			u += v * PW[j]
+		}
+		dbl()
+		if (u) { loadt(u); madd(TX0, TY0) }
+	}
+}
+function fromhex(h, a,   i) {
+	for (i = 0; i < 16; i++) a[i] = hexval(substr(h, 64 - 4 * i - 3, 4))
+}
+function hexval(s,   i, v) {
+	v = 0
+	for (i = 1; i <= length(s); i++) v = v * 16 + (index("0123456789abcdef", substr(s, i, 1)) - 1)
+	return v
+}
+function tohex(a,   i, s) {
+	s = ""
+	for (i = 15; i >= 0; i--) s = s sprintf("%04x", a[i])
+	return s
+}
+BEGIN {
+	split("65535 65535 65535 65535 65535 65535 0 0 0 0 0 0 1 0 65535 65535", L, " ")
+	for (i = 0; i < 16; i++) P[i] = L[i+1]
+	split("1 0 0 0 0 0 65535 65535 65535 65535 65535 65535 65534 65535 0 0", L, " ")
+	for (i = 0; i < 16; i++) C[i] = L[i+1]
+	fromhex(D, dd)
+TB = "49814 55448 14661 62625 13216 11755 32129 30467 16626 25508 59109 63676 16967 57644 53746 27415 20981 14271 16488 52150 24270 27441 13143 11214 40470 31759 60234 36583 32667 65050 17122 20451 22851 6234 40482 14938 57270 23653 6454 6841 29146 9772 27442 8549 44937 44834 27456 32739 41217 27036 5420 54541 61970 31626 54662 29875 42737 2012 62468 40713 13860 9654 54360 59031 59108 33025 20991 5884 15042 64716 38372 33544 13711 19111 18626 24709 49194 3309 38946 58199 37571 21187 47512 43730 59119 50467 3053 61527 12953 30346 45974 62436 14893 8003 38030 28687 56163 36372 23732 37095 8062 44389 15274 10569 9694 12910 22830 33938 43685 10257 8892 4008 12007 24390 9300 58385 33525 20734 42576 13489 6283 46047 54460 28490 43021 62939 19176 49140 37551 2425 7394 37689 61946 3381 39165 59756 10121 38368 49374 45655 29295 35286 19388 12298 10144 49281 41617 43604 1701 43480 61101 23473 15471 6531"
+TB = TB "0 56101 32541 17988 53403 51168 29354 14752 60992 24824 55010 17777 27682 60211 57555 32170 26634 54075 43466 19042 24682 22162 5323 48129 40323 54037 65171 37500 32825 61325 20997 39483 39290 34797 34692 18019 15902 36090 21257 4382 55621 36022 12342 44354 62916 4990 22618 6081 65514 18629 49708 5640 38287 40464 42411 20185 30811 18360 49994 3959 18849 30492 18157 18676 44294 6123 25246 41114 35610 50705 54251 8590 29970 43321 43082 321 29898 8624 59813 59650 6306 2874 22408 30630 4774 20582 19035 14400 19535 55930 3050 28061 6626 45396 25197 32064 57698 1275 50214 35313 60096 17948 60179 38790 52228 49662 51041 49453 24216 49543 18681 36347 64800 41125 209 8599 41060 26846 16781 1881 20917 61269 18462 43728 49516 40016 5954 54048 12024 14690 17238 28116 42426 9974 23931 12929 10148 60681 63994 60604 16643 50196 24146 51287 43029 38522 49986 8714 7274 47145 1921 24448 60101 17358 23171 "
+TB = TB "1507 58698 3822 35064 25652 4753 41295 38834 5523 61461 56973 26892 14368 58254 202 50476 7148 56662 35238 33495 32446 29796 65106 21664 54523 42933 12012 22518 5216 18680 30109 43616 28110 60469 1428 3376 36680 61418 49255 24809 58029 35263 63679 24159 35285 64050 55216 22816 17465 10393 56025 21717 42823 10186 23846 9987 33852 35049 8660 37320 42342 39592 57005 57648 60333 1032 63210 31613 36268 13459 56375 37274 40772 36743 60615 56186 59095 50938 40679 48201 31022 32284 40044 60895 3125 23543 62785 51654 11649 36930 45019 1776 29818 19900 2768 8527 58903 44922 53018 16807 17990 56806 35157 31659 1220 16280 59639 30713 216 51561 42853 23809 51557 24142 36855 61545 25959 48351 11588 37381 27650 54867 48002 48135 11377 33654 36047 24549 47731 49895 8462 25439 39454 51121 62111 41339 36906 7568 24476 60182 39208 61973 11077 44951 50206 18272 18632 55400 38267 27463 17393 9880 42092 8326 "
+TB = TB "43682 57368 33824 39273 13090 8608 31673 20461 34995 54125 48259 47629 34915 62206 61008 32528 19888 14399 48517 55177 20425 22472 60099 49815 65405 64565 30318 35014 12245 64408 24167 61147 29595 17533 23346 29410 13257 3198 58624 43002 39829 15668 45047 14922 40341 57646 12782 33601 9643 11592 13951 10781 40083 5012 4535 6666 48427 61311 64608 47389 1675 56774 29439 35484 6450 61333 55464 29558 13735 6496 5952 38346 15112 8984 8604 556 38919 49646 11419 32187 40899 24862 18578 2804 993 40410 32542 65447 41497 56696 27834 35566 18218 26538 43094 43042 12610 58412 47447 61965 18174 48867 29541 53263 16774 48454 20366 812 20049 8567 33146 49169 13520 35536 6661 55627 37494 8086 58416 44537 4436 51867 63483 19260 56886 35120 4395 47527 39099 20194 7242 51898 8025 51029 10594 64407 27524 31144 25228 45962 35526 58492 27212 17978 62264 11451 62652 2903 45458 51938 48182 50889 57182 10550 145"
+TB = TB "27 57618 25730 32234 62936 31569 25465 21766 38476 13450 57878 17663 64481 56286 54646 40883 20709 36253 16385 2810 47185 35564 25732 5489 56833 64604 51967 58510 24358 3441 34023 31949 17297 62526 62595 41704 16874 45585 30533 60253 13433 29466 6114 51913 46661 10308 11518 34290 27886 22528 59041 2448 49531 56300 29419 60157 57503 42973 42411 40853 42274 8730 2163 49639 35594 29258 13626 14196 40446 61694 45887 47426 30291 13564 6851 59744 43558 49854 2176 44606 27365 20395 11779 54981 20975 42526 37491 2960 1426 6776 9653 37306 54071 5376 42356 61017 58484 37512 7236 58223 28005 55391 39628 54248 7559 55431 37100 3925 62586 37602 33226 22108 45063 33823 8967 21908 4451 42460 11072 42225 53362 18203 55745 10634 45941 63188 41907 45702 35517 55903 53900 46795 43368 28683 49328 21149 16714 43660 10595 17511 35290 48176 24220 39272 64742 7737 51587 39604 50855 50331 9927 39764 16008 43788 "
+TB = TB "28668 8163 978 47747 45958 49843 22474 44487 49006 29354 28691 24300 46845 4672 4259 6803 2216 4195 26674 11283 43912 47604 50831 62524 32768 18596 28889 8523 5799 58703 1736 4078 58824 55765 16185 16849 38935 35826 11103 64938 49025 32549 35775 24262 63580 2672 55636 54756 51490 62159 6973 33602 16465 23872 58159 8354 604 14398 62009 33934 36185 25378 52979 21247 54023 47863 35390 40684 32280 18101 15323 63466 7537 30633 27383 11207 17781 30495 51381 64741 46116 55576 24463 21471 10321 61290 42704 9749 46132 50037 6766 16918 4425 13028 62271 21827 35777 64038 59490 31137 18678 1400 50645 59256 40576 10956 64348 7972 26401 33231 48354 3988 28213 34661 47998 38993 51656 38480 23635 37608 38221 3393 42778 17840 1114 61269 61598 40688 25885 59997 19911 51927 43412 12262 41854 32771 19317 42692 13690 34169 21617 56146 61617 11984 41955 34610 22087 45243 31317 48672 60651 13012 64994 17205 44"
+TB = TB "350 29380 32355 37302 35966 43777 51981 52717 60934 44428 32386 62110 46612 50199 21943 31971 63467 63679 5210 52512 32435 58693 41474 44742 40856 30021 19349 61331 21982 49167 24049 4167 3081 52049 40725 54369 39438 5419 24516 32757 34653 33907 50972 16232 9558 22406 16208 58667 19566 38833 45322 58333 43506 26843 34164 13941 56967 53865 62941 53716 57074 16835 10519 22329 24951 29315 61887 54192 12074 63480 51037 44777 62522 19197 13703 40524 4902 14135 11764 62818 13847 28359 24406 35411 38071 8752 41132 50681 30313 19596 13190 52709 37567 2138 10265 14304 35799 26800 49284 1109 17495 14158 39176 39924 46851 24300 38987 16575 63217 26865 39294 39791 23052 40278 19204 18357 273 27024 451 9235 18619 30575 28323 20010 7361 4075 36469 30518 42975 5540 59945 59311 46553 38007 28204 3082 50244 34669 48994 63908 49785 46797 43337 20560 33398 46975 55930 1722 56009 59976 44753 51380 1807 3241"
+TB = TB "7 35403 57021 60272 4966 18704 17021 45450 3692 28157 23367 54342 55649 4024 802 50647 1574 9444 5987 9676 29220 11964 54331 51448 34523 10062 10710 29659 49293 23108 22552 40613 57635 7359 40076 18225 47814 65159 11036 26952 42369 46194 27670 8187 9128 15537 57973 40736 47146 36773 8743 19426 61596 10053 19203 64803 1439 51254 24424 36749 7615 58217 48954 36198 63995 21804 45745 21351 13458 49075 3204 39671 40464 58750 1593 18052 50700 34885 55329 41374 2137 25671 26278 57290 16086 37662 40472 1545 28650 998 15195 60859 43479 6581 55484 30839 25671 53522 38399 33379 62300 51719 11473 19932 14561 57544 30449 6721 24861 4151 41938 26175 19217 12449 25271 61998 60912 40866 40637 59994 52089 9014 11290 45923 44115 22133 10571 47102 29340 35006 11305 49897 46471 21759 5220 13031 7676 18288 11804 40525 26434 25996 34594 62750 1377 8874 48789 40774 55765 8279 15714 27042 35311 27462 30441 6423"
+TB = TB "7 46999 1616 5802 35219 5631 36386 30135 64392 10233 49355 5493 58137 63237 35161 53025 13322 10124 15940 31836 28475 4822 24680 19796 50648 44579 20913 10663 51464 35374 34382 15913 47184 9947 10854 5165 55168 30299 17604 44311 53741 58146 3688 7957 7806 15811 37098 9115 32526 34657 56476 53013 54347 26712 3566 34228 8670 4628 40523 43372 23642 1492 45882 6430 62523 6556 28176 51649 28162 10478 50555 62021 25935 17897 32989 62443 33441 22818 26111 35475 12842 31315 5714 30916 28558 2423 56935 12381 11988 63622 46937 56266 12279 18935 19929 33295 60372 11101 17574 27845 36036 31566 23955 30142 5331 8540 6939 6984 1516 30778 1772 5124 12688 32270 24400 17654 20506 59967 53551 4976 5552 35942 24474 47203 7183 46029 56335 65321 5366 29569 41309 2040 25315 61132 61611 5342 59062 2488 26005 9437 42018 13369 12787 50232 6297 37712 15583 16937 58085 7361 14604 59376 33363 52210 29482 57839 2751"
+TB = TB "3 7979 5619 57887 24986 54818 63868 53184 23048 29291 46228 49238 61079 19748 19633 14537 11588 48133 49724 19007 16999 24789 13815 41737 27861 25903 37818 23632 19881 2949 53654 34592 55404 11280 55046 62305 39396 29243 15655 53530 16584 12157 52811 35352 20845 50131 45818 17597 15611 27416 3515 11417 3238 38472 16204 60720 2950 52768 58713 58075 38307 19691 20018 34672 7309 8653 55970 22929 20192 30144 48557 8356 13913 54187 60797 40933 10216 7636 19434 3835 17178 36065 22678 56925 17075 42275 55689 44849 45460 49214 8116 37262 47033 27500 13808 12350 43202 57442 62756 13310 23488 20782 20414 26922 11380 62742 64269 1660 39890 8325 55039 20890 48462 55373 19626 2651 61741 64439 25611 16787 50163 57302 62085 61323 10668 263 29762 9214 19673 11297 62810 65317 4040 62223 62481 55163 11124 10936 60359 6664 36215 29861 23463 193 20736 35392 5331 38129 11052 53414 31415 8144 26649 40823 6152"
+TB = TB "6 12742 3347 36572 15251 57412 18086 25518 22862 7069 21477 49476 22780 23219 43857 39512 34363 64338 15599 360 45585 18234 51425 60822 47700 60694 13978 10682 30365 9793 8803 52626 24879 58520 60121 6296 36428 34331 62992 38330 35796 50068 17221 16370 42907 46377 15784 48650 25162 41656 14103 38004 32640 12123 31585 8586 44455 48786 14961 64916 29808 61335 37857 61229 48210 11711 4775 25272 2887 64482 19267 16116 30039 41300 6352 35260 26827 61824 2674 47076 8547 53360 44879 37615 23252 46353 35395 35915 22055 14413 30046 49328 33297 32981 53027 46282 19053 51751 7017 60658 61876 44577 45848 946 62489 36228 16783 40720 63636 50456 25248 55575 24543 51003 49424 60454 52214 51598 64866 26963 55248 5564 22526 1556 56072 51319 5525 50759 23688 24811 49389 32910 7745 974 17962 57983 17189 18945 42236 42235 41421 31073 17351 26151 19435 8301 42897 16845 10004 18417 7097 12088 63456 45161 5700"
+TB = TB "0 52103 18521 28271 25460 14676 60518 18311 47479 24865 10163 7359 33451 17633 59669 51838 23387 32664 22125 16573 56218 27999 13210 16933 49827 12232 9604 19664 19005 28913 22 3404 34422 39789 42188 39561 21945 44336 25159 52196 27282 27471 35600 35468 36623 22286 13223 55654 19649 59568 42728 53757 19058 16570 19686 8541 13144 63052 12912 55123 47613 38949 19946 19732 50048 26365 44829 41914 51254 19664 63293 6920 65353 40295 40890 22079 25836 23288 44200 5495 31555 3083 35966 58906 60426 43237 38581 52670 37458 36381 4613 58118 24312 5006 27849 30760 52208 9531 25796 3971 37248 955 37063 62051 15283 44318 52644 20156 53739 34213 37283 45196 18268 46659 37208 24796 4123 11168 38870 14781 64480 50434 40342 28626 42812 12632 8385 47358 25448 57360 57147 64525 11112 37877 11173 54215 31012 43128 57221 31851 35283 21281 50762 38469 10097 33358 52379 22739 56465 28290 30177 39806 7360 57581"
+TB = TB " 51702 48974 62600 12896 33766 65462 51227 42224 50945 34849 17218 34845 7497 60065 32495 31144 43897 13423 32902 14724 25662 43459 57427 63174 41043 57408 54458 57849 29696 3368 42300 48458 61789 42124 19695 4585 62476 30413 3649 32499 12353 16130 21448 19687 18751 37252 5834 10869 34889 23074 756 26116 44858 38848 59700 35363 36071 53467 41138 59143 13836 20258 53633 8242 56249 46215 9213 52054 45305 50897 51029 11205 62595 34630 4066 30554 62847 15814 49865 3873 52201 34748 6168 60133 42673 56211 43146 43130 18999 62837 11907 29591 48980 10129 38445 57004 37558 26110 49829 23987 13370 30325 13166 7287 58436 23596 6741 53579 9034 28630 20126 4290 51208 7717 12692 55436 7407 32404 17727 58553 43450 49063 20841 56069 45503 25174 28422 54421 27860 33630 1165 10568 53149 32059 16644 6150 1875 33352 34700 2193 63940 62402 10605 10671 48881 7532 60737 21945 55971 42365 7391 36922 51185 20295"
+TB = TB " 47373 6525 32719 17669 64018 51731 47909 49445 18143 55287 55027 23503 10430 12599 4091 27890 47434 41926 38289 38467 24517 17457 65411 10038 37494 42884 38519 42707 62964 50007 47155 62138 1435 8836 37388 33354 60639 11559 47805 26296 34838 39691 33908 26447 35390 26492 35844 11764 42347 515 12040 29920 65243 47303 24445 12677 56749 29385 40566 20086 48048 47140 24933 42179 8869 15249 57711 64410 29313 1684 1394 7872 1635 56963 36994 17081 11141 47894 7289 16561 1619 23177 12145 17006 58307 30086 32934 59873 45898 26075 21546 20603 47277 58505 37162 8799 27073 12307 819 13138 60638 54072 15591 51768 20950 53530 28702 24245 49347 64459 26300 18702 23448 5382 45412 59607 33820 15898 3646 62200 64757 30358 42143 25300 63281 62753 57063 34541 23316 30512 30340 36915 43070 62319 16075 22041 54066 54087 13291 53643 26809 56744 20816 28409 57649 39948 40569 53752 50296 2209 7328 32732 57421 7"
+TB = TB "276 36598 30855 55670 8160 47378 40034 36175 48608 22286 27342 40431 4656 5164 56915 49953 31602 16221 46795 13683 49946 7890 32665 46230 54607 56667 23426 64686 33071 21024 22876 4743 29035 48205 3208 44200 24392 48995 14935 25843 57125 33268 31873 59050 39940 46515 6353 7622 62352 56995 56669 28027 64361 4074 35587 64105 16396 48586 40209 42391 36776 47245 15311 28400 65351 59267 43609 40982 35061 13331 64429 47618 23562 18426 10817 17678 55345 38608 55852 32209 12519 10925 12449 28368 12295 4837 57252 16126 60644 61379 37095 49826 59849 6999 32002 39229 46232 61879 58333 19838 33899 23624 23445 34142 44668 12717 38289 31355 30498 58471 33936 59487 42508 13224 10296 1580 12211 15650 64346 14316 46676 5502 22146 2162 30461 28955 30295 3020 19159 37690 52845 26049 64574 48033 43470 7325 54289 39216 4058 19923 39555 46459 53741 35767 23852 39264 43139 20684 35905 27789 35004 14627 44396 3"
+TB = TB "5617 29557 34848 10642 29955 54330 40939 38378 53126 30990 21138 7163 33015 22949 56853 40785 36879 3962 14838 40290 50330 62532 60662 55421 54849 58176 45107 4134 10412 7867 54188 14928 39433 65305 42382 59497 21476 41664 54974 16717 13738 45150 17567 26452 19530 64459 32096 63554 2201 49756 27102 50606 22152 55268 922 26182 3996 18215 34970 59506 46346 3578 5032 28729 14807 64185 578 5810 28996 20156 47848 54008 20512 8892 14662 40305 43750 44010 4114 16114 54174 15404 35483 44793 26924 44135 19502 30950 8932 24930 43357 46760 52264 65485 51301 61544 36038 24980 64438 18595 2956 633 39878 37667 15341 64164 65085 30632 28742 38772 2237 15943 51834 24451 11901 17224 59874 5000 8650 617 30193 53786 47846 41307 61873 30025 48079 35750 60348 43460 28023 15026 45905 62430 48054 32660 53037 64827 15836 18174 17623 64131 64939 54004 58693 47827 23863 63710 52110 47692 4827 55665 5374 44453 199"
+TB = TB "03 35791 42466 383 30275 32801 60122 43978 23199 19391 4724 61366 22926 20804 51339 62093 42373 45956 36958 12244 22231 29663 29270 12440 53377 26397 15526 57745 46491 33353 10560 6692 29247 8048 33683 55865 51237 45594 29962 27902 28260 62699 42856 37574 59685 18377 56075 17040 25797 16692 64392 63954 7962 51351 35539 25770 52540 62187 60113 9787 49507 13172 7731 46544 44300 15986 31227 59754 31023 17082 41612 17312 18931 2110 42019 61408 29798 27441 17583 26867 19786 16306 6107 52734 50726 29173 64546 26251 32755 9430 55612 24654 2592 63572 50181 12729 11903 41560 18313 54123 39976 20163 4116 3354 55200 60858 25283 26172 7609 28486 48971 16466 9707 6285 10179 9050 52315 39359 62265 59172 3272 29143 59069 34347 64609 37040 19793 65231 29333 5538 50271 25598 45329 29906 30526 42010 59661 4829 48137 37697 50012 43651 56058 21891 1780 1524 44555 48275 62188 50215 43062 53107 37542 11374 27"
+TB = TB "621 2802 31958 18870 29227 57494 63200 174 44371 62641 36552 37444 21481 20947 28752 20319 13860 48546 56818 20850 7756 14436 58118 3503 46510 53366 39807 1071 11795 47856 34957 31673 25939 61367 42838 61155 12311 10412 53164 41428 27664 29748 42916 34086 23744 45023 65402 63019 680 4658 58394 51202 47842 7901 63556 54787 44845 36768 6423 19568 27518 14048 13216 29659 62546 3141 48380 22030 19846 17168 30949 3357 46353 38421 29771 9668 56882 26288 13882 27311 18171 2634 41500 34039 9908 46222 6957 8608 45302 1771 3992 35707 58372 49156 63080 65238 7117 25619 15787 19789 5440 64192 3668 29280 2496 65421 15633 4128 60847 6496 22268 14199 54415 17053 34830 34893 41450 20388 44393 36132 60145 32681 58895 44566 22412 19354 19306 13622 18931 32392 1022 17007 33243 14950 61604 36777 32052 25154 6819 42850 43712 61330 3455 27586 64343 39483 53711 22445 21423 57359 6187 39566 5152 43529 2765 2599"
+TB = TB "1 57200 28090 41945 40575 58059 6259 8937 44632 50615 5560 2431 22845 48929 27475 38298 34005 31722 48998 48812 61108 40783 53600 9501 51912 45172 27045 60595 21272 25905 24877 54240 54304 44732 26278 29233 26717 38238 26688 16680 7594 9244 17743 32394 42454 27968 36158 29755 41355 25503 57657 32194 38030 40608 25460 56975 21099 51295 43988 11774 11649 42900 29469 34419 26605 3549 39580 9478 43071 47700 25598 25134 63050 44754 18267 43926 46090 2769 6823 60516 63761 51949 63404 38300 28922 39374 25464 9609 4250 20452 59836 31204 7161 57552 31692 55742 47973 49779 10561 13918 47843 52260 18839 8510 35592 53179 8431 64087 48598 49584 56806 22604 26743 14556 25818 59963 34978 1238 24317 18311 36329 62345 24082 40545 19490 50931 33325 36065 12997 43365 544 19856 4624 36692 49141 3120 28483 29096 52380 37341 5226 63407 27043 12945 30560 886 26363 5200 13363 22096 63674 64583 23826 62062 19848"
+TB = TB " 33922 56861 31343 21224 28100 55375 15655 29180 64528 7195 3764 32870 2641 14765 16861 12098 24201 23974 36845 52897 5 46595 11834 35280 24235 5812 987 22835 26660 16563 1028 62932 51734 46822 50072 36450 56179 41208 3914 46696 63236 14133 21419 58059 18773 94 62640 37098 28714 53296 48905 20137 9403 52808 20132 59620 23384 33310 27146 2730 43362 4477 64142 8336 10497 32912 49926 7016 29810 2894 32407 44810 63851 915 16524 60340 62040 60466 54834 38987 61710 4441 39672 32893 4540 46117 65280 57438 20514 25008 61478 12009 33190 10747 34106 15685 50089 63323 49518 42681 37088 20826 6662 33297 4702 60924 5193 34593 33553 43018 58164 20045 31101 25469 2445 9994 25925 65395 14829 24831 19099 40299 63679 60221 22010 3681 33631 2761 49385 25611 19305 20672 39688 16360 63283 64036 29362 23656 31513 55468 54580 15616 11046 54920 43069 566 8995 57349 10514 52634 9635 8120 55076 16274 40124 26951 "
+TB = TB "15837 14572 65318 14494 26561 7859 60012 59903 41182 37363 20677 4410 44958 47024 12556 53200 6857 12778 8649 24091 61429 18604 12038 55918 65076 59917 49497 30941 12940 5339 64327 46581 47722 59123 44277 37913 6951 50796 53591 45468 56187 63771 58323 18235 29857 60977 62741 2209 32390 6978 36977 22106 61231 34365 23668 29147 22874 34523 27846 18172 36732 45143 7978 16804 48166 201 16905 15090 43802 46025 13309 4930 3929 46599 62377 30832 62275 57130 62386 14769 29355 19124 55822 24595 51862 62233 6230 42155 24492 63729 16354 64217 5214 43059 16375 39444 14232 61854 7102 47092 41997 35067 11591 59163 30594 64827 31647 64488 18066 57072 55742 20926 65136 2706 45260 40326 13364 36893 40382 58406 41206 65168 51279 37809 15472 50232 45263 40458 63475 40696 30137 38056 32289 31696 58663 31828 63649 9409 59217 17446 16726 42398 20467 35024 37253 11839 8310 51797 48882 16178 47790 50883 36534 5"
+TB = TB "2415 59639 4878 35267 36478 11078 2540 9721 48166 48500 16319 29649 45681 10760 34896 54569 15600 29183 47922 49253 60271 57138 5129 26512 29977 6003 8531 17020 3489 7537 37867 16168 16654 41584 46577 22295 43314 18507 32413 11048 22379 50347 63619 52372 5552 57461 33905 43860 22031 306 44775 60538 56733 61416 46177 45520 18570 61960 24710 17899 54291 14196 35483 48835 17184 11938 58413 13823 55076 30439 60337 3608 51756 5742 14401 48693 54130 41729 39975 53471 58153 6492 29976 65025 51865 39115 8252 52953 35316 49574 34009 846 46985 29589 42996 55164 58284 20828 21368 52543 41483 37600 10710 19313 23012 29056 49104 61849 26419 15893 37581 5146 39417 35969 17218 50920 2025 37356 18408 44804 30174 14691 18192 35969 1928 13350 57920 6 34633 29541 852 32564 8138 39441 18486 21277 28207 2000 14391 4316 40829 33300 56426 61234 51669 34168 51723 63821 52662 23397 35402 28538 39715 61842 10367 "
+TB = TB "21854 18625 30922 34920 56109 44912 64457 24497 55957 45407 62607 57343 64097 36786 21085 64920 51624 22512 7797 39496 38787 9990 15146 39851 51550 41507 57339 38249 11617 3947 3448 37764 60164 9146 42456 60074 2298 14919 51724 47021 13378 6066 52188 5012 27919 7570 43668 45633 21021 7650 18933 55925 35330 58548 13513 61045 25960 18106 3566 7646 8420 8633 32493 34218 4648 47865 22506 13448 10994 20171 2689 35117 47147 37352 28287 1555 12717 18772 60429 2153 7391 11781 18884 21754 39761 33340 44490 52039 47130 9822 118 28832 30112 39798 35164 21874 20111 38593 57184 40218 41562 11270 30611 1625 43290 22741 48415 45788 16265 56947 827 4739 27181 39869 3598 46082 14406 32056 29015 59568 51134 42549 18021 33967 32095 13533 3754 21660 683 59502 45199 62111 1738 3420 28097 43046 62623 12104 57981 9685 7091 59123 62569 41707 43243 898 38873 34478 1271 13887 62539 52114 30454 45 38484 14619 9053"
+TB = TB " 17458 48524 10174 22558 14181 26832 31536 55342 7618 12533 22045 15721 45554 17729 35392 33998 6976 64288 27173 25385 24608 3611 20504 17365 23796 37914 7701 16391 53354 13203 62838 46116 6607 60412 23050 41033 58665 17882 41685 21530 51002 42856 42369 2663 57493 35614 45032 64714 21176 36724 25207 33788 2948 7162 17595 11300 28296 32602 23922 30572 21818 48736 20044 4232 6889 45816 57685 31379 6944 41891 23940 12036 46875 15715 64430 47290 24595 60353 43676 2257 53702 41935 64666 55085 53132 22892 7743 45580 55830 9560 9749 2412 34220 45517 28080 14298 11190 3651 13483 21476 4809 62913 43508 18186 10858 32896 65105 30555 2839 64459 21589 11191 49525 30868 20241 15335 21578 18910 23390 60444 8899 13679 3550 22217 474 58986 57962 55772 13823 24917 43835 17190 51535 891 8621 2689 502 39597 56636 25633 41744 61029 20241 52352 44474 65024 18257 37246 54210 13705 58472 16229 29140 53572 6413"
+TB = TB "9 8950 4516 38899 8198 30507 8096 32079 59453 5225 22962 31743 51856 10206 50246 43517 60669 37496 23289 51387 35634 42748 20928 20588 8856 64607 40315 9294 8743 52668 48269 41161 55555 40807 42368 44268 35094 48087 19525 17226 65267 11597 50483 38425 4724 2231 1889 25929 30772 20446 21240 25710 17648 24334 39813 45818 44193 52286 47962 60881 40768 1914 23728 54609 13341 50054 30513 49007 16738 63204 32055 12636 12540 18740 48674 22398 1990 21237 4923 40036 3031 39472 9962 2971 27972 23282 35577 9188 56472 2283 38170 45962 62428 27471 52591 50082 51949 12029 21847 61403 46664 22237 1084 27170 45669 12550 31915 59298 9410 52172 17885 17317 59137 19783 57916 14506 4631 36931 51570 37721 54101 16917 24430 52957 53419 17698 55497 63032 61598 43810 64505 58655 31709 46470 38381 9880 31394 34599 21262 24408 51168 13043 34977 37593 54293 62851 18485 46214 31929 14681 36704 43938 3420 2678 32133"
+TB = TB " 13853 47484 65247 1873 25482 30160 12222 60294 15684 44321 39291 22909 16995 52097 43051 34299 8693 24106 55064 61056 13394 58034 15060 36749 37741 25037 2667 44712 4010 21374 13152 26048 37179 59553 33889 59812 21894 44433 51501 51687 31712 6524 59099 1142 13025 39167 13514 63703 5528 22035 24853 12971 32827 43276 24946 10575 26884 61963 18774 10683 35947 40012 15932 41796 15548 29266 19087 6831 49877 16447 25401 63898 51872 9803 52935 25655 51871 63543 21576 5480 32900 15287 48610 4486 41615 4035 60383 53070 3322 54303 3548 44602 63385 33668 62545 4276 25919 62702 13430 33597 54031 49909 57806 14560 52915 27707 40496 43592 3410 30295 6351 41858 43832 47022 54212 43488 44721 11015 51533 18340 27618 61649 30268 37373 34453 23288 41587 10909 47380 1338 57366 25067 12459 4305 10314 54094 47560 20633 56933 28372 16643 45594 23042 63720 13896 37903 40100 21854 61609 335 62926 11967 1432 259"
+TB = TB "66 38780 31955 57049 28932 57319 25477 1298 39500 59245 2096 48700 1575 20671 45386 18181 63681 43646 35903 7551 15178 26784 59048 57675 33969 7759 18364 41659 31640 14131 52352 62692 3693 57677 31064 42294 46929 29111 23448 30491 63781 53342 57710 24922 61434 56790 50837 16666 12609 36112 24902 22058 37355 57095 59541 16144 27248 27608 391 62458 64885 36862 3296 1767 60251 57326 10115 47188 26870 9813 30833 28554 37063 49023 62224 37842 53074 20520 64932 1101 64456 3302 37604 65210 52193 52895 49345 5235 64844 4563 32474 34745 10225 20567 55684 55409 588 54483 41332 4463 53099 13615 53881 45631 54016 9510 9201 50776 13899 46857 10935 34841 51088 50482 46783 8097 49886 58561 17302 52970 59800 41588 27342 61195 64642 59687 8784 29343 8975 265 12098 63821 53426 18790 45965 44509 17157 15173 25164 14584 4280 20090 22677 25446 32178 6629 35591 22914 38676 21340 55615 39741 25684 23539 42862 "
+TB = TB "35661 37783 49422 23041 62446 58033 40616 43473 4271 30450 19799 50214 51834 61514 34746 18484 36913 40856 3985 58920 11521 33811 16591 45984 12750 62283 52094 61160 49663 30158 24497 63603 63482 22123 54013 22901 49562 50016 60524 61557 52877 37811 26062 33117 28231 29067 37701 53699 6081 6124 34480 28076 34351 18973 43918 59103 21937 9868 44845 53244 64820 46389 35611 41531 14559 40072 63044 57720 18429 45819 48684 62936 29685 8209 61166 39272 7309 18526 46356 63574 27114 5725 22393 30059 8300 6070 44698 45026 30225 36268 14493 56287 61987 3157 43166 25069 582 30211 1616 41237 23266 6295 14172 51473 60331 30634 22246 12256 39633 60846 17636 11742 63296 35496 13602 57991 33027 40232 52552 64352 44199 62282 62868 2237 52339 48251 35339 43287 30706 36844 57271 38046 30758 31666 54831 61751 53445 30640 43498 35064 31563 23261 55881 38508 57277 4926 28440 60086 51750 393 21169 22004 31559 1"
+TB = TB "6576 40905 9014 46886 19414 47222 21456 37534 22514 1671 62004 52132 49877 27322 19078 4096 38422 31326 11840 31693 18841 52004 37597 6525 27051 4892 36837 62019 11505 24132 52967 40877 31435 33713 45897 32294 64351 45381 54267 57863 32312 60799 44913 61073 62984 23274 26734 62994 28024 29982 24702 11875 12189 47675 10056 52023 34311 22185 62718 27954 111 11145 27940 48474 10624 54464 9170 33684 9550 26715 31466 3217 62847 43754 28533 34831 42509 48987 41779 39628 9451 24042 7386 19659 58334 27471 50458 37697 65263 19533 35756 9720 29745 31180 44240 37317 27128 34791 15802 43892 25476 25516 46986 1302 59634 23588 1018 39134 50897 10387 46348 15695 31483 62240 14924 6329 58580 39628 20394 10766 43714 7985 21804 52327 2215 35819 54886 39482 13824 31055 45901 28219 2465 14355 20084 18993 35903 38964 25884 46919 59559 25910 53959 60345 18023 34731 47272 34042 8040 63555 41101 48269 53281 379"
+TB = TB "38 22005 17929 64557 26231 14544 6855 11612 46052 64236 34881 7476 57806 1030 54197 58086 39813 34663 38694 20555 11075 30849 40195 9511 26489 22119 36873 32306 48373 45058 19035 61464 55938 54832 33590 18920 25767 61573 6923 37584 43496 14031 62570 37984 25335 33956 47272 26624 26227 49258 39330 40797 46326 45313 29383 6833 50588 21281 50947 63129 48159 60691 51732 2970 24234 57258 61115 37318 26646 20276 58626 34906 29040 51573 45725 56286 46089 52209 43160 21941 52178 42176 57300 435 17188 55678 5656 14433 59294 22462 14196 62442 58054 48160 8014 24724 31625 21444 62728 8664 4962 47348 979 32381 18458 61954 17710 52280 28653 43977 40326 20689 53333 50732 11619 33787 22158 31617 22704 48480 31670 28787 29169 25218 22484 33778 6637 50452 32217 2543 5348 40677 32311 63558 8126 63374 58830 13215 62513 1118 9937 53836 19040 61249 15294 26143 4629 50197 2641 41757 3083 51751 8817 35280 5020"
+TB = TB "5 3037 44690 21945 16682 23970 21196 7013 26850 58020 61157 10699 20494 2336 15696 37511 61238 33394 34001 31180 23846 58930 21794 14439 62605 54836 34860 58581 34860 7574 1225 23670 21334 32523 4259 54321 45971 15411 14725 38622 25648 19403 21406 40784 9633 13761 2663 35954 63007 47829 50141 5823 6588 11324 20054 26070 16997 39293 17273 18768 847 43813 14638 5136 38902 8034 28008 4840 53578 48888 53515 7675 21845 54848 64426 3396 53949 21450 51798 3365 19726 24785 18175 48377 59813 12748 14182 48882 11369 32558 19281 3470 26490 20028 53454 27568 11978 42949 7336 53305 35272 6691 7494 32395 20851 16662 33969 42758 19344 28937 16775 26197 50758 30454 51288 54202 7694 56874 28299 51863 26245 43039 34076 62988 54833 18601 14054 13161 6968 38312 19645 63379 9039 22668 32817 26843 34908 22019 18631 23578 30775 40055 47126 34569 31483 64668 30258 54443 2050 61465 48414 19584 30128 24722 41474 "
+TB = TB "13952 20962 31000 61193 22681 54267 2895 1971 44210 16284 21425 32608 31824 15638 15513 15228 36254 20611 61935 65116 2770 65030 62502 50379 36898 24681 47220 64736 16446 30322 41458 52378 21474 18992 49995 32159 53477 45995 32329 14342 4934 8587 39174 29862 35839 16569 37281 28323 58236 22033 21214 7058 57995 22729 44318 7465 30625 60112 49091 59683 47645 13946 40797 3721 44979 28975 49646 27334 30087 28468 1160 49603 21685 27943 45523 43267 6347 24528 45931 28985 26986 21692 39754 1063 20894 1629 56196 44887 47203 55842 54941 48152 27348 1972 29115 25848 49813 44305 16845 49307 20540 46924 29298 20509 18106 53942 29412 52391 20531 29053 62583 40279 62431 50220 65262 27332 22296 16622 17243 20285 38834 12522 41313 17454 17724 50017 62136 18148 25726 57807 21293 55791 25804 51535 64243 45881 6190 37612 20081 59908 62175 60840 17867 35292 21400 11309 52069 33918 54092 30395 36453 39433 54"
+TB = TB "750 46574 52398 33837 49041 43133 24652 59885 32233 40052 13883 40785 33937 35572 8418 42386 29305 24220 36518 21297 44524 45875 7668 29663 2837 42951 6978 27708 21999 13581 59886 15273 1418 36013 63562 53889 57465 42235 21270 32997 4514 28437 51647 20782 34318 19066 30529 1124 55619 11215 46450 6074 64728 26839 25373 33526 8434 58073 52109 21450 34479 24913 58316 18527 24732 59607 15547 56841 8228 20616 60771 3941 16087 20252 15259 8489 20009 37603 39947 62781 4989 23260 19165 19733 60635 53811 29882 34356 6717 628 36961 62482 9076 10517 4610 18393 5666 20777 49600 4896 1202 39067 19017 33097 52039 37647 55909 18313 27131 8543 60822 52406 44415 57807 15612 31677 104 9551 58452 5049 45828 64989 23958 8594 24046 40064 8440 1602 23803 43301 26905 57651 59619 1317 38051 24274 26712 40033 26144 11397 28129 17252 3216 34852 61476 3444 56008 63263 62240 43331 31615 11302 54664 18986 2596 30389"
+TB = TB " 28708 19253 61156 8792 58460 12704 32464 34068 48495 53735 46114 41223 22898 21628 58655 13373 51663 52591 41563 6222 2428 8942 36009 39430 43518 39091 42543 4999 9659 39467 7216 30128 50926 43077 41810 64427 19194 28691 3430 39999 33354 63692 62153 60001 26225 52953 4387 17003 50368 19499 57862 36620 24026 19143 44682 63696 35587 53278 18313 48839 12248 26680 28042 50265 6503 56299 37525 51598 13426 18563 45057 6184 2049 38775 50436 58627 41668 31626 8376 49783 57431 5981 12387 33501 36837 14643 7125 41028 24425 44527 3345 30398 37271 64073 62918 55981 58392 25872 10034 36314 25180 14660 12743 1827 17155 27917 12980 23820 53201 658 14753 7658 39318 16758 7927 29166 5983 37616 41146 275 2293 34994 13303 10013 29096 30026 64387 34681 5769 60940 24831 51348 63012 20248 2034 29309 2780 50918 41908 37889 26658 64430 48737 59248 25423 4799 59328 14061 48211 2272 6977 31870 13541 4459 26785 2"
+TB = TB "2583 52577 11169 14593 50862 48422 41305 11404 50598 52431 32544 33853 44205 33275 40161 820 9487 25963 61295 60212 39886 3113 36918 26343 19760 20465 14838 62726 56698 7753 30018 39816 34564 61624 65369 42571 13755 47091 41667 165 14874 18607 61789 3578 44602 43745 30769 15370 42888 36060 22797 18482 39004 60658 13613 39223 39931 6162 39383 1681 24524 55687 59136 55111 13976 49132 57497 1799 8084 852 59034 45480 53511 15870 62144 52816 54412 60888 51972 57909 61956 53583 27521 1758 2654 50272 23715 23712 25419 56711 31396 170 64390 18455 34212 49167 29545 50071 51484 56021 40465 4053 20086 35988 44383 4143 52129 14454 43606 55359 50170 42068 4281 13088 53689 7895 47241 36 6695 41217 54084 44044 53468 1508 10788 60266 8432 21173 9594 12823 1008 14891 13915 45845 50584 2853 753 41784 48116 20383 183 57104 47863 61819 5994 37613 24849 55280 55329 59822 16286 59088 50696 50114 43003 25721 5"
+TB = TB "9344 33599 53524 19786 12473 24007 61797 1587 1085 57117 49839 61967 23138 46477 9229 62256 35899 40965 8860 64637 55798 51085 58693 5630 36058 23497 33416 20510 44036 53318 32997 16879 4347 17938 40777 21885 16257 47221 46770 19125 60913 34328 1506 40154 4455 56313 48625 55739 32548 23359 22937 8462 59796 12944 50851 21846 37476 64925 24959 57252 17174 41987 32300 13814 53953 42741 46018 59186 26353 46806 41102 25476 34962 11717 32164 45779 60301 957 27292 60819 54031 8078 34410 5066 57395 57469 47552 52973 13748 15953 17108 35063 54860 3783 55975 62249 18993 39496 15889 3398 56783 28877 37704 38798 51723 35129 2740 50646 62470 37752 60388 38317 63042 38680 26023 2427 41505 36516 36907 37835 24539 31597 17036 61554 9430 58644 19899 31822 34015 11701 31768 61162 7015 59412 56330 54192 33579 36403 45245 50219 29276 33458 3827 15213 25163 36092 35572 34193 31899 36580 23507 57225 34288 494"
+TB = TB "89 53435 35765 38576 22620 13594 33181 59613 5451 33421 27267 25558 50025 19877 10652 18853 10385 5219 59980 39173 44167 52466 62460 38416 57658 56435 8581 520 62415 6823 52581 32102 18066 55412 42113 35770 10265 15417 27290 1069 16212 4010 64601 24679 45294 18703 4317 5898 43716 19834 39855 33310 3445 18416 28065 55256 14457 42812 22752 52599 42507 39064 34409 18155 22922 54490 44668 63607 391 60904 17037 9045 10993 9053 13002 30196 42160 19180 49368 35155 54109 53361 18638 60862 32286 13401 34428 18017 6663 23255 14044 25035 40552 57783 37790 40027 23392 28907 3678 8834 10280 26985 43129 47993 31656 47814 50711 44565 5421 9458 6474 13681 57043 33477 14837 64405 37364 36567 11162 61223 33443 17998 1090 64193 34739 22087 42979 56998 41831 44423 91 41181 413 56672 3900 1535 42387 29802 12399 38689 45712 7896 38687 52695 47186 50252 17681 39261 38747 61917 60267 56717 22314 63107 9729 4571"
+TB = TB "8 53332 5191 8466 613 17103 9217 62710 39466 58279 12667 25703 31541 44946 53969 61518 46497 25908 57807 36502 18354 44866 47411 22701 13614 1335 49051 18638 61946 38511 2626 36339 59844 59272 1830 9118 18608 55195 22690 23657 20110 20113 11861 8743 27167 32272 47989 6428 50489 24433 24617 20362 35818 63253 13987 9651 18208 10103 41232 11392 17427 2571 63140 5330 53322 17368 48867 5029 17666 58532 35935 37814 22450 13897 53580 23973 9612 9944 36746 29974 49304 60227 59556 46165 58636 45547 5283 25606 43621 30380 21622 16256 37375 35661 1540 26963 22995 20888 47594 36923 44159 40799 40553 37797 35072 14605 18729 7669 64051 36069 47640 33341 10267 9040 62065 21876 18570 777 45568 61713 30910 60718 6226 28090 41046 50678 54041 43080 22978 35915 5897 61870 54655 34843 20603 30077 17745 60744 26745 55259 52267 34089 3228 3296 35523 60369 38914 64307 36364 8135 23283 9484 64937 1271 47337 3403"
+TB = TB "0 32998 40958 32262 42401 34255 28722 61828 56982 7791 16356 47873 52458 53902 34596 17735 12135 28018 47293 63458 31659 63435 64702 35504 3435 51957 6571 13516 39910 38023 657 47808 49390 12470 15313 65245 40731 9665 8918 45985 9434 28218 46112 12924 18091 17059 21840 13171 9005 60033 3769 57781 36314 40557 52127 62725 48668 45030 52173 57509 59476 19802 17235 33027 61929 14652 13327 12376 42791 10132 36093 20620 29481 39373 21390 34922 59157 10552 25886 23183 18765 8289 26955 33377 59616 58314 50187 42751 2417 3457 17757 14644 22116 64751 29688 19801 4290 42544 47928 50231 42514 17502 37617 43022 20217 18201 7908 18658 43430 49510 3357 65226 12130 35747 38679 55696 27075 29477 40950 15064 60554 36762 36994 54956 31968 12750 23701 6658 45757 43933 47888 17426 23579 19470 44782 6349 14453 26794 39155 22478 34782 48762 48018 31010 8693 18441 61812 17561 26069 4141 55779 16508 30587 60070 "
+TB = TB "59206 10894 2521 9619 23563 4997 65158 36527 25995 62463 9878 20961 6716 53020 35183 36630 64595 24958 36238 8934 24841 50063 7379 49609 55018 837 33989 23841 42016 17089 25087 43430 33328 7005 31604 39865 35826 57017 62841 55703 39167 4727 14695 45537 62716 26713 28129 15231 60018 41869 50871 5007 62715 57586 30675 64004 41296 36666 39751 48877 27056 6023 23446 8241 7556 61131 26320 56262 42414 50798 44969 5841 64173 23431 26449 2441 5508 51380 55335 8429 51364 31665 24091 58813 56360 15531 36512 35031 54353 34639 64589 53136 49710 7191 12134 47599 12943 65207 56554 45555 12572 57442 13432 17130 992 59294 47099 43259 10408 18858 64258 7051 47342 47940 20660 10259 15637 3743 3668 5026 2474 5345 18661 48190 40031 17971 5935 64510 41852 21752 56717 46249 63743 52734 31491 3573 9223 28754 51764 17942 39359 37457 2917 9547 60996 12504 52782 42225 16731 10493 42076 26282 24195 53951 52273 622"
+TB = TB "27 22962 39659 36388 14209 22265 5405 34932 4645 8841 36058 15136 46511 21493 19201 40863 4284 17788 41987 24746 52574 768 48544 21154 26689 42819 15280 58448 22721 31857 17918 58176 25257 5548 57559 56488 53058 37729 56456 42019 7632 51729 13201 9621 29502 17673 63266 52507 11950 24149 63655 25256 22276 19963 42908 42657 50502 41643 11748 8543 42966 19916 56948 60990 55135 18750 13773 48089 49002 44431 30823 8843 2512 18929 52410 11085 5212 27882 56741 11998 31104 1325 19460 13230 943 57106 4177 18558 6393 12484 54232 13374 60038 1173 55630 29018 33355 59717 23237 51082 24159 35987 1818 13952 17345 62853 20113 32118 57182 61010 34800 19894 7453 65231 7712 32429 42628 24553 47508 17724 45066 46683 50239 7334 12501 54550 39562 39171 54853 38855 16877 3239 59243 62555 5185 24910 36413 6013 16064 42479 2066 17895 8293 58214 48232 41566 9644 1493 33402 37230 1051 4547 49228 34443 45066 32090"
+TB = TB " 59973 7808 32945 4767 21591 33451 34900 26172 33030 50214 61232 3744 60784 38951 45811 36919 25360 22591 20015 50139 1656 10929 62795 4259 5829 28782 56619 28823 21058 44822 2697 54391 5137 14094 20830 38164 6383 3493 29445 44323 30874 7302 41000 8027 1293 42327 16299 21443 34995 16407 38499 16852 28475 41315 62494 14331 1545 3963 15253 1910 36177 44202 48130 48976 45510 28257 49523 49829 26117 62570 27760 43281 12484 13167 26 22937 25626 20555 15419 19851 27522 12649 21767 14874 65067 58960 24528 24666 44436 17956 53044 58459 7119 17151 8929 13829 45579 1411 37179 3782 41825 41956 19932 34560 54231 45097 30396 38068 42130 34947 203 13649 41435 33513 1124 7252 14001 56072 63467 58205 56759 27557 42997 11701 35462 29423 49243 37403 53583 36316 63038 54935 11489 6453 65047 1606 28550 6316 49335 25567 7656 53331 38199 58107 27363 53267 44819 18462 54007 36427 61770 57370 29932 35065 20383 "
+TB = TB "18926 62243 37550 42182 55140 44969 7683 46143 17468 4129 29550 49054 49351 31026 39861 37585 29431 20812 1300 38981 7149 3255 17605 1702 42219 52957 20221 47208 33364 56030 51674 29913 18363 22037 46041 58604 11592 41631 49498 40177 44540 11145 30790 8262 3258 19454 18335 39611 39693 18280 24124 3361 15993 25660 14172 17613 41901 56387 27328 47973 40443 25324 21959 64377 55919 42465 56952 20273 4649 18531 19824 11368 2786 49198 27672 16437 24849 53741 55661 55432 9056 27755 2707 52309 7065 63807 34313 41973 17266 37828 19913 8522 2812 14703 42687 54983 47624 13794 44834 17768 42708 17389 48620 50040 58337 32285 55754 2706 184 33155 51115 2602 1653 60283 38900 54230 1069 64122 15630 55186 19652 14163 55673 58503 65334 57650 19974 65379 4173 1790 27927 44582 38771 47873 16382 37249 38697 38143 57286 28102 22784 4193 56331 53017 12283 54412 5018 12461 33895 15398 4810 24352 52157 42394 349"
+TB = TB "01 54110 60355 59202 23443 19095 6244 48698 63732 22773 3494 9609 16355 14213 19260 12336 25038 48833 21136 3951 15860 54429 59130 9973 52389 55007 34909 1953 18968 3708 49328 54689 13316 55051 16364 55511 26498 65096 59259 60541 29013 6345 21675 9223 45856 46879 30669 22020 26554 21868 33857 36308 59863 19969 14441 12187 46476 48123 63567 51007 41524 979 15315 34879 65302 27621 33337 57166 59526 62461 22252 21926 33138 6333 51921 14555 6819 9914 47721 33279 43545 31073 10855 52312 1524 22796 30113 22728 42655 30396 17392 27706 31096 37787 35546 3082 38309 36193 14965 21999 47649 33889 8756 16813 60414 62867 22917 23799 37371 44373 44543 9244 58702 6876 47241 1485 9468 20856 6161 38846 2349 64836 11379 45318 11243 36026 23386 55338 60951 49795 380 36827 17134 18224 6551 15940 35139 8680 61793 6631 41727 43733 30222 36010 41452 10340 55066 41407 32578 51955 9969 30086 33522 9838 51901 340"
+TB = TB "36 27380 14171 2417 59130 2627 22220 44019 57592 37317 918 51125 64197 14990 6398 47862 12655 5538 65177 52001 13779 3878 51771 5477 26189 31227 49005 442 39585 47461 19125 41291 43616 46669 49597 28644 56197 37774 8349 59979 45812 12944 44915 58146 63278 10538 57047 19372 40325 45536 9444 61464 433 51872 56 18524 8224 31753 24488 38222 12685 39335 7881 1625 59995 28611 24913 50000 16583 55870 13720 53169 28337 33391 52230 46151 5563 52299 27622 47383 39404 50709 58145 516 52843 20127 11453 26193 59994 26769 41025 62876 62408 23058 11456 44045 60596 61357 29234 12162 25861 50088 1167 29754 38757 63914 18488 53269 56182 4606 59372 42312 31879 25063 32470 4262 23524 24086 19870 42041 57247 301 34091 10136 52118 48975 39913 54611 27497 45196 31161 6538 24793 41840 54219 57915 41985 26790 21193 52351 5892 22281 32587 57193 43966 29972 45240 50217 51803 12818 35647 40445 19750 33959 42040 195"
+TB = TB "86 65262 56393 30553 38140 13223 29615 53450 42500 16233 39321 36037 41474 9928 29501 5239 1746 37934 14084 10343 38890 65069 61731 24501 9981 50958 25284 26316 6609 57990 43967 23777 19186 60698 64734 16839 42291 59245 52512 13412 51997 15669 19122 53054 22238 43771 58660 8231 56707 14435 1444 11237 60944 63797 54371 49146 63910 15253 17652 44600 50334 20379 35721 3032 23014 41541 46352 43155 30656 59891 44101 15853 62995 31674 32266 64590 32648 45309 29979 23978 35937 59112 22051 30229 25786 57004 19416 353 63167 46355 14743 13808 26822 13976 59253 62621 36117 17885 5730 61964 45526 42931 37614 50187 39306 2338 3132 7691 58824 59242 34217 42547 63068 27341 34981 46259 10105 3079 61179 41353 16475 11605 42966 57985 26001 2228 27604 38609 18632 44949 40043 2209 18382 61116 43143 56553 20301 39129 44659 63592 1095 42295 40122 38398 46856 65331 57694 22017 56467 50227 41639 7432 860 19628 "
+TB = TB "61691 52463 24375 8859 42108 43655 62884 60955 4406 6585 6620 35878 20960 60748 7517 55300 20357 17940 16811 1738 29569 53716 61485 35583 10934 36852 8396 58215 15420 21479 49600 57485 13305 30276 18513 48671 47094 33195 7728 28592 3466 35988 55158 21123 12688 3189 28896 55096 44644 50069 41334 22412 8099 20668 40536 58630 24863 26062 2165 59996 40942 38987 20907 17905 38011 60552 40637 64492 46994 23968 22652 35531 61086 13675 22918 23667 9445 15181 64166 22089 19608 33856 52987 9951 21513 65076 7200 36329 31171 18558 25092 9998 22657 18601 31571 43107 1895 35759 41996 29053 56403 51440 20238 47198 60339 24582 17148 30719 1657 25298 38393 58755 54538 48597 24980 43178 11343 6028 30402 5992 15039 32079 13607 55377 58856 56152 18978 13154 49040 39309 44900 63016 32702 46098 50114 43956 8 30550 42652 4982 56634 17294 16210 41094 30344 19529 14959 21622 4719 5697 36298 2905 24185 17870 3223"
+TB = TB "0 20887 17682 41767 23377 29691 63385 47651 31082 1397 46986 37458 1554 40803 798 413 27833 10642 498 34116 914 24980 28362 43359 55935 9868 25414 5819 23231 56486 36549 58720 44068 48181 48274 40261 29320 39001 48081 65243 11310 65226 54087 7062 35307 7754 52643 36687 51399 48869 39774 52364 39240 46167 28521 9539 22165 13946 55975 16119 27195 34509 16046 62164 11244 51991 35483 2470 26165 50030 48059 21566 50800 35304 10428 9366 31529 58541 14189 4702 45484 21038 62865 24635 18230 23403 31863 25191 39980 5179 36394 56933 51857 46235 56442 28307 10850 51087 59387 869 34354 28560 28145 44485 40412 47561 37017 49104 16689 3546 60293 7792 15345 21281 45903 1475 16935 19833 2094 15442 8634 60393 58407 31875 30370 34744 24299 36052 11805 20761 29333 42725 60666 48273 1916 37228 41687 50893 13697 19822 36030 62956 64835 2366 24327 5394 45399 10232 12287 11595 38765 10675 15705 19329 182 49346"
+TB = TB " 5917 52510 61503 45332 14068 5364 38816 7032 4421 8336 46911 42875 10111 43812 44892 59476 28621 1207 18042 43636 54504 15660 31695 19801 5329 51886 41131 34039 50541 7639 59884 2225 37750 5366 34417 21739 57168 37798 28127 15301 27393 18684 56638 20229 23551 40870 59627 19877 42631 54745 23891 61913 34583 16906 59253 56341 29269 30590 53529 9784 29133 64534 44201 25186 60771 30267 26935 49655 20849 51067 894 35869 7153 33299 48955 33502 25524 58145 32109 7782 3017 30510 29801 56719 64232 24758 20208 43045 25066 5017 56755 44437 62571 5065 49682 34183 37488 60188 32009 34768 4562 12136 28325 5592 42904 4263 60891 46994 46411 2790 25453 17782 11644 61164 32715 32267 19256 1995 4151 43472 41977 41484 5016 40977 53773 1109 30651 44152 64799 59854 35579 17623 23749 51828 30906 28049 5508 56701 18689 7490 12327 29697 19203 63199 60938 23853 62648 13848 21965 45276 18751 22086 20131 1029 3321"
+TB = TB "3 60150 44540 57101 23325 63903 13357 15289 24669 33703 12260 13273 25502 54378 55981 15656 37218 43697 39757 6026 965 3033 59288 23452 29427 53301 19038 13388 13037 17856 23561 2856 37540 62955 56537 51354 20966 64411 22738 48058 30173 47864 16171 41604 65456 31004 19129 39494 31661 49306 57646 54461 2953 63131 1165 47749 46863 35055 8744 6134 52448 50678 17568 34140 49764 27096 60356 22203 55243 2973 46658 27372 59999 9033 9463 59049 34543 22232 58201 25423 19218 64376 47845 3009 31690 13989 7115 22001 50861 28110 56031 57592 24704 59623 40417 31429 45654 27618 26653 20427 30271 60884 57009 37105 58759 30318 10858 57776 53012 8550 9791 34803 50304 43922 7676 35269 30593 36178 49347 8815 41473 7109 26872 29882 13801 35747 35086 41427 39715 17432 46691 31475 55867 40577 31966 22500 27812 21666 55272 15710 36474 37564 27945 17752 53722 12898 51291 62699 61021 25994 13051 44706 30113 59689"
+TB = TB " 40066 36664 36963 55944 20601 49654 23084 23331 44189 17259 42166 21523 19505 2866 57900 17476 6203 39201 33142 86 65490 38147 36283 2884 27835 169 56851 32153 25081 14451 33685 4645 16772 18012 56076 40498 40740 18366 56356 52973 61349 7505 27673 3482 39603 46756 36869 56813 56308 28926 230 27395 37053 55086 51439 6017 11158 40627 38464 13848 684 29467 19141 3654 43268 39034 33000 20408 116 64359 50545 9944 14263 53489 32087 27226 10969 62762 2702 54051 56409 27627 29979 5972 43488 51209 18913 63791 48909 7326 14840 39485 59502 37994 30595 36868 46202 45909 21532 17167 29370 57143 44095 58362 23438 59015 25434 8154 57143 51155 54027 40759 30018 64291 2704 36251 49365 24213 44061 21558 22871 59011 3180 7524 46546 27402 2055 63269 60070 64492 34374 34940 2077 16373 23281 16958 40122 50112 62799 64585 39858 50969 9925 29299 31219 61614 5581 47 1455 6112 10912 6410 30050 44825 1440 32508 2"
+TB = TB "5719 44064 25234 41709 50125 37913 25613 37605 62037 11807 46267 47389 21256 17614 48916 14113 48221 34634 60738 48524 58550 656 43950 47535 11600 6315 18368 48934 27492 52822 45942 39986 22542 57747 40918 3810 32112 22123 7916 17018 4797 17830 25066 14917 59895 2417 2121 31400 21857 6866 56266 41899 19034 46764 33668 45478 22718 17484 2020 16098 30258 15204 3146 21715 59535 33581 52764 23309 63329 22782 38717 44464 12135 61811 50126 7708 45703 22174 31383 53922 60803 54586 43865 4788 53529 37261 42037 19577 4214 25795 61223 31337 51795 24046 36882 27592 38101 42887 59256 62392 46385 62305 44888 20787 15317 28901 57692 58527 65047 55584 50929 46406 56723 47609 14028 62267 3167 22367 10481 42470 17324 19152 23591 20320 42331 37426 1624 55965 23151 25443 22030 982 38527 65110 24950 59785 35091 45295 21565 19776 44212 23360 36489 9514 43790 23014 54313 51572 43826 23249 17568 32277 48191 22"
+TB = TB "318 25873 7073 25895 7237 48345 40456 64761 21399 44199 61835 61316 23839 28242 20272 5446 2335 16989 27157 3361 7529 2754 56495 8071 25881 26433 17158 43698 6392 32605 43192 5992 35957 50186 31897 52798 54254 14262 62854 20273 11240 29868 835 20330 35276 50293 31220 27828 41398 51422 28181 13552 5915 1342 46301 57489 56607 9231 64877 27017 4671 40946 41059 56869 28065 20794 48329 3588 13846 59700 6913 25752 58929 52102 11452 36944 57084 34469 38380 17637 50846 50673 42614 22148 23175 49880 55503 58553 17259 23757 36873 43469 14211 15761 21315 13081 22113 2754 18885 38035 64034 22094 62965 11235 32235 7906 52981 50676 48397 3621 40534 15139 1798 39921 62705 56051 39549 23441 38069 30850 51989 49027 40094 7111 11723 7729 9219 57444 38093 1297 14559 32762"
+	split(TB, TL, " ")
+	for (u = 1; u <= 255; u++) {
+		for (k = 0; k < 16; k++) {
+			TX[u, k] = TL[(u - 1) * 32 + k + 1]
+			TY[u, k] = TL[(u - 1) * 32 + 16 + k + 1]
+		}
+	}
+	for (i = 0; i < 8; i++) PW[i] = 2 ^ i
+	cmbmul(D)
+	finv(PZ, zi)
+	fmul(zi, zi, zi2)
+	fmul(PX, zi2, ax)
+	fmul(zi2, zi, zi3)
+	fmul(PY, zi3, ay)
+	print tohex(dd)
+	print tohex(ax)
+	print tohex(ay)
+}' 2>/dev/null)" || { echo "   !! awk не посчитал ключ P-256"; return 1; }
+		set -- $out
+		d="$1"; x="$2"; y="$3"
+		[ "${#d}" = 64 ] && [ "${#x}" = 64 ] && [ "${#y}" = 64 ] || { echo "   !! awk не посчитал ключ P-256"; return 1; }
+		# d должно быть 1..n-1: ноль и d >= n отбрасываем (вероятность ~2^-32), берём новые байты
+		[ "$d" != "0000000000000000000000000000000000000000000000000000000000000000" ] || continue
+		# d < n: строки одной длины, поэтому сравниваем посимвольно (как строки, не как числа)
+		awk -v d="$d" -v n="$N" 'BEGIN { exit !(("x" d) < ("x" n)) }' || continue
+		ok=1; break
+	done
+	[ -n "$ok" ] || { echo "   !! не удалось получить d из диапазона 1..n-1"; return 1; }
+	# SEC1 ECPrivateKey DER (121 Б): 30 77 02 01 01 04 20 | d | a0 0a 06 08 <oid P-256> | a1 44 03 42 00 | 04 X Y
+	sec1="30770201010420${d}a00a06082a8648ce3d030107a14403420004${x}${y}"
+	# SubjectPublicKeyInfo DER (91 Б): <заголовок P-256 SPKI> | 04 X Y
+	spki="3059301306072a8648ce3d020106082a8648ce3d03010703420004${x}${y}"
+	M_PRIV="$(_st_mq_b64hex "$sec1")"
+	M_PUB="$(_st_mq_b64hex "$spki")"
+	[ -n "$M_PRIV" ] && [ -n "$M_PUB" ]
+}
+_st_masque_keygen() {   # ключ P-256 для MASQUE; говорит, чем делает и что готово
+	local kind how
+	mkdir -p "$ST_MASQUE_DIR" 2>/dev/null
+	M_PRIV=""; M_PUB=""
+	kind="$(_st_mq_kind)"
+	case "$kind" in
+		openssl) how="openssl" ;;
+		mbedtls) how="gen_key" ;;
+		*) how="" ;;
+	esac
+	if [ -n "$how" ]; then
+		echo "   → генерируем ключ P-256 на роутере"
+		if [ "$kind" = openssl ]; then
+			_st_mq_keygen_openssl "$(command -v openssl 2>/dev/null)" || { M_PRIV=""; M_PUB=""; }
+		else
+			_st_mq_keygen_mbedtls || { M_PRIV=""; M_PUB=""; }
+		fi
+	fi
 	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
-		if command -v base64 >/dev/null 2>&1; then echo "   openssl не отдал ключ P-256"; else echo "   openssl не отдал ключ P-256 — на роутере нет base64, поставьте coreutils-base64"; fi
+		# ничего готового нет (или готовое не смогло) — считаем P-256 сами на busybox awk.
+		# Пакеты не ставим: mbedtls-util/openssl-util больше не нужны.
+		if [ -n "$how" ]; then
+			echo "   → $how не справился — считаем ключ сами (несколько секунд)"
+		else
+			echo "   → генерируем ключ P-256 на роутере (несколько секунд)"
+		fi
+		kind="awk"
+		_st_mq_keygen_awk || { echo "   !! ключ P-256 создать не удалось"; M_PRIV=""; M_PUB=""; return 1; }
+	fi
+	if [ -z "$M_PRIV" ] || [ -z "$M_PUB" ]; then
+		echo "   !! ключ P-256 создать не удалось ($kind)"
 		M_PRIV=""; M_PUB=""
 		return 1
 	fi
 	# Страховка: это должен быть именно P-256 в нужном виде (SEC1 121 Б, SPKI 91 Б).
-	case "${#M_PRIV}" in 164) ;; *) echo "   неожиданный формат закрытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
-	case "${#M_PUB}" in 124) ;; *) echo "   неожиданный формат открытого ключа P-256 (openssl $( "$tool" version 2>/dev/null | cut -d' ' -f2 ))"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PRIV}" in 164) ;; *) echo "   !! неожиданный формат закрытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	case "${#M_PUB}" in 124) ;; *) echo "   !! неожиданный формат открытого ключа P-256 ($kind)"; M_PRIV=""; M_PUB=""; return 1 ;; esac
+	echo "   ✓ ключ P-256 создан"
 	return 0
 }
 
@@ -37710,7 +38089,7 @@ _st_masque_from_usque() {
 		} > "$ST_MASQUE_CRED"
 	) || return 1
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
-	echo "   ключи MASQUE взяты из конфига usque: адрес $v4"
+	echo "   ✓ ключи MASQUE взяты из конфига usque: адрес $v4"
 	return 0
 }
 
@@ -37731,9 +38110,13 @@ _st_masque_register() {
 	local reg="$ST_MASQUE_DIR/reg.$$.json" code id tok wg ser tos pk v4 v6 ep epp eph via pair api cfv ok="" tool pre msg base net=""
 	tool="$(command -v openssl 2>/dev/null)"
 	mkdir -p "$ST_MASQUE_DIR"
+	echo "==> Получаем ключи MASQUE у Cloudflare"
 	_st_masque_keygen || return 1
+	echo "   → регистрируемся в Cloudflare"
 	via="$(_st_masque_via 2>/dev/null || true)"
-	wg="$("${tool:-openssl}" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	wg=""
+	[ -n "$tool" ] && wg="$("$tool" rand -base64 32 2>/dev/null | tr -d '\n\r ')"
+	[ -n "$wg" ] || wg="$(_st_mq_b64hex "$(_st_mq_rand32)")"
 	[ -n "$wg" ] || wg="$M_PUB"
 	ser="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
 	[ -n "$ser" ] || ser="$(date +%s)"
@@ -37820,9 +38203,11 @@ _st_masque_register() {
 			if [ -n "${STL_MASQUE_PATH:-}" ]; then printf 'api=%s\n' "$STL_MASQUE_PATH"; fi
 			if [ -n "${STL_MASQUE_CFV:-}" ]; then printf 'cfv=%s\n' "$STL_MASQUE_CFV"; fi
 		} > "$ST_MASQUE_CRED"
-	) || { echo "   не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
+	) || { echo "   !! не удалось сохранить ключи в $ST_MASQUE_CRED"; return 1; }
 	chmod 600 "$ST_MASQUE_CRED" 2>/dev/null
-	echo "   ключи MASQUE получены: адрес $v4, точка входа ${eph:-$STL_MASQUE_SRV}:$epp"
+	# Точку входа печатаем ровно так, как её покажет панель: с учётом настроек MASQUE
+	# (server= / port= / port_ok=), а не только того, что выдал Cloudflare при регистрации.
+	echo "   ✓ ключи MASQUE получены: адрес $v4, точка входа $(_st_masque_srv):$(_st_masque_port)"
 	return 0
 }
 
@@ -37851,10 +38236,11 @@ do_steer_masque_register() {
 }
 
 do_steer_masque_remove() {
+	local _hp
 	_st_phase rules
 	# 5.208: кнопка «Удалить» в MASQUE убирает всё, что относится к MASQUE, — как полное удаление Steer
 	# в «Очистка и удаление»: ключи, настройки, расписание пересоздания, сторож MASQUE, зона firewall,
-	# openssl-util (ставили его ради ключа P-256) и его зависимости.
+	# пакет-помощник для ключа P-256 (openssl-util или mbedtls-util) и его зависимости.
 	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null && _st_mq_cron_set off >/dev/null 2>&1
 	_st_mqfix_on && _st_mqfix_set off >/dev/null 2>&1
@@ -37869,11 +38255,8 @@ do_steer_masque_remove() {
 		_zm_fw_reload >/dev/null 2>&1
 		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
 	fi
-	if [ -s "$ST_SSL_DEPS" ]; then
-		if _st_ssl_purge; then _rb_say "openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
-		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
-	fi
-	_pkg_is_installed openssl-util || sed -i '/^pkg openssl-util$/d' "$ST_OWNED" 2>/dev/null
+	_st_ssl_cleanup say
+	for _hp in $ST_SSL_HELPERS; do _pkg_is_installed "$_hp" || sed -i "/^pkg $_hp\$/d" "$ST_OWNED" 2>/dev/null; done
 	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
 		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 		elif _st_warp_on; then echo warp > "$ST_EXIT"
@@ -41082,10 +41465,7 @@ _do_steer_remove_core() {
 	fi
 	[ -n "$pkgs" ] && { stl_engine_remove $pkgs || rc=1; }
 	_st_owns "pkg conntrack" && { _zm_pkg_purge conntrack || rc=1; }
-	if [ -s "$ST_SSL_DEPS" ]; then
-		if _st_ssl_purge; then echo "   ✓ openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
-		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
-	fi
+	_st_ssl_cleanup echo
 	if ! uci show network 2>/dev/null | grep -q "\.proto='amneziawg'"; then
 		local p
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
@@ -60314,7 +60694,7 @@ return view.extend({
 					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
 					E('div', { 'class': 'zm-sx-fill' }),
 					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (mbedtls-util или openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 					} }, 'Удалить ключи') ])
 				]));
 			}
@@ -63824,7 +64204,7 @@ return view.extend({
 							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
 						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (mbedtls-util или openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
 					]));
 				}
