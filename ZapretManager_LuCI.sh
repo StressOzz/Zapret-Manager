@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.142
+# Version: 5.145
 ZM_VERSION_EOF
 set -e
 
@@ -191,7 +191,12 @@ if [ "$1" = zm_watch ]; then
 				break
 			done
 		fi
-		{ [ -e /usr/bin/netshift ] || [ -e /usr/lib/netshift ]; } && return 1
+		# 5.206: полуустановленный/повреждённый Forkozz — не пустой роутер:
+		# каталоги стадии подмены, проверенная копия или настройки остались —
+		# значит zm_watch должен дойти до _fk_heal_files и починить их. Пути — литералами: ZM_STATE_DIR здесь ещё не определён.
+		{ [ -e /usr/bin/netshift ] || [ -e /usr/lib/netshift ] \
+		  || [ -d /usr/lib/netshift.zm-new ] || [ -d /usr/lib/netshift.zm-old ] || [ -d /usr/lib/netshift.zm-bad ] \
+		  || [ -s /opt/zapret-manager-luci/state/fk.good.tgz ] || [ -s /etc/config/netshift ]; } && return 1
 		if command -v steer >/dev/null 2>&1 && grep -qxF -e engine -e 'pkg steer' -e 'net zmwarp' -e 'net zmwarp4' "$e/owned" 2>/dev/null; then
 			[ ! -f "$e/stopped" ] && [ -s "$e/sub.txt" ] && grep -qxF steer-spec "$e/owned" 2>/dev/null && return 1
 			if [ ! -f "$e/stopped" ] && [ -s "$e/warp.up" ]; then
@@ -1579,6 +1584,7 @@ _fk_latest_fetch() { _zmL forkozz && _fk_latest_fetch "$@"; }
 _fk_fwd_sync() { _zmL forkozz && _fk_fwd_sync "$@"; }
 _fk_naive_auto() { _zmL forkozz && _fk_naive_auto "$@"; }
 _fk_restore_old() { _zmL forkozz && _fk_restore_old "$@"; }
+_fk_heal_files() { _zmL forkozz && _fk_heal_files "$@"; }
 _fk_sb_pkg_switch() { _zmL forkozz && _fk_sb_pkg_switch "$@"; }
 _fk_sb_init_write() { _zmL forkozz && _fk_sb_init_write "$@"; }
 _fk_dnsmasq_clean() { _zmL forkozz && _fk_dnsmasq_clean "$@"; }
@@ -6878,6 +6884,9 @@ _rb_rpcd_ensure() {
 
 ST_DIR="/etc/zm-steer"
 ST_OWNED="$ST_DIR/owned"
+# openssl-util ставится только ради ключа P-256 в MASQUE, но тянет за собой libopenssl3 (мегабайты флеша).
+# Сюда пишем, что приехало вместе с ним, — чтобы убрать всё это при удалении Steer.
+ST_SSL_DEPS="$ST_DIR/ssl.pkg"
 ST_SEL="$ST_DIR/services"
 ST_CAT_SVC="$ST_DIR/services.remote"
 ST_CAT_IDX="$ST_DIR/catalog.idx"
@@ -7031,6 +7040,32 @@ _st_dnsmode() { [ "$(cat /etc/zm-steer/dns.mode 2>/dev/null)" = router ] && echo
 _st_realip() { [ "$(cat /etc/zm-steer/realip.mode 2>/dev/null)" = off ] && echo off || echo on; }
 _st_torrent() { case "$(cat /etc/zm-steer/torrent.mode 2>/dev/null)" in direct) echo direct ;; block) echo block ;; *) echo allow ;; esac; }
 _st_quic() { [ "$(cat /etc/zm-steer/quic.mode 2>/dev/null)" = block ] && echo block || echo allow; }
+# Уровень журнала ядра steer: error (тихий, по умолчанию), info (обычный), debug (подробный).
+_st_loglvl() { case "$(cat "$ST_DIR/log.mode" 2>/dev/null)" in info) echo info ;; debug) echo debug ;; *) echo error ;; esac; }
+_st_loglvl_core() { _stl_t 10 steer log-level 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z' | sed -n 's/.*\(error\|warn\|info\|debug\).*/\1/p'; }
+_st_loglvl_use() {
+	local lv="$1"
+	stl_present && stl_running || return 0
+	[ "$(_st_loglvl_core)" = "$lv" ] && return 0
+	_stl_t 10 steer log-level "$lv" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$lv" >/dev/null 2>&1
+	return 0
+}
+_st_loglvl_set() {
+	local lv
+	case "$1" in error|info|debug) lv="$1" ;; *) lv=error ;; esac
+	mkdir -p "$ST_DIR" 2>/dev/null
+	printf '%s\n' "$lv" > "$ST_DIR/log.mode" 2>/dev/null
+	_st_loglvl_use "$lv"
+	return 0
+}
+_st_loglvl_sync() {
+	# Файла выбора нет — ставим самый тихий режим (только ошибки).
+	local lv
+	lv="$(_st_loglvl)"
+	[ -f "$ST_DIR/log.mode" ] || { mkdir -p "$ST_DIR" 2>/dev/null; printf '%s\n' "$lv" > "$ST_DIR/log.mode" 2>/dev/null; }
+	_st_loglvl_use "$lv"
+	return 0
+}
 _stl_tq() {
 	[ -n "$ZM_STL_NOTQ" ] && return 0
 	[ -n "$1" ] && return 0
@@ -7654,6 +7689,55 @@ _fw_commit() {
 }
 _st_own() { mkdir -p "$ST_DIR"; grep -qxF "$1" "$ST_OWNED" 2>/dev/null || echo "$1" >> "$ST_OWNED"; }
 _st_owns() { grep -qxF "$1" "$ST_OWNED" 2>/dev/null; }
+_st_ssl_snap() { [ -n "${1:-}" ] && _awg_pkg_list "$1" 2>/dev/null; return 0; }
+_st_ssl_track() {   # $1 — список пакетов, снятый до установки openssl-util
+	local b="${1:-}" now="/tmp/zm-ssl-pkg.$$" new
+	[ -s "$b" ] || { rm -f "$b"; return 0; }
+	_awg_pkg_list "$now" 2>/dev/null
+	[ -s "$now" ] || { rm -f "$b" "$now"; return 0; }
+	new="$(grep -vxF -f "$b" "$now" 2>/dev/null | grep . | LC_ALL=C sort -u)"
+	rm -f "$b" "$now"
+	printf '%s\n' "$new" | grep -qx openssl-util || return 0
+	mkdir -p "$ST_DIR" 2>/dev/null
+	{ cat "$ST_SSL_DEPS" 2>/dev/null; printf '%s\n' "$new"; } | awk 'NF && !s[$0]++' > "$ST_SSL_DEPS.zm" &&
+		mv -f "$ST_SSL_DEPS.zm" "$ST_SSL_DEPS"
+	chmod 644 "$ST_SSL_DEPS" 2>/dev/null
+	_st_own "pkg openssl-util"
+	return 0
+}
+_st_ssl_orphan() {   # 0 — пакет $1 стоит, но больше никому не нужен (openssl-util, который мы убираем, не в счёт)
+	local p="${1:-}" u
+	[ -n "$p" ] && _pkg_is_installed "$p" || return 1
+	u="$(_awg_dep_users "$p" 2>/dev/null | grep -vx openssl-util | grep .)"
+	[ -z "$u" ]
+}
+_st_ssl_purge() {   # убрать openssl-util и то, что приехало с ним, если это больше никому не нужно
+	local p pass=0 gone rc=0
+	[ -s "$ST_SSL_DEPS" ] || return 0
+	if _pkg_is_installed openssl-util; then
+		_zm_pkg_purge openssl-util >/dev/null 2>&1 || rc=1
+		# openssl-util остался — зависимость не трогаем, иначе он сам сломается; список оставляем на повтор
+		_pkg_is_installed openssl-util && rc=1
+		[ "$rc" = 0 ] || return 1
+	fi
+	# apk сам снимает осиротевшие зависимости; на opkg их приходится убирать по одной и только ненужные
+	while [ "$pass" -lt 4 ]; do
+		pass=$((pass + 1)); gone=0
+		for p in $(cat "$ST_SSL_DEPS" 2>/dev/null); do
+			[ "$p" = openssl-util ] && continue
+			_st_ssl_orphan "$p" || continue
+			_zm_pkg_purge "$p" >/dev/null 2>&1 && gone=$((gone + 1)) || rc=1
+		done
+		[ "$gone" = 0 ] && break
+	done
+	[ "$rc" = 0 ] && rm -f "$ST_SSL_DEPS" 2>/dev/null
+	return $rc
+}
+_st_ssl_trace() {   # что показать «Очистке» как хвосты Steer: openssl-util и осиротевшая libopenssl3
+	_pkg_is_installed openssl-util && echo "pkg:openssl-util"
+	_st_ssl_orphan libopenssl3 && echo "dep:libopenssl3"
+	return 0
+}
 _st_running() { _job_alive steer; }
 _st_installed() { stl_present && { _st_owns "engine" || _st_owns "pkg steer" || _st_owns "net zmwarp" || _st_owns "net $ST_OWN_IF"; }; }
 _st_warp_on() {
@@ -9633,14 +9717,12 @@ steer_action() {
 				"$(_st_outs_json "$w")" "$(_st_spec_outs_json)" \
 				"$(_st_outs_json "$(_stl_t 10 steer outputs --devices 2>/dev/null | tr -d '\r' | grep .)")" ;;
 		stllog)
-			stl_present && stl_running || { echo '{"error":"Steer не запущен"}'; return 1; }
 			case "$mode" in
-				''|get) ;;
-				*[!a-z:,]*) echo '{"error":"уровень журнала — error, warn, info или debug"}'; return 1 ;;
-				*) _stl_t 10 steer log-level "$mode" --save >/dev/null 2>&1 || _stl_t 10 steer log-level "$mode" >/dev/null 2>&1 ;;
+				''|get) _st_loglvl_sync ;;
+				error|info|debug) _st_loglvl_set "$mode" ;;
+				*) echo '{"error":"уровень журнала — error, info или debug"}'; return 1 ;;
 			esac
-			w="$(_stl_t 10 steer log-level 2>/dev/null | head -n 1)"
-			printf '{"level":"%s"}\n' "$(esc "$w")" ;;
+			printf '{"level":"%s"}\n' "$(_st_loglvl)" ;;
 		mqfix_reset)
 			rm -f "$ST_MQFIX_STATE"; printf '{"ok":true}\n' ;;
 		wfix_reset)
@@ -10027,15 +10109,114 @@ FK_SB_PKGS="sing-box sing-box-tiny sing-box-extended podkop-engine podkop-engine
 FK_DEPS_OWN="$ZM_STATE_DIR/netshift.deps"
 FK_DL_NFT="/usr/share/nftables.d/table-post/90-zm-dnsloop.nft"
 FK_DL_CHAIN="zm_dnsloop"
-FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
+FK_FILES="/usr/lib/netshift /usr/lib/netshift.zm-old /usr/lib/netshift.zm-new /usr/lib/netshift.zm-bad /etc/netshift /usr/bin/netshift /etc/init.d/netshift /etc/rc.d/*netshift /etc/config/netshift /etc/config/netshift-opkg /etc/config/netshift-070 /etc/config/netshift.apk-new \
 /etc/init.d/netshift-naive /etc/rc.d/*netshift-naive /var/run/netshift* /var/lock/netshift* /tmp/netshift* /tmp/local-ruleset.json /tmp/local-ruleset.srs /tmp/sing-box-config.json /tmp/sing-box/rulesets /tmp/sing-box/subscription* \
 /www/luci-static/resources/view/netshift /usr/share/luci/menu.d/luci-app-netshift.json /usr/share/rpcd/acl.d/luci-app-netshift.json \
 /usr/bin/netshift-read /usr/share/nftables.d/chain-pre/input/90-netshift-tproxy.nft /var/run/netshift-fw4 \
 /tmp/zm-fk-* /tmp/zm-zash /tmp/zm-zash.zip /opt/zapret-manager-luci/fk-rs $FK_DL_NFT"
 
 _fk_say() { echo "==> $*"; }
-_fk_installed() { [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ]; }
+_fk_installed() { [ -s /usr/bin/netshift ] && [ -x /usr/bin/netshift ] && [ -f /usr/lib/netshift/constants.sh ] && [ -x /etc/init.d/netshift ]; }
+
+# 5.202: файлы, записанные на флеш без sync, остаются в кэше страниц и пропадают при
+# внезапном отключении питания (так Forkozz «сам удалялся», а поставленный пакетом
+# sing-box оставался). Поэтому новая версия сначала пишется целиком в сторону
+# (zm-new), на место ставится только после sync, старая (zm-old) живёт до конца
+# установки, а недоделанная установка чинится на загрузке в _fk_heal_files.
+_fk_sync() { sync 2>/dev/null; return 0; }
+
+# 5.202: установка прервана посреди раскладки — внутри дерева остались .bin/.init/.naive
+_fk_put_need() { local d="${1:-/usr/lib/netshift}"; [ -d "$d" ] && { [ -s "$d/.bin" ] || [ -s "$d/.init" ] || [ -s "$d/.naive" ]; }; }
+
+# разложить бинарник и init-скрипты из дерева (.bin/.init/.naive) по местам
+_fk_put_bins() {
+	local d="$1"
+	[ -s "$d/.bin" ] && { mv -f "$d/.bin" /usr/bin/netshift && chmod 0755 /usr/bin/netshift; }
+	[ -s "$d/.init" ] && { mv -f "$d/.init" /etc/init.d/netshift && chmod 0755 /etc/init.d/netshift; }
+	[ -s "$d/.naive" ] && { mv -f "$d/.naive" /etc/init.d/netshift-naive && chmod 0755 /etc/init.d/netshift-naive; }
+	return 0
+}
 _fk_version() { sed -n 's/^NETSHIFT_VERSION="\([^"]*\)".*/\1/p' /usr/lib/netshift/constants.sh 2>/dev/null | head -n1; }
+
+# 5.205: атомарная и надёжная запись файлов движка. Раньше патчи переписывали /usr/bin/netshift и
+# /usr/lib/netshift/*.sh прямо на месте (cat tmp > файл, sed -i) и без sync: обрыв питания в этот момент
+# оставлял пустой или обрезанный файл — Forkozz «пропадал» (sing-box, поставленный пакетом, оставался).
+_fk_put_file() { # $1 = файл, новое содержимое — со stdin
+	local f="$1" t="$1.zm-put"
+	rm -f "$t"
+	cat > "$t" 2>/dev/null || { rm -f "$t"; return 1; }
+	[ -s "$t" ] || { rm -f "$t"; return 1; }
+	_fk_sync
+	mv -f "$t" "$f" 2>/dev/null || { rm -f "$t"; return 1; }
+	_fk_sync
+	return 0
+}
+
+# 5.205: проверенная копия установленного Forkozz (движок + бинарник + init) на флеше.
+# Если файлы движка всё же пропали (обрыв питания, сбой флеша), _fk_heal_files вернёт их из неё —
+# без интернета и без переустановки.
+FK_GOOD="$ZM_STATE_DIR/fk.good.tgz"
+FK_GOOD_VER="$ZM_STATE_DIR/fk.good.ver"
+_fk_good_save() {
+	local t="$FK_GOOD.zm-put" v list="usr/lib/netshift usr/bin/netshift etc/init.d/netshift"
+	_fk_installed || return 0
+	v="$(_fk_version)"
+	[ -n "$v" ] || return 0
+	[ -f /etc/init.d/netshift-naive ] && list="$list etc/init.d/netshift-naive"
+	mkdir -p "$ZM_STATE_DIR"
+	rm -f "$t"
+	tar -czf "$t" -C / $list 2>/dev/null || { rm -f "$t"; return 1; }
+	[ -s "$t" ] || { rm -f "$t"; return 1; }
+	_fk_sync
+	mv -f "$t" "$FK_GOOD" 2>/dev/null || { rm -f "$t"; return 1; }
+	printf '%s\n' "$v" > "$FK_GOOD_VER.zm-put" 2>/dev/null && mv -f "$FK_GOOD_VER.zm-put" "$FK_GOOD_VER" 2>/dev/null
+	rm -f "$FK_GOOD_VER.zm-put"
+	_fk_sync
+	return 0
+}
+_fk_good_need() {
+	local v
+	[ -s "$FK_GOOD" ] || return 0
+	v="$(cat "$FK_GOOD_VER" 2>/dev/null)"
+	[ "$v" = "$(_fk_version)" ] && return 1
+	return 0
+}
+_fk_good_restore() {
+	local t=/usr/lib/netshift.zm-good d=/usr/lib/netshift old=/usr/lib/netshift.zm-old
+	[ -s "$FK_GOOD" ] || return 1
+	rm -rf "$t"
+	mkdir -p "$t" || return 1
+	if ! gzip -dc "$FK_GOOD" 2>/dev/null | tar -xf - -C "$t" 2>/dev/null; then rm -rf "$t"; return 1; fi
+	if [ ! -s "$t/usr/bin/netshift" ] || [ ! -f "$t/usr/lib/netshift/constants.sh" ] || [ ! -x "$t/etc/init.d/netshift" ]; then
+		rm -rf "$t"; return 1
+	fi
+	rm -rf "$d.zm-new"
+	mkdir -p "$d.zm-new" || { rm -rf "$t"; return 1; }
+	if ! { cp -R "$t/usr/lib/netshift/." "$d.zm-new/" 2>/dev/null &&
+		cp "$t/usr/bin/netshift" "$d.zm-new/.bin" 2>/dev/null &&
+		cp "$t/etc/init.d/netshift" "$d.zm-new/.init" 2>/dev/null; }; then
+		rm -rf "$t" "$d.zm-new"; return 1
+	fi
+	[ -f "$t/etc/init.d/netshift-naive" ] && cp "$t/etc/init.d/netshift-naive" "$d.zm-new/.naive" 2>/dev/null
+	chmod 0755 "$d.zm-new/.bin" "$d.zm-new/.init" 2>/dev/null
+	chmod -R a+rX "$d.zm-new" 2>/dev/null
+	: > "$d.zm-new/.ready"
+	_fk_sync
+	rm -rf "$t"
+	rm -rf "$old"
+	[ -d "$d" ] && mv "$d" "$old" 2>/dev/null
+	rm -rf "$d"
+	if ! mv "$d.zm-new" "$d" 2>/dev/null; then rm -rf "$d.zm-new"; _fk_sync; return 1; fi
+	rm -f "$d/.ready"
+	_fk_put_bins "$d"
+	chmod 0755 /usr/bin/netshift /etc/init.d/netshift 2>/dev/null
+	[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive 2>/dev/null
+	chmod -R a+rX "$d" 2>/dev/null
+	_fk_sync
+	rm -rf "$old"
+	_fk_sync
+	_fk_installed
+}
 _fk_enabled() { ls /etc/rc.d/S*netshift >/dev/null 2>&1; }
 FK_SB_PROCS="sing-box sing-box-core"
 _fk_sb_alive() { pidof $FK_SB_PROCS >/dev/null 2>&1; }
@@ -13157,7 +13338,7 @@ ZM_PATHS="$ZM_OPT /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite 
 	/tmp/zm-run.* /tmp/zm-wait.* /tmp/zm-quiet.* /tmp/zm-pkg.* /tmp/zm-rpc.* /tmp/zm_update_install.log \
 	/tmp/zm-rpcd-plugin.stamp /tmp/zm-rpcd-slow /tmp/zm-zash /tmp/zm-doh-failover.* /tmp/zm-doh.* /tmp/zm-dohfo.* \
 	/tmp/zm-adblock-stats /tmp/zm-fk-* /tmp/zm-backup-*.tar.gz /var/run/dnsmasq/zm-queries.log \
-	/etc/hosts.zmtmp /etc/hosts.zmdrop /etc/hosts.zm-bak \
+	/etc/hosts.zmtmp /etc/hosts.zmdrop /etc/hosts.zm-bak /etc/podkoplite \
 	/www/zm /www/zm-webui.html /etc/zm-warp-own.conf /usr/bin/zmw /usr/bin/zms"
 zm_try=0
 while :; do
@@ -13272,7 +13453,7 @@ _pg_trace() {
 		bytetube)
 			echo "pkg:byedpi /usr/bin/ciadpi /etc/init.d/byedpi /etc/rc.d/*byedpi /etc/config/byedpi /etc/config/byedpi-opkg /usr/bin/bytetube /etc/config/bytetube /etc/init.d/bytetube /etc/rc.d/*bytetube /usr/libexec/bytetube /usr/share/bytetube /etc/bytetube /etc/hotplug.d/firewall/90-bytetube /usr/share/nftables.d/chain-pre/forward/50-bytetube.nft /var/etc/bytetube /var/run/bytetube.started /tmp/bytetube-test /lib/upgrade/keep.d/bytetube /tmp/dhcp.ytb.bak dnsconf:bytetube.conf cronrx:bytetube"
 			_mx_installed || echo "pkg:hev-socks5-tunnel /usr/bin/hev-socks5-tunnel /etc/config/hev-socks5-tunnel /etc/config/hev-socks5-tunnel-opkg /etc/init.d/hev-socks5-tunnel /etc/rc.d/*hev-socks5-tunnel /etc/hev-socks5-tunnel" ;;
-		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists" ;;
+		steer) echo "$(_pg_st_dir) $ST_TGWS_WARP $ST_WARP_OWN_KEEP /etc/hotplug.d/iface/95-zm-steer /etc/hotplug.d/net/95-zm-steer-net cron:zm-steer cron:zm-wfix cron:zm-subupd cron:zm-subping cron:zm-stlists $(_st_ssl_trace)" ;;
 		forkozz)
 			echo "pkg:luci-i18n-netshift-ru pkg:luci-app-netshift pkg:netshift $FK_FILES $(_fk_naive_own) $FK_MARK $FK_EXT_FAIL $FK_NAIVE_FAIL $FK_DEPS_OWN $ZM_STATE_DIR/fk.zash.fail $ZM_STATE_DIR/fk.watch $ZM_STATE_DIR/fk.dnsfo $ZM_STATE_DIR/latest.netshift $FK_SB_OWN nft:$FK_NFT cronrx:netshift"
 			[ -z "$(_fk_sb_users)" ] && echo "pkg:sing-box-tiny pkg:sing-box pkg:sing-box-extended /usr/bin/sing-box /usr/bin/.sing-box.zm-keep /etc/init.d/sing-box /etc/rc.d/*sing-box /etc/sing-box /etc/config/sing-box /etc/config/sing-box-opkg /etc/config/sing-box.apk-new /var/run/sing-box /tmp/sing-box /usr/share/sing-box /usr/lib/libcronet.so /usr/libexec/sing-box-core /etc/sing-box-version.cache" ;;
@@ -13282,14 +13463,17 @@ _pg_trace() {
 		tgproxy) echo "pkg:tg-ws-proxy /usr/bin/tg-ws-proxy /etc/init.d/tg-ws-proxy /etc/tg-ws-proxy /etc/tg-ws-proxy.conf /etc/config/tg-ws-proxy $TG_BIN_GO $TG_BIN_GO.new $TG_INIT_GO $TG_BIN_RS $TG_INIT_RS $TG_SECRET_RS_FILE $TG_VER_GO_FILE $TG_VER_RS_FILE /etc/config/tg-ws-proxy-rs $TG_WATCH_FLAG $TG_EXT_FILE uci:firewall.zm_tg_mtproto uci:firewall.zm_tg_rust /tmp/tg-ws-proxy.ipk /tmp/tg-ws-proxy.apk /etc/rc.d/*tg-ws-proxy* cron:zm-tg-auto cronrx:tg-ws-proxy" ;;
 		stgws) echo "pkg:tgws /etc/init.d/tgws /usr/sbin/tgws /usr/sbin/stgws /etc/config/tgws /etc/rc.d/*tgws* /var/lib/tgws /var/lib/stgws nft:tgws nft:stgws cronrx:tgws" ;;
 		tailscale) echo "cron:zm-tailscale $ZM_STATE_DIR/latest.tsc pkg:luci-i18n-tailscale-community-ru pkg:luci-app-tailscale-community /etc/init.d/tailscale-settings /etc/rc.d/*tailscale-settings /www/luci-static/resources/view/tailscale.js /usr/share/luci/menu.d/luci-app-tailscale-community.json /usr/share/rpcd/acl.d/luci-app-tailscale-community.json /usr/share/rpcd/ucode/tailscale.uc pkg:tailscale /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/*tailscale /etc/config/tailscale /etc/config/tailscale-opkg /etc/config/tailscale.apk-new /etc/tailscale /var/lib/tailscale $TSC_NFT $TSC_DNS_NFT $TSC_HOOK $TSC_SYSCTL $TSC_DIR $TSC_UPLOG uci:network.$TSC_NET uci:firewall.$TSC_FW_RULE" ;;
-		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced /etc/podkoplite /tmp/podkoplite /usr/libexec/podkoplite /usr/libexec/rpcd/podkoplite /www/luci-static/resources/view/zapret-manager/podkoplite.js" ;;
+		# 5.209: только то, что ставит сам PodKapot. Файлы панели (core.sh, rpcd-объект, podkoplite.js) и её
+		# состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью (panel) — иначе плитка PodKapot
+		# всегда была бы в «хвостах», даже если его никогда не ставили.
+		podkoplite) echo "pkg:podkop-exp pkg:luci-app-podkop-exp pkg:luci-i18n-podkop-exp-ru /usr/bin/podkop /usr/share/podkop /usr/share/podkop/subscriptions /usr/share/nftables.d/chain-pre/input/30-podkop.nft /etc/config/podkop /etc/config/podkop-opkg /etc/init.d/podkop /etc/init.d/podkop-early /etc/uci-defaults/99-podkop /etc/hotplug.d/iface/50-podkop /etc/hotplug.d/ntp/60-podkop /lib/upgrade/podkop.sh /lib/upgrade/keep.d/podkop-exp /etc/podkop /etc/podkop-time /var/run/podkop /var/run/podkop.lock /var/state/podkop-ntp /var/state/podkop-ntp-synced" ;;
 		terminal) echo "pkg:luci-i18n-ttyd-ru pkg:luci-app-ttyd pkg:ttyd /usr/bin/ttyd /etc/config/ttyd /etc/config/ttyd-opkg /etc/config/ttyd.apk-new /etc/init.d/ttyd /etc/rc.d/*ttyd $(_zm_luci_files ttyd)" ;;
 		htop) echo "pkg:htop /usr/bin/htop /etc/htoprc /root/.config/htop $MON_TTYD_OWN" ;;
 		adblock) echo "$AB_DIR $AB_STATS_DIR $AB_STATS_LOG dnsconf:zm-adblock.conf dnsconf:zm-adblock-stats.conf nft:zm_adblock_free nft:zm_adblock_ip /var/run/zm-adblock-free.pid /var/etc/zm-adblock-free.conf /var/etc/zm-adblock-free.conf.macs cron:zm-adblock cron:zm-abstats" ;;
 		doh) echo "pkg:luci-i18n-https-dns-proxy-ru pkg:luci-app-https-dns-proxy pkg:https-dns-proxy /usr/sbin/https-dns-proxy /etc/uci-defaults/*https-dns-proxy* $(_zm_luci_files https-dns-proxy) /etc/config/https-dns-proxy /etc/init.d/https-dns-proxy /etc/rc.d/*https-dns-proxy /etc/config/https-dns-proxy-opkg /etc/config/https-dns-proxy.apk-new /etc/config/https-dns-proxy.zm-prev $DOH_FORCE_MODE_FILE $DOH_BOOT_FILE $DOH_FO_FILE $DOH_OWN_FILE $DOH_FO_STATE $DOH_FO_EVENTS /tmp/zm-doh-failover.lock cron:zm-dohwatch" ;;
 		dnsnet) echo "$DN_FILE $DN_OWN" ;;
 		hosts) echo "$HOSTS_FILE.zm-bak $HOSTS_FILE.bak" ;;
-		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
+		panel) echo "/opt/zapret-manager-luci /www/zm /www/zm-webui.html /usr/libexec/rpcd/zapret-manager /usr/libexec/rpcd/podkoplite /usr/libexec/podkoplite /usr/share/rpcd/acl.d/luci-app-zapret-manager.json /usr/share/luci/menu.d/luci-app-zapret-manager.json /www/luci-static/resources/view/zapret-manager /www/luci-static/resources/zapret-manager /www/luci-static/resources/bytetube /www/luci-static/resources/view/bytetube /usr/share/zm-redbtn /usr/bin/zmw /usr/bin/zms /lib/upgrade/keep.d/zapret-manager /tmp/podkoplite /etc/podkoplite uci:uhttpd.zmweb nft:zm_parental cronrx:/opt/zapret-manager-luci/backend.sh" ;;
 	esac
 }
 
@@ -13305,10 +13489,11 @@ _pg_hosts_has() {
 }
 
 _pg_found() {
-	local t f d
+	local t f d p
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pg_pkg "${t#pkg:}" && echo "пакет ${t#pkg:}" ;;
+			dep:*) p="${t#dep:}"; _st_ssl_orphan "$p" && echo "пакет $p (зависимость openssl-util, больше никому не нужна)" ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && echo "правила nft ${t#nft:}" ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (# ${t#cron:})" ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && echo "задания расписания (${t#cronrx:})" ;;
@@ -13353,6 +13538,7 @@ _pg_sweep() {
 	for t in $(_pg_trace "$1"); do
 		case "$t" in
 			pkg:*) _pkg_is_installed "${t#pkg:}" && { ZM_PKG_QUIET=1 _zm_pkg_purge "${t#pkg:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
+			dep:*) _st_ssl_orphan "${t#dep:}" && { ZM_PKG_QUIET=1 _zm_pkg_purge "${t#dep:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
 			nft:*) nft list table inet "${t#nft:}" >/dev/null 2>&1 && { nft delete table inet "${t#nft:}" >/dev/null 2>&1; n=$((n + 1)); } ;;
 			cron:*) grep -qF "# ${t#cron:}" "$CRON_FILE" 2>/dev/null && { grep -vF "# ${t#cron:}" "$CRON_FILE" > "$CRON_FILE.zm"; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"; PG_CRON=1; n=$((n + 1)); } ;;
 			cronrx:*) grep -qF "${t#cronrx:}" "$CRON_FILE" 2>/dev/null && { grep -vF "${t#cronrx:}" "$CRON_FILE" > "$CRON_FILE.zm"; cat "$CRON_FILE.zm" > "$CRON_FILE"; rm -f "$CRON_FILE.zm"; PG_CRON=1; n=$((n + 1)); } ;;
@@ -13366,6 +13552,8 @@ _pg_sweep() {
 
 # PodkopLite: удаление тем же путём, что и кнопка «Удалить» (core.sh pl_remove).
 # Одна правда: пакеты podkop-exp, /etc/config/podkop, /etc/podkoplite, /tmp/podkoplite.
+# 5.209: в «Очистке» за PodKapot числится только то, что ставит он сам, — файлы панели (core.sh, rpcd-объект,
+# podkoplite.js) и её состояние (/tmp/podkoplite, /etc/podkoplite) числятся за панелью (см. _pg_trace panel).
 do_podkoplite_remove() {
 	local rc=0 out
 	_bk_auto do_podkoplite_remove
@@ -15358,14 +15546,99 @@ _fk_naive_auto() {
 }
 
 _fk_restore_old() {
+	local bad=/usr/lib/netshift.zm-bad
 	[ -d /usr/lib/netshift.zm-old ] || return 0
-	rm -rf /usr/lib/netshift
-	mv /usr/lib/netshift.zm-old/.bin /usr/bin/netshift 2>/dev/null
-	mv /usr/lib/netshift.zm-old/.init /etc/init.d/netshift 2>/dev/null
-	rm -f /etc/init.d/netshift-naive
-	mv /usr/lib/netshift.zm-old/.naive /etc/init.d/netshift-naive 2>/dev/null
-	mv /usr/lib/netshift.zm-old /usr/lib/netshift
+	[ -f /usr/lib/netshift.zm-old/constants.sh ] || return 0
+	# 5.202: не удаляем текущее дерево «в никуда»: сначала отодвигаем, потом возвращаем
+	# старое — если питание пропадёт и здесь, на месте останется хоть что-то целое.
+	rm -rf "$bad"
+	[ -d /usr/lib/netshift ] && mv /usr/lib/netshift "$bad" 2>/dev/null
+	[ -s /usr/lib/netshift.zm-old/.naive ] || rm -f /etc/init.d/netshift-naive
+	_fk_put_bins /usr/lib/netshift.zm-old
+	mv /usr/lib/netshift.zm-old /usr/lib/netshift 2>/dev/null
+	rm -rf "$bad"
+	_fk_sync
 	_fk_say "Вернули прежнюю версию Forkozz"
+}
+
+# 5.202: лечение Forkozz после сбоя питания. Вызывается из zm_watch (в т.ч. сразу после
+# загрузки). Разбирает то, что могло остаться от прерванной установки:
+#   zm-new без .ready — копия недописана: мусор (если он свежий, а Forkozz не установлен,
+#                       не трогаем — вдруг установка ещё идёт);
+#   zm-new с .ready   — новая версия записана целиком, доводим замену;
+#   .bin/.init/.naive внутри дерева — раскладываем по местам (питание пропало на раскладке);
+#   netshift не на месте, а zm-old есть — возвращаем прежнюю версию.
+_fk_heal_files() {
+	local nw=/usr/lib/netshift.zm-new old=/usr/lib/netshift.zm-old bad=/usr/lib/netshift.zm-bad d=/usr/lib/netshift
+	_job_running forkop && return 0
+	[ -d "$nw" ] || [ -d "$old" ] || [ -d "$bad" ] || _fk_put_need "$d" || _fk_installed || [ -s "$FK_GOOD" ] || [ -s /etc/config/netshift ] || return 0
+	# копия недописана (нет .ready) — убираем мусор; свежую не трогаем, если Forkozz не установлен
+	if [ -d "$nw" ] && [ ! -f "$nw/.ready" ]; then
+		if _fk_installed || [ -z "$(find "$nw" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+			rm -rf "$nw"
+			_fk_sync
+		fi
+	fi
+	# новая версия записана целиком (есть .ready) — доводим замену
+	if [ -d "$nw" ] && [ -f "$nw/.ready" ]; then
+		logger -t zapret-manager "Forkozz: установка прервана сбоем питания — доводим замену файлов"
+		# на месте лежит текущая версия: отодвигаем её в zm-old (прежняя резервная копия устарела)
+		if [ -d "$d" ]; then
+			rm -rf "$old"
+			mv "$d" "$old" 2>/dev/null
+		fi
+		[ -d "$d" ] || mv "$nw" "$d" 2>/dev/null
+		_fk_sync
+	fi
+	# дерево на месте, но бинарник и init остались внутри — раскладываем по местам
+	if _fk_put_need "$d"; then
+		logger -t zapret-manager "Forkozz: установка прервана сбоем питания — раскладываем файлы"
+		_fk_put_bins "$d"
+		chmod 0755 /usr/bin/netshift /etc/init.d/netshift 2>/dev/null
+		[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive
+		chmod -R a+rX "$d" 2>/dev/null
+		_fk_sync
+	fi
+	rm -f "$d/.ready"
+	if _fk_installed; then
+		# 5.205: держим на флеше проверенную копию движка — из неё же лечим, если файлы пропадут
+		_fk_good_need && _fk_good_save
+		# установка дошла до конца — прежняя версия больше не нужна.
+		# 30 минут не трогаем: вдруг установка ещё идёт (её запускают и не через задание).
+		if [ -d "$old" ] && [ -z "$(find "$old" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+			rm -rf "$old"
+			_fk_sync
+		fi
+		if [ -d "$bad" ]; then
+			rm -rf "$bad"
+			_fk_sync
+		fi
+		return 0
+	fi
+	if [ -d "$old" ] && [ -f "$old/constants.sh" ]; then
+		logger -t zapret-manager "Forkozz: файлы пропали после сбоя питания — возвращаем прежнюю версию"
+		_fk_restore_old
+		rm -rf "$nw" "$bad"
+		_fk_sync
+	elif [ -d "$old" ] && [ -z "$(find "$old" -maxdepth 0 -mmin -30 2>/dev/null)" ]; then
+		# битый zm-old (нет constants.sh) восстановить нечем — просто убираем
+		rm -rf "$old"
+		_fk_sync
+	fi
+	# 5.205: файлы движка пропали или повреждены (обрыв питания при обновлении патчей, сбой флеша):
+	# возвращаем проверенную копию, а если её нет — ставим Forkozz заново (настройки на месте).
+	if ! _fk_installed && [ -s /etc/config/netshift ]; then
+		if [ -s "$FK_GOOD" ] && _fk_good_restore; then
+			logger -t zapret-manager "Forkozz: файлы движка пропали — восстановили из резервной копии"
+			rm -rf "$nw" "$bad"
+			_fk_sync
+		elif [ -n "$(_fk_sb_ver)" ] && ! _job_running forkop && [ -z "$(find "$JOBS_DIR/fk.reinst" -mmin -30 2>/dev/null)" ]; then
+			: > "$JOBS_DIR/fk.reinst"
+			logger -t zapret-manager "Forkozz: файлы движка пропали, резервной копии нет — ставим заново"
+			job_start forkop do_fk_install reinstall >/dev/null 2>&1
+		fi
+	fi
+	return 0
 }
 
 _fk_sb_pkg_switch() {
@@ -15892,7 +16165,7 @@ _fk_subck_patch() {
 			grep -q -- '--header "X-HWID: \$req_hwid"' "$f" || { rm -f "$b"; return 0; }
 		sed -i 's/^_wget_subscription_request() {$/zm__wget_subscription_request_raw() {/' "$f"
 	fi
-	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { cat "$b" > "$f"; rm -f "$b"; return 0; }
+	grep -q '^zm__wget_subscription_request_raw() {$' "$f" || { _fk_put_file "$f" < "$b"; rm -f "$b"; return 0; }
 	cat >> "$f" << 'ZM_FK_SUBCK_EOF'
 # zm-subck-begin 1
 zm_subck_host() {
@@ -15946,8 +16219,9 @@ ZM_FK_SUBCK_EOF
 		rm -f "$b"
 		logger -t zapret-manager "$(_fk_name): подписки за проверкой cookie качаются через curl"
 	else
-		cat "$b" > "$f"; rm -f "$b"
+		_fk_put_file "$f" < "$b"; rm -f "$b"
 	fi
+	_fk_sync
 	return 0
 }
 
@@ -15975,10 +16249,11 @@ _fk_hdr_patch() {
 			rm -f "$b"
 			logger -t zapret-manager "$(_fk_name): серверы подписки показываются как в приложении — каждый пункт под своим именем"
 		else
-			cat "$b" > "$f"; rm -f "$b"
+			_fk_put_file "$f" < "$b"; rm -f "$b"
 		fi
 		rm -f "$t.jq" "$t.json"
 	fi
+	_fk_sync
 	_fk_wspath_patch
 	return 0
 }
@@ -15998,9 +16273,10 @@ _fk_wspath_patch() {
 		rm -f "$b"
 		logger -t zapret-manager "$(_fk_name): серверы WebSocket с путём вида /путь?ed=… больше не теряют путь"
 	else
-		cat "$b" > "$f"; rm -f "$b"
+		_fk_put_file "$f" < "$b"; rm -f "$b"
 	fi
 	rm -f "$t.jq" "$t.json"
+	_fk_sync
 	return 0
 }
 
@@ -16909,7 +17185,7 @@ ZM_FK_DESYNC_EOF
 			}
 			{ print }
 			END { exit c == 1 ? 0 : 1 }' "$k" > "$k.zm-desync" &&
-		sh -n "$k.zm-desync" && cat "$k.zm-desync" > "$k" && new=1
+		sh -n "$k.zm-desync" && _fk_put_file "$k" < "$k.zm-desync" && new=1
 		rm -f "$k.zm-desync"
 	fi
 	if [ -n "$new" ] && command -v nft >/dev/null 2>&1; then
@@ -17705,6 +17981,28 @@ do_fk_install() {
 	fi
 
 	_fk_say "Копируем файлы движка Forkozz в систему"
+	# 5.202: новая версия пишется целиком в сторону (zm-new) и только потом заменяет
+	# старую. Пока она не записана и не сброшена на флеш (sync), старая остаётся как
+	# была — пропадание питания посреди установки не оставляет роутер без Forkozz.
+	# .ready внутри zm-new — признак, что копия записана полностью.
+	rm -rf /usr/lib/netshift.zm-new
+	mkdir -p /usr/lib/netshift.zm-new /etc/netshift || true
+	if ! cp -R "$src/usr/lib/." /usr/lib/netshift.zm-new/ ||
+		! cp "$src/usr/bin/netshift" /usr/lib/netshift.zm-new/.bin ||
+		! cp "$src/etc/init.d/netshift" /usr/lib/netshift.zm-new/.init ||
+		! { [ ! -f "$src/etc/init.d/netshift-naive" ] || cp "$src/etc/init.d/netshift-naive" /usr/lib/netshift.zm-new/.naive; } ||
+		! cp "$src/etc/config/netshift" /usr/lib/netshift.zm-new/default.config ||
+		! chmod 0755 /usr/lib/netshift.zm-new/.bin /usr/lib/netshift.zm-new/.init ||
+		! chmod -R a+rX /usr/lib/netshift.zm-new ||
+		! { : > /usr/lib/netshift.zm-new/.ready; }; then
+		rm -rf /usr/lib/netshift.zm-new
+		rm -rf "$tmp"
+		_fk_resume "$was_en" "$was_run"
+		echo "ОШИБКА: файлы не записались — похоже, кончилась память"
+		return 1
+	fi
+	_fk_sync
+	# старая резервная копия (если осталась от прошлого раза) — заменим своей
 	rm -rf /usr/lib/netshift.zm-old
 	if [ -d /usr/lib/netshift ]; then
 		mv /usr/lib/netshift /usr/lib/netshift.zm-old
@@ -17713,21 +18011,19 @@ do_fk_install() {
 		[ -f /etc/init.d/netshift-naive ] && mv /etc/init.d/netshift-naive /usr/lib/netshift.zm-old/.naive
 	fi
 	rm -f /etc/init.d/netshift-naive
-	mkdir -p /usr/lib/netshift /etc/netshift
-	if ! cp -R "$src/usr/lib/." /usr/lib/netshift/ ||
-		! cp "$src/usr/bin/netshift" /usr/bin/netshift ||
-		! cp "$src/etc/init.d/netshift" /etc/init.d/netshift ||
-		! { [ ! -f "$src/etc/init.d/netshift-naive" ] || cp "$src/etc/init.d/netshift-naive" /etc/init.d/netshift-naive; } ||
-		! cp "$src/etc/config/netshift" /usr/lib/netshift/default.config; then
+	if ! mv /usr/lib/netshift.zm-new /usr/lib/netshift; then
+		echo "ОШИБКА: не удалось заменить файлы Forkozz — возвращаем прежнюю версию"
 		_fk_restore_old
+		rm -rf /usr/lib/netshift.zm-new
 		rm -rf "$tmp"
 		_fk_resume "$was_en" "$was_run"
-		echo "ОШИБКА: файлы не записались — похоже, кончилась память"
 		return 1
 	fi
-	chmod 0755 /usr/bin/netshift /etc/init.d/netshift
+	rm -f /usr/lib/netshift/.ready
+	_fk_put_bins /usr/lib/netshift
 	[ -f /etc/init.d/netshift-naive ] && chmod 0755 /etc/init.d/netshift-naive
 	chmod -R a+rX /usr/lib/netshift
+	_fk_sync
 	_fk_fast_patch
 	_fk_mlkem_patch
 	_fk_serial_patch
@@ -17746,6 +18042,7 @@ do_fk_install() {
 	_fk_hdr_patch
 	_fk_dnslan_patch noreload
 	_fk_dnsloop_patch noreload
+	_fk_sync
 	rm -rf "$tmp"
 
 	if [ ! -s /etc/config/netshift ]; then
@@ -17765,6 +18062,7 @@ do_fk_install() {
 	fi
 	chmod 0644 /etc/config/netshift
 	_fk_log_default
+	_fk_sync
 
 	if ! _fk_device_setup; then
 		if [ -d /usr/lib/netshift.zm-old ]; then
@@ -17774,7 +18072,6 @@ do_fk_install() {
 		fi
 		return 1
 	fi
-	rm -rf /usr/lib/netshift.zm-old
 	echo "$tag" > "$FK_MARK"
 	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* /var/luci-indexcache* 2>/dev/null
 
@@ -17788,6 +18085,9 @@ do_fk_install() {
 		_fk_wait_up 90 || echo "!! Forkozz не запустился — нажмите «Проверить»"
 		_fk_fwd_sync
 	fi
+	rm -rf /usr/lib/netshift.zm-old
+	_fk_sync
+	_fk_good_save
 	if [ "$mode" = reinstall ] && [ "$fresh" = 0 ]; then
 		_fk_say "Готово: Forkozz $tag переустановлен, настройки сохранены"
 	elif [ "$fresh" = 1 ]; then
@@ -17932,7 +18232,7 @@ do_fk_remove() {
 		/etc/init.d/cron restart >/dev/null 2>&1
 	fi
 	_zm_wipe $FK_FILES "$JOBS_DIR/netshift-src" $(_fk_naive_own) \
-		"$FK_MARK" "$ZM_STATE_DIR/latest.netshift" "$ZM_STATE_DIR"/fk.sub.* "$ZM_STATE_DIR"/fk.fell* "$ZM_STATE_DIR"/fk.home.* "$ZM_STATE_DIR"/fk.grp.* "$ZM_STATE_DIR"/fk.pin.* "$FK_AG_FILE" "$JOBS_DIR/fk.ag.try" "$ZM_STATE_DIR/fk.dnsfo" "$ZM_STATE_DIR/fk.watch" "$ZM_STATE_DIR/fk.zash.fail" "$FK_EXT_FAIL" "$FK_NAIVE_FAIL" "$JOBS_DIR/netshift.conf.bak" \
+		"$FK_MARK" "$ZM_STATE_DIR/latest.netshift" "$ZM_STATE_DIR"/fk.sub.* "$ZM_STATE_DIR"/fk.fell* "$ZM_STATE_DIR"/fk.home.* "$ZM_STATE_DIR"/fk.grp.* "$ZM_STATE_DIR"/fk.pin.* "$FK_AG_FILE" "$JOBS_DIR/fk.ag.try" "$ZM_STATE_DIR/fk.dnsfo" "$ZM_STATE_DIR/fk.watch" "$ZM_STATE_DIR/fk.zash.fail" "$FK_GOOD" "$FK_GOOD_VER" "$JOBS_DIR/fk.reinst" "$FK_EXT_FAIL" "$FK_NAIVE_FAIL" "$JOBS_DIR/netshift.conf.bak" \
 		"$JOBS_DIR"/fk.heal* "$JOBS_DIR"/fk-* "$JOBS_DIR"/fkdns.* "$JOBS_DIR/forkop-svc.out" "$JOBS_DIR/forkop-sb.json" "$JOBS_DIR/forkop-lists.out" &&
 		echo "   ✓ Файлы, настройки, кэш и задания расписания удалены" || rc=1
 	if [ "$sbmode" = keep ]; then _fk_sb_park; else _fk_sb_purge || rc=1; fi
@@ -19564,6 +19864,7 @@ zm_watch() {
 	_test_recover >/dev/null 2>&1
 	_zm_net_orphan && _zm_net_restore force >/dev/null 2>&1
 	_zm_alloff_on && return 0
+	_fk_heal_files
 	if ! _fk_installed || ! _fk_foreign; then
 		_fk_installed && [ ! -d /etc/sing-box ] && mkdir -p /etc/sing-box
 		_fk_watch
@@ -19588,6 +19889,7 @@ zm_watch() {
 		_fk_ru_watch
 		_fk_rs_watch
 		_fk_autogrp_watch
+		_fk_sync
 		if _fk_installed && _fk_enabled && _fk_up && _fk_fip_stale && ! _job_running forkop && [ -z "$(find "$JOBS_DIR/fk.fip.try" -mmin -30 2>/dev/null)" ]; then
 			: > "$JOBS_DIR/fk.fip.try"
 			logger -t zapret-manager "$(_fk_name): пул Fake IP изменился — перезапускаем"
@@ -22428,6 +22730,20 @@ _wgr_tools() { command -v wg >/dev/null 2>&1; }
 _wgr_qrbin() { command -v qrencode >/dev/null 2>&1; }
 _wgr_kmod() { [ -d /sys/module/wireguard ] || grep -q '^wireguard ' /proc/modules 2>/dev/null || _pkg_is_installed kmod-wireguard; }
 _wgr_installed() { _wgr_tools && _wgr_kmod; }
+# LuCI без пакета luci-proto-wireguard показывает у интерфейса zmwg «Unsupported protocol type.
+# Install protocol extensions…» вместо настроек: протокол для LuCI — это отдельный пакет
+# (/www/luci-static/resources/protocol/wireguard.js), вместе с wireguard-tools он не приходит.
+_wgr_luci_proto() {
+	_pkg_is_installed luci-proto-wireguard && return 0
+	ls /www/luci-static/resources/protocol/*wireguard* >/dev/null 2>&1 && return 0
+	return 1
+}
+# LuCI держит разобранные меню и ACL протоколов в кэше /tmp: без сброса новый протокол не появится до перезагрузки
+_wgr_luci_reload() {
+	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* /var/luci-indexcache* 2>/dev/null
+	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1
+	return 0
+}
 _wgr_genkey() { wg genkey 2>/dev/null; }
 
 _wgr_rid() {
@@ -22506,8 +22822,39 @@ _wgr_lan_cidr() {
 _wgr_up() { ifstatus "$WGR_IF" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null | grep -qx true && echo 1; }
 _wgr_ifup() { ifup "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" up >/dev/null 2>&1; }
 _wgr_ifdown() { ifdown "$WGR_IF" >/dev/null 2>&1 || ubus call "network.interface.$WGR_IF" down >/dev/null 2>&1; }
-# применить изменённый конфиг: netifd подхватывает новых пиров и порт только после перезапуска интерфейса
-_wgr_ifreload() { _wgr_ifdown; sleep 1; _wgr_ifup; }
+# netifd читает протоколы из /lib/netifd/proto только при запуске: пакет wireguard-tools,
+# поставленный только что, без перезапуска сети в списке протоколов не появится —
+# LuCI пишет «Unsupported protocol type», а ifup не находит интерфейс
+_wgr_proto_ok() { ubus call network get_proto_handlers 2>/dev/null | grep -q '"wireguard"'; }
+# полный перезапуск сети: netifd заново читает протоколы и /etc/config/network,
+# поэтому подхватывает и новый интерфейс zmwg, и протокол wireguard
+_wgr_net_restart() {
+	_rb_say "Перезапускаем сеть — страница может ненадолго пропасть"
+	_zm_run 90 /etc/init.d/network restart >/dev/null 2>&1
+	_zm_sleep 8
+	_rb_rpcd_ensure
+	return 0
+}
+_wgr_up_wait() { local w=0 n="${1:-20}"; while [ "$w" -lt "$n" ]; do [ -n "$(_wgr_up)" ] && return 0; sleep 1; w=$((w + 1)); done; return 1; }
+# применить изменённый конфиг: netifd перечитывает /etc/config/network (ubus reload),
+# поэтому новые пиры и порт подхватываются без перезапуска всей сети
+_wgr_ifreload() {
+	ubus call network reload >/dev/null 2>&1
+	_wgr_up_wait 6 && return 0
+	_wgr_ifdown; sleep 1; _wgr_ifup
+	_wgr_up_wait 10
+	return 0
+}
+# поднять интерфейс после того, как uci уже изменён: если netifd не знает протокол
+# wireguard — перезапускаем сеть целиком, иначе хватает reload
+_wgr_apply_up() {
+	if ! _wgr_proto_ok; then _wgr_net_restart; _wgr_up_wait 25; return 0; fi
+	_wgr_ifreload
+	[ -n "$(_wgr_up)" ] && return 0
+	_wgr_net_restart
+	_wgr_up_wait 25
+	return 0
+}
 _wgr_default_subnet() {
 	local lan wan i
 	lan="$(_wgr_lan_cidr 2>/dev/null)"
@@ -22696,10 +23043,11 @@ _wgr_fwd_ok() {
 wgr_status() {
 	local installed=false tools=false kmod=false qr=false have=false up=false en=true zone=false rule=false fwd=false
 	local port subnet addr lanip lancidr wip grey=true ep="" epauto=true dns="" dnsauto=true full=false lan=true
-	local job=false pcount=0 peers p
+	local job=false pcount=0 peers p lp=false
 	_wgr_tools && tools=true
 	_wgr_kmod && kmod=true
 	_wgr_qrbin && qr=true
+	_wgr_luci_proto && lp=true
 	$tools && $kmod && installed=true
 	_wgr_has && have=true
 	$have && _wgr_up >/dev/null && up=true
@@ -22721,7 +23069,7 @@ wgr_status() {
 	_job_alive wgr && job=true
 	peers="$(_wgr_peers_json)"
 	for p in $(_wgr_secs); do pcount=$((pcount + 1)); done
-	printf '{"installed":%s,"tools":%s,"kmod":%s,"qrencode":%s,"have":%s,"up":%s,"enabled":%s,' "$installed" "$tools" "$kmod" "$qr" "$have" "$up" "$en"
+	printf '{"installed":%s,"tools":%s,"kmod":%s,"qrencode":%s,"luci_proto":%s,"have":%s,"up":%s,"enabled":%s,' "$installed" "$tools" "$kmod" "$qr" "$lp" "$have" "$up" "$en"
 	printf '"port":%s,"subnet":"%s","address":"%s","lan_ip":"%s","lan_cidr":"%s",' "$port" "$(esc "$subnet")" "$(esc "$addr")" "$(esc "$lanip")" "$(esc "$lancidr")"
 	printf '"wan_ip":"%s","wan_grey":%s,"endpoint":"%s","endpoint_auto":%s,"dns":"%s","dns_auto":%s,' "$(esc "$wip")" "$grey" "$(esc "$ep")" "$epauto" "$(esc "$dns")" "$dnsauto"
 	printf '"full":%s,"lan":%s,"fwd":%s,"zone":%s,"rule_ok":%s,"up_state":"%s","job":%s,"peers":[%s],"peers_count":%s}\n' \
@@ -22879,14 +23227,29 @@ _wgr_set() {
 }
 
 do_wgr_install() {
-	local subnet port
+	local subnet port need="" proto_new=0
 	echo "==> Ставим WireGuard (удалённый доступ по белому IP)"
-	if ! _wgr_tools || ! _wgr_kmod; then
+	if ! _wgr_tools || ! _wgr_kmod; then need="kmod-wireguard wireguard-tools"; fi
+	# luci-proto-wireguard ставим всегда вместе с пакетами WireGuard: без него в LuCI у интерфейса zmwg
+	# вместо настроек «Unsupported protocol type. Install protocol extensions…» (скриншот из чата).
+	if ! _wgr_luci_proto; then need="${need:+$need }luci-proto-wireguard"; proto_new=1; fi
+	if [ -n "$need" ]; then
+		echo "==> Ставим пакеты OpenWrt: $need"
 		_zm_pkg_update
-		_zm_pkg_add kmod-wireguard wireguard-tools
+		_zm_pkg_add $need
 		_wgr_tools || { echo "ОШИБКА: не установился wireguard-tools — нет команды wg"; return 1; }
 		[ -d /sys/module/wireguard ] || modprobe wireguard >/dev/null 2>&1
 		_wgr_kmod || { echo "ОШИБКА: модуль ядра wireguard не загрузился — проверьте пакет kmod-wireguard"; return 1; }
+		if [ "$proto_new" = 1 ]; then
+			if _wgr_luci_proto; then
+				mkdir -p "$WGR_DIR" 2>/dev/null
+				: > "$WGR_DIR/luci_proto.own"
+				_wgr_luci_reload
+				echo "   ✓ luci-proto-wireguard установлен — в LuCI у интерфейса $WGR_IF будут настройки, а не «Unsupported protocol type»"
+			else
+				echo "   ! luci-proto-wireguard не установился — в LuCI интерфейс $WGR_IF показывается как «Unsupported protocol type». Поставьте пакет вручную и обновите страницу LuCI"
+			fi
+		fi
 	else
 		echo "==> Пакеты WireGuard уже установлены"
 	fi
@@ -22901,8 +23264,28 @@ do_wgr_install() {
 	echo "==> Интерфейс $WGR_IF: адрес $subnet, порт UDP $port"
 	if _wgr_fw_apply; then _wgr_fw_reload; fi
 	echo "==> Интерфейс в домашней зоне firewall, UDP $port открыт с WAN"
-	_wgr_enabled && _wgr_ifreload
-	sleep 2
+	# Порядок: пакеты (в т.ч. протокол netifd из wireguard-tools и luci-proto-wireguard) уже стоят,
+	# интерфейс zmwg уже записан в uci, firewall применён. netifd читает /lib/netifd/proto и
+	# /etc/config/network только при запуске, поэтому полный перезапуск сети нужен ровно в двух случаях:
+	#   1) netifd ещё не знает протокол wireguard (пакеты поставлены только что);
+	#   2) после reload интерфейс не поднялся (новый интерфейс netifd не подхватил).
+	# Во всех остальных случаях хватает reload — сеть не рвём.
+	if _wgr_enabled; then
+		if ! _wgr_proto_ok; then
+			echo "==> netifd ещё не знает протокол wireguard — перезапускаем сеть"
+			_wgr_net_restart
+			_wgr_up_wait 25
+		else
+			_wgr_ifreload
+			if [ -z "$(_wgr_up)" ]; then
+				echo "==> Интерфейс не поднялся после reload — перезапускаем сеть"
+				_wgr_net_restart
+				_wgr_up_wait 25
+			fi
+		fi
+	else
+		_wgr_ifreload
+	fi
 	if [ -n "$(_wgr_up)" ]; then
 		echo "==> Готово: WireGuard работает"
 	else
@@ -22912,8 +23295,9 @@ do_wgr_install() {
 }
 
 do_wgr_remove() {
-	local p zs others
+	local p zs others luci_own=0
 	echo "==> Удаляем WireGuard"
+	[ -f "$WGR_DIR/luci_proto.own" ] && luci_own=1
 	_wgr_ifdown
 	for p in $(_wgr_secs); do uci -q delete "network.$p"; done
 	[ "$(uci -q get "network.$WGR_IF")" = interface ] && uci -q delete "network.$WGR_IF"
@@ -22923,10 +23307,15 @@ do_wgr_remove() {
 	uci commit network 2>/dev/null
 	uci commit firewall 2>/dev/null
 	_wgr_fw_reload
+	# интерфейс удалён из uci — чтобы netifd его отпустил, перезапускаем сеть
+	_wgr_net_restart
 	rm -rf "$WGR_DIR"
 	others="$(uci -q show network 2>/dev/null | grep -c "\.proto='wireguard'")"
 	if [ "${others:-0}" = 0 ]; then
 		_zm_pkg_del kmod-wireguard wireguard-tools qrencode
+		# luci-proto-wireguard убираем только если его ставили мы (не трогаем чужой/из прошивки)
+		[ "$luci_own" = 1 ] && _zm_pkg_del luci-proto-wireguard
+		_wgr_luci_reload
 	fi
 	echo "==> Готово: WireGuard удалён"
 	return 0
@@ -22949,7 +23338,7 @@ wgr_action() {
 	case "$a" in
 		start)
 			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
-			_wgr_ifreload; sleep 2
+			_wgr_apply_up
 			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
 			printf '{"ok":true}\n' ;;
 		stop)
@@ -22958,7 +23347,7 @@ wgr_action() {
 			printf '{"ok":true}\n' ;;
 		restart)
 			[ "$(uci -q get "network.$WGR_IF.auto")" = 0 ] && { uci -q delete "network.$WGR_IF.auto"; uci commit network 2>/dev/null; }
-			_wgr_ifreload; sleep 2
+			_wgr_apply_up
 			[ -n "$(_wgr_up)" ] || { echo '{"error":"интерфейс не поднялся — смотрите журнал роутера: logread | grep zmwg"}'; return 1; }
 			printf '{"ok":true}\n' ;;
 		set) _wgr_set "$m" ;;
@@ -37172,8 +37561,10 @@ _st_masque_keygen() {
 	tool="$(command -v openssl 2>/dev/null)"
 	if [ -z "$tool" ]; then
 		echo "   ставим openssl-util — им создаём ключ P-256"
+		_st_ssl_snap "/tmp/zm-ssl-before.$$"
 		$UPDATE >/dev/null 2>&1
 		$INSTALL openssl-util >&2 || true
+		_st_ssl_track "/tmp/zm-ssl-before.$$"
 		tool="$(command -v openssl 2>/dev/null)"
 	fi
 	[ -n "$tool" ] || { echo "   нет openssl — ключ P-256 создать нечем"; return 1; }
@@ -37461,9 +37852,28 @@ do_steer_masque_register() {
 
 do_steer_masque_remove() {
 	_st_phase rules
+	# 5.208: кнопка «Удалить» в MASQUE убирает всё, что относится к MASQUE, — как полное удаление Steer
+	# в «Очистка и удаление»: ключи, настройки, расписание пересоздания, сторож MASQUE, зона firewall,
+	# openssl-util (ставили его ради ключа P-256) и его зависимости.
 	rm -f "$ST_MASQUE_CRED" "$ST_MASQUE_ON"
 	grep -qF "$ST_MQ_CRON_TAG" "$CRON_FILE" 2>/dev/null && _st_mq_cron_set off >/dev/null 2>&1
+	_st_mqfix_on && _st_mqfix_set off >/dev/null 2>&1
+	grep -qF "$ST_MQFIX_TAG" "$CRON_FILE" 2>/dev/null && { sed -i "\\|$ST_MQFIX_TAG|d" "$CRON_FILE"; /etc/init.d/cron restart >/dev/null 2>&1; }
+	rm -f "$ST_MQFIX" "$ST_MQFIX_STATE" "$ST_MQFIX_LOG" "$ST_RUN/mqfix.last" "$ST_RUN/mqfix.busy" "$ST_RUN/mqfix.nonet"
+	rm -rf "$ST_MASQUE_DIR"
 	_st_masque_zone off
+	if [ -n "$(uci -q get "firewall.$ST_MASQUE_ZONE")$(uci -q get "firewall.${ST_MASQUE_ZONE}_fwd")" ]; then
+		uci -q delete "firewall.$ST_MASQUE_ZONE"
+		uci -q delete "firewall.${ST_MASQUE_ZONE}_fwd"
+		_fw_commit
+		_zm_fw_reload >/dev/null 2>&1
+		sed -i "/^fw $ST_MASQUE_ZONE\$/d" "$ST_OWNED" 2>/dev/null
+	fi
+	if [ -s "$ST_SSL_DEPS" ]; then
+		if _st_ssl_purge; then _rb_say "openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
+		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
+	fi
+	_pkg_is_installed openssl-util || sed -i '/^pkg openssl-util$/d' "$ST_OWNED" 2>/dev/null
 	if [ "$(cat "$ST_EXIT" 2>/dev/null)" = masque ]; then
 		if [ -s "$ST_SUB" ] && _st_vpn_ok; then echo vpn > "$ST_EXIT"
 		elif _st_warp_on; then echo warp > "$ST_EXIT"
@@ -38732,7 +39142,10 @@ _st_cat_dl() {
 
 _st_srs_url() {
 	local m="$ST_RUN/lists.json" u=""
-	u="$(awk -F'|' -v k="$1" '$1 == k { print $3; exit }' "$ST_CAT_IDX" 2>/dev/null)"
+	# 5.207: встроенные сервисы (youtube, google_ai, ...) в services.conf записаны без префикса, а наборы
+	# каталога в индексе — c_itdoginfo_<id>; без этого google_ai (в каталоге — доменный список, не srs)
+	# не находился и уходил на запасной адрес allow-domains вместо записи из lists.json.
+	u="$(awk -F'|' -v k="$1" '$1 == k { print $3; f=1; exit } $1 == "c_itdoginfo_" k { a=$3 } END { if (!f && a != "") print a }' "$ST_CAT_IDX" 2>/dev/null)"
 	[ -n "$u" ] && { echo "$u"; return 0; }
 	[ -s "$m" ] || _st_fetch "$(_st_cat_src)" "$m" || rm -f "$m"
 	[ -s "$m" ] && u=$(grep -o '"url"[[:space:]]*:[[:space:]]*"[^"]*/allow-domains/releases/download/[^"]*/'"$1"'\.srs"' "$m" |
@@ -38747,7 +39160,7 @@ _st_cdn_url() {
 	esac
 }
 
-_st_set_fmt() { awk -F'|' -v k="$1" '$1 == k { print $2; exit }' "$ST_CAT_IDX" 2>/dev/null; }
+_st_set_fmt() { awk -F'|' -v k="$1" '$1 == k { print $2; f=1; exit } $1 == "c_itdoginfo_" k { a=$2 } END { if (!f && a != "") print a }' "$ST_CAT_IDX" 2>/dev/null; }
 
 _st_set_have() {
 	local d="$ST_DIR/lists/$1"
@@ -39486,6 +39899,7 @@ _st_cat_fresh() {
 _st_apply0() {
 	local sel
 	_st_tun_hook
+	_st_loglvl_sync
 	rm -f "$ST_RUN"/dl.*
 	if [ ! -f "$ST_CAT_OFF" ] && _st_cat_fresh; then
 		_rb_say "Каталог списков $(sed -n 's/^version=//p' "$ST_CAT_META" 2>/dev/null) свежий (наборов $(sed -n 's/^sets=//p' "$ST_CAT_META" 2>/dev/null)) — не перекачиваем"
@@ -40668,6 +41082,10 @@ _do_steer_remove_core() {
 	fi
 	[ -n "$pkgs" ] && { stl_engine_remove $pkgs || rc=1; }
 	_st_owns "pkg conntrack" && { _zm_pkg_purge conntrack || rc=1; }
+	if [ -s "$ST_SSL_DEPS" ]; then
+		if _st_ssl_purge; then echo "   ✓ openssl-util (ставили его для ключа MASQUE) и его зависимости убраны"
+		else _rb_warn "openssl-util (ставили его для ключа MASQUE) убрать не удалось — удалите вручную: apk del openssl-util (или opkg remove openssl-util)"; fi
+	fi
 	if ! uci show network 2>/dev/null | grep -q "\.proto='amneziawg'"; then
 		local p
 		for p in luci-i18n-amneziawg-ru luci-proto-amneziawg luci-app-amneziawg amneziawg-tools kmod-amneziawg; do
@@ -47518,12 +47936,23 @@ _ab_ip_keep() {
 
 _ab_ip_stop() {
 	nft delete table inet "$AB_IP_NFT" >/dev/null 2>&1
-	rm -f "$JOBS_DIR/adblock.ip.sig"
+	rm -f "$JOBS_DIR/adblock.ip.sig" "$JOBS_DIR/adblock.ip.cnt"
 	return 0
 }
 
+# Сколько адресов реально лежит в наборе bad4 (issue #1382: раньше показывали сумму строк файлов)
+_ab_ip_cnt() {
+	local n
+	n="$(cat "$JOBS_DIR/adblock.ip.cnt" 2>/dev/null)"
+	case "$n" in ''|*[!0-9]*) n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" ;; esac
+	echo "${n:-0}"
+}
+
 _ab_ip_load() {
-	local f="$JOBS_DIR/adblock.ip.nft" id src="" keep av
+	local f="$JOBS_DIR/adblock.ip.nft" id src="" keep av cnt=0
+	# Списков может быть несколько: пути копим в $src, а awk отдаём их БЕЗ кавычек (по пробелу).
+	# В кавычках awk видит всю строку как одно имя файла: «No such file or directory», набор bad4
+	# создаётся пустым, а панель при этом рапортует об успехе (issue #1382).
 	for id in $1; do [ -s "$AB_IP_DIR/$id.txt" ] && src="$src $AB_IP_DIR/$id.txt"; done
 	[ -n "$src" ] || { _ab_ip_stop; return 1; }
 	av="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)"
@@ -47540,11 +47969,20 @@ _ab_ip_load() {
 		echo "	chain input_bad { type filter hook input priority filter - 5; policy accept; ip saddr @keep4 return; ip saddr @bad4 counter drop; }"
 		echo "	chain output_bad { type filter hook output priority filter - 5; policy accept; ip daddr @keep4 return; ip daddr @bad4 counter drop; }"
 		echo "}"
-		awk '!s[$0]++' "$src" | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
+		# $src — несколько путей через пробел, поэтому без кавычек (пути строим сами, пробелов в них нет)
+		awk '!s[$0]++' $src | awk -v t="$AB_IP_NFT" '{ b = b (n++ ? ", " : "") $0 } n == 2000 { print "add element inet " t " bad4 { " b " }"; b = ""; n = 0 } END { if (n) print "add element inet " t " bad4 { " b " }" }'
 	} > "$f"
+	cnt="$(awk '!s[$0]++' $src | wc -l | tr -d ' ')"
+	if [ "${cnt:-0}" -le 0 ]; then
+		# nft -f с пустым набором проходит молча, поэтому пустой список ловим сами и не врём об успехе
+		echo "   ! Опасные IP: в списках нет ни одного адреса — в файрвол загружать нечего"
+		rm -f "$f"
+		return 1
+	fi
 	if nft -f "$f" >/dev/null 2>"$f.err"; then
 		rm -f "$f" "$f.err"
 		echo "$1 $(cat $src | wc -l | tr -d ' ')" > "$JOBS_DIR/adblock.ip.sig"
+		echo "$cnt" > "$JOBS_DIR/adblock.ip.cnt"
 		return 0
 	fi
 	echo "   ! nft не принял список: $(head -n 2 "$f.err" | tr '\n' ' ')"
@@ -47570,7 +48008,7 @@ _ab_ip_json() {
 	local live=false n=0 hits=0 h0
 	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then
 		live=true
-		n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)"
+		n="$(_ab_ip_cnt)"
 		hits="$(_ab_ip_hits)"
 		h0="$(cat "$JOBS_DIR/adblock.ip.hits0" 2>/dev/null)"
 		case "$h0" in
@@ -47632,7 +48070,7 @@ _ab_ip_apply() {
 		fi
 	done
 	if _ab_ip_sync force; then
-		n="$(awk '{ print $NF + 0 }' "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)"
+		n="$(_ab_ip_cnt)"
 		echo "   ✓ В файрволе $(_ab_num "${n:-0}") опасных адресов и сетей — соединения с ними отбрасываются"
 	else
 		echo "!! Опасные IP в файрвол не загрузились — блокировка рекламы работает и без них"
@@ -55657,8 +56095,9 @@ function warnDialog(o) {
 		cb.addEventListener('change', sync);
 		var ico = o.kind === 'info' ? 'i' : '!';
 		function li(it) {
-			return E('li', it[3] ? { 'class': 'zm-wn-' + it[3] } : {}, [ E('i', { 'aria-hidden': 'true' }, it[2] || ico), E('div', {}, [ E('b', {}, it[0]), it[1] ? E('span', {}, ' — ' + it[1]) : '' ]) ]);
+			return E('li', it[3] ? { 'class': 'zm-wn-' + it[3] } : {}, [ E('i', { 'aria-hidden': 'true' }, it[2] || ico), E('div', {}, it[1] ? [ E('b', {}, it[0]), E('span', {}, ' — ' + it[1]) ] : [ it[0] ]) ]);
 		}
+
 		wrap = E('div', { 'class': 'zm-dlg-wrap zm-wn-wrap', 'role': 'dialog', 'aria-modal': 'true', 'aria-labelledby': id + '-t',
 			'click': function(ev) { if (ev.target === wrap && !o.info) close(false); } }, [
 			E('div', { 'class': 'zm-card zm-dlg zmw-modal zm-wn' + (o.kind === 'info' ? ' zm-wn-info' : ''), 'tabindex': '-1' }, [
@@ -55697,6 +56136,42 @@ function warnOnce(key, open) {
 		_warnOpen[key] = Promise.resolve(open()).then(function(ok) { if (ok) uiFlagSet(key); return !!ok; }, function() { return false; });
 		return _warnOpen[key].then(function(ok) { delete _warnOpen[key]; return ok; });
 	});
+}
+
+// Торрент-переключатели (Steer, Forkozz, Podkop) не дают 100% защиты от P2P-трафика.
+// Одноразовое полноэкранное предупреждение с галочкой — как у остальных warn-окон.
+function torrentWarn() {
+	return warnOnce('warn_torrent2', function() {
+		return warnDialog({
+			title: 'Важно: маршрутизация торрент-трафика',
+			lead: 'Переключатель не гарантирует 100% изоляцию торрент-трафика.',
+			groups: [
+				{ title: 'Почему это происходит:', items: [
+					[ 'Обновления игр и Windows', 'Могут использовать те же порты и протоколы, что и торренты.' ],
+					[ 'Списки в разделе «Сервисы»', 'Хостинги и CDN (OVH, DigitalOcean, Amazon CloudFront, Hetzner, Cloudflare, H.O.D.C.A. и другие) могут использоваться торрент-клиентами. В таком случае трафик пойдёт по правилам соответствующих списков.' ],
+					[ 'Шифрование и скрытые соединения', 'uTP, DHT, трекеры и шифрование могут мешать распознаванию части торрент-соединений.' ],
+					[ 'Flow offloading', 'Включённое ускорение сетевого трафика может обходить механизмы маршрутизации и мешать правильной обработке соединений.' ]
+				] },
+				{ title: 'Рекомендации:', items: [
+					[ 'Выключайте торрент-клиент, когда он не нужен.', null, '→' ],
+					[ 'Проверьте списки в разделе «Сервисы».', null, '→' ],
+					[ 'Для более предсказуемой маршрутизации отключите Flow offloading.', null, '→' ]
+				] }
+			],
+			check: 'Понял: 100% защиты от торрент-трафика нет',
+			okText: 'Понятно'
+		});
+	});
+}
+
+// Та же подсказка, но при открытии страницы — для тех, у кого переключатель
+// уже включён (в т.ч. до этой версии). Один раз за сессию: если окно закрыть
+// без галочки, повторно оно не появится до перезагрузки страницы.
+var _torrentWarnAuto = false;
+function torrentWarnAuto() {
+	if (_torrentWarnAuto) return Promise.resolve(false);
+	_torrentWarnAuto = true;
+	return torrentWarn();
 }
 
 var TS_CMD = 'netsh int tcp set global timestamps=enabled';
@@ -56262,6 +56737,8 @@ return baseclass.extend({
 	busyToast: busyToast,
 	warnDialog: warnDialog,
 	warnOnce: warnOnce,
+	torrentWarn: torrentWarn,
+	torrentWarnAuto: torrentWarnAuto,
 	warnSeen: warnSeen,
 	copyText: copyText,
 	uiFlagSet: uiFlagSet,
@@ -58783,7 +59260,7 @@ function wgrPane() {
 		if (!d.installed) {
 			mainCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Свой VPN-сервер на роутере: телефон или ноутбук подключается к домашней сети по вашему белому IP — без сторонних серверов и аккаунтов.'));
 			mainCard.appendChild(steps([
-				[ 'Панель поставит пакеты OpenWrt: ', E('b', {}, 'kmod-wireguard'), ', ', E('b', {}, 'wireguard-tools'), ' и ', E('b', {}, 'qrencode'), ' (для QR-кодов).' ],
+				[ 'Панель поставит пакеты OpenWrt: ', E('b', {}, 'kmod-wireguard'), ', ', E('b', {}, 'wireguard-tools'), ', ', E('b', {}, 'luci-proto-wireguard'), ' (протокол для LuCI) и ', E('b', {}, 'qrencode'), ' (для QR-кодов).' ],
 				[ 'Создастся интерфейс ', E('code', {}, 'zmwg'), ' с адресом в туннеле и портом UDP ', E('b', {}, '51820'), '.' ],
 				[ 'Интерфейс добавится в домашнюю зону firewall и откроется UDP-порт для входа из интернета.' ],
 				[ 'Для каждого устройства появятся ', E('b', {}, 'QR-код и файл .conf'), ' для приложения WireGuard.' ]
@@ -58829,12 +59306,14 @@ function wgrPane() {
 		if (!d.zone) fw.push('интерфейс не в домашней зоне firewall');
 		if (!d.rule_ok) fw.push('нет правила для входа UDP ' + d.port + ' с WAN');
 		if (fw.length) mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'Сеть настроена не полностью: ' + fw.join(', ') + '. Нажмите «Исправить настройки».' ]));
+		if (d.luci_proto === false) mainCard.appendChild(E('div', { 'class': 'zm-wgr-warn' }, [ 'В LuCI нет протокола WireGuard: у интерфейса ', E('code', {}, 'zmwg'), ' вместо настроек показывается «Unsupported protocol type» — не установлен пакет ', E('code', {}, 'luci-proto-wireguard'), '.' ]));
 
 		var b = [];
 		b.push(wbtn('cbi-button-action', 'Перезапустить', function() { act('restart', '', 'Интерфейс перезапущен'); }));
 		if (d.enabled === false) b.push(wbtn('cbi-button-positive', 'Запустить', function() { act('start', '', 'WireGuard запущен'); }));
 		else b.push(wbtn('', 'Остановить', function() { act('stop', '', 'WireGuard остановлен'); }));
 		if (!d.zone || !d.rule_ok) b.push(wbtn('cbi-button-action', 'Исправить настройки', function() { job('install', 'Исправляем сеть и firewall'); }));
+		if (d.luci_proto === false) b.push(wbtn('cbi-button-action', 'Установить luci-proto-wireguard', function() { job('install', 'Ставим luci-proto-wireguard — ход работы в окне вывода'); }));
 		b.push(wbtn('cbi-button-remove', 'Удалить', function() {
 			zm.ask('Удалить WireGuard?\n\nИнтерфейс, профили устройств и правило firewall будут убраны. Подключение по выданным конфигам перестанет работать.')
 				.then(function(ok) { if (ok) job('remove', 'Удаляем WireGuard'); });
@@ -58960,7 +59439,9 @@ function wgrPane() {
 		renderDev();
 		renderProf();
 		renderSet();
-		logCard.style.display = (busy || (data && data.job)) ? '' : 'none';
+		// вывод остаётся на экране и после окончания операции (как в остальных вкладках):
+		// пока в нём есть текст, карточку не прячем
+		logCard.style.display = (busy || (data && data.job) || String(logEl.textContent || '').replace(/\s+/g, ' ').trim() !== '') ? '' : 'none';
 	}
 
 	logCard.appendChild(E('h3', {}, 'Вывод'));
@@ -59761,6 +60242,7 @@ return view.extend({
 		var panes = { conn: E('div', {}), svc: E('div', {}), dev: E('div', {}), byp: E('div', {}), set: E('div', {}) };
 		var setCard = E('div', { 'class': 'zm-card' });
 		var keepCard = E('div', { 'class': 'zm-card' });
+		var lgCard = E('div', { 'class': 'zm-card' });
 		function renderKeep() {
 			keepCard.innerHTML = '';
 			var warpHas = !!(data.warp_on || data.warp_own_saved), vpnHas = !!data.has_sub, tunHas = data.exit_want === 'iface' && !!data.main_tun, mqHas = !!(data.masque && data.masque.have);
@@ -59832,7 +60314,7 @@ return view.extend({
 					E('p', { 'class': 'zm-hint' }, (mqu.length ? 'Через MASQUE идут: ' + useNames(mqu).join(', ') + '. ' : 'Сейчас через MASQUE ничего не идёт. ') + 'Ключи ' + (mq.address ? mq.address + ' · ' : '') + (mq.server || '') + ':' + mq.port + ' общие для всех секций, где выбран MASQUE.'),
 					E('div', { 'class': 'zm-sx-fill' }),
 					E('div', { 'class': 'zm-sx-act' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-						zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+						zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 					} }, 'Удалить ключи') ])
 				]));
 			}
@@ -60489,16 +60971,22 @@ return view.extend({
 				: 'Адрес сервиса живёт в туннеле столько, сколько разрешает DNS-ответ (часто минуту). Если приложение подвисает — поставьте 5 или 15 минут.'));
 			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : data.pin ? ' В закреплённом ядре steer ' + data.version + ' этого нет — есть в последней версии («Сменить версию» в карточке Steer).' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
 			var tor = data.torrent || 'allow';
+			if (tor !== 'allow') zm.torrentWarnAuto();
 			var srsLim = (tor !== 'allow' || data.quic === 'block')
 				? ' Правила из наборов (srs) этот режим пока не получают: ядро steer принимает его только у правил с доменами, префиксами и у устройств целиком.'
 				: '';
 			var srsLimQ = data.quic === 'block'
 				? ' Правила из наборов (srs) — то же ограничение: режим к ним пока не применяется.'
 				: '';
+			var torGo = function(mode) {
+				if (!v21) { zm.toast('Нужно ядро steer 2.1', 'warning'); return; }
+				if (mode === 'allow') { act('torrent', 'allow', 'Торренты идут так же, как остальной трафик'); return; }
+				zm.torrentWarn().then(function(ok) { if (ok) act('torrent', mode, mode === 'direct' ? 'Торренты пойдут напрямую, мимо туннелей' : 'Торренты в туннели не пускаются'); });
+			};
 			setCard.appendChild(seg('Торренты', [
-				[ tor === 'allow', 'Как весь трафик', function() { if (v21) act('torrent', 'allow', 'Торренты идут так же, как остальной трафик'); } ],
-				[ tor === 'direct', 'Напрямую', function() { if (v21) act('torrent', 'direct', 'Торренты пойдут напрямую, мимо туннелей'); else zm.toast('Нужно ядро steer 2.1', 'warning'); } ],
-				[ tor === 'block', 'Не пускать', function() { if (v21) act('torrent', 'block', 'Торренты в туннели не пускаются'); else zm.toast('Нужно ядро steer 2.1', 'warning'); } ]
+				[ tor === 'allow', 'Как весь трафик', function() { torGo('allow'); } ],
+				[ tor === 'direct', 'Напрямую', function() { torGo('direct'); } ],
+				[ tor === 'block', 'Не пускать', function() { torGo('block'); } ]
 			]));
 			setCard.appendChild(E('p', { 'class': 'zm-hint' }, (tor === 'direct'
 				? 'Торрент-клиенты идут мимо туннелей, через провайдера — даже на устройстве «целиком через Steer» и если раздача попала в список сервиса. Остальной трафик — как настроено.'
@@ -61501,7 +61989,6 @@ return view.extend({
 			if (!data.installed || data.blocker) return;
 			checkCard.appendChild(E('h3', {}, 'Проверка'));
 			checkCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Одна кнопка проверяет всё сразу: ядро и службу, подключение, правила и DNS.'));
-			loadLogLevel();
 			var busyAll = diagBusy || chkBusy;
 			checkCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-action zm-chk-run', 'disabled': busyAll || busy ? '' : null, 'click': function() { runDiag(false); } },
@@ -61509,7 +61996,6 @@ return view.extend({
 				E('button', { 'class': 'cbi-button' + (viewKind === 'conns' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('conns'); } }, 'Соединения'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'dnslog' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('dnslog'); } }, 'Недавние сайты'),
 				E('button', { 'class': 'cbi-button' + (viewKind === 'outs' ? ' cbi-button-action' : ''), 'disabled': viewBusy ? '' : null, 'click': function() { loadView('outs'); } }, 'Выходы ядра'),
-				E('button', { 'class': 'cbi-button' + (logLevel === 'debug' ? ' cbi-button-action' : ''), 'disabled': busy ? '' : null, 'click': function() { setLogLevel(logLevel === 'debug' ? 'info' : 'debug'); } }, logLevel === 'debug' ? 'Журнал: подробный' : 'Журнал: обычный'),
 				viewKind ? E('button', { 'class': 'cbi-button', 'click': function() { viewKind = null; viewRes = null; renderCheck(); } }, 'Скрыть') : ''
 			]));
 			if (busyAll) {
@@ -61609,24 +62095,53 @@ return view.extend({
 			}
 		}
 
-		function loadLogLevel() {
-			if (logBusy || logLevel !== null) return;
+		function logLvlNorm(v) { var m = String(v == null ? '' : v).toLowerCase().match(/error|info|debug/); return m ? m[0] : ''; }
+		function logLvlTitle(v) { return v === 'debug' ? 'подробный' : v === 'info' ? 'обычный' : 'только ошибки'; }
+		function luciLogsUrl() { return window.location.protocol + '//' + window.location.hostname + '/cgi-bin/luci/admin/status/logs'; }
+		function loadLogLevel(force) {
+			if (logBusy || (!force && logLevel !== null)) return;
 			logBusy = true;
 			zm.steerAction('stllog', 'get').then(function(r) {
 				logBusy = false;
-				if (r && r.level != null && String(r.level) !== '') { logLevel = String(r.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase(); renderCheck(); }
-			}).catch(function() { logBusy = false; });
+				logLevel = logLvlNorm(r && r.level) || 'error';
+				renderLog();
+			}).catch(function() { logBusy = false; logLevel = logLevel || 'error'; renderLog(); });
 		}
 		function setLogLevel(v) {
-			if (busy) return;
-			busy = true;
+			if (busy || logBusy) return;
+			busy = true; logBusy = true;
 			zm.steerAction('stllog', v).then(function(res) {
-				busy = false;
-				if (res && res.error) { zm.toast(res.error, 'warning'); renderCheck(); return; }
-				logLevel = (res && res.level) ? String(res.level).replace(/^\s+/, '').split(/[:\s]/)[0].toLowerCase() : v;
-				zm.toast(logLevel === 'debug' ? 'Журнал Steer подробный — смотрите logread -e steer' : 'Журнал Steer обычный', 'info');
-				renderCheck();
-			}).catch(function() { busy = false; zm.toast('Роутер не ответил', 'error'); renderCheck(); });
+				busy = false; logBusy = false;
+				if (res && res.error) { zm.toast(res.error, 'warning'); renderLog(); return; }
+				logLevel = logLvlNorm(res && res.level) || v;
+				zm.toast('Журнал Steer: ' + logLvlTitle(logLevel), 'info');
+				renderLog();
+			}).catch(function() { busy = false; logBusy = false; zm.toast('Роутер не ответил', 'error'); renderLog(); });
+		}
+		function renderLog() {
+			lgCard.innerHTML = '';
+			lgCard.style.display = data.installed && !data.blocker ? '' : 'none';
+			if (lgCard.style.display) return;
+			var cur = logLevel || 'error';
+			lgCard.appendChild(E('h3', {}, 'Журнал Steer'));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Насколько подробно ядро Steer пишет в системный журнал роутера. По умолчанию — только ошибки: меньше записей и нагрузки.'));
+			lgCard.appendChild(seg('Уровень', [
+				[ cur === 'error', 'Тихий', function() { setLogLevel('error'); } ],
+				[ cur === 'info', 'Обычный', function() { setLogLevel('info'); } ],
+				[ cur === 'debug', 'Подробный', function() { setLogLevel('debug'); } ]
+			]));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, cur === 'debug'
+				? 'Пишутся все подробности: соединения, правила, DNS, смена выходов. Так ловят причину проблемы — после проверки верните «Тихий»: записей много.'
+				: cur === 'info' ? 'Пишутся обычные события: запуск, смена выхода, ошибки.'
+				: 'Пишутся только ошибки — для повседневной работы этого достаточно.'));
+			lgCard.appendChild(E('h4', { 'style': 'margin:14px 0 6px' }, 'Как посмотреть'));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Строки Steer в системном журнале помечены «steer». В LuCI это «Состояние → Журнал системы», по SSH — команда ', E('code', {}, 'logread -e steer'), '.' ]));
+			lgCard.appendChild(E('div', { 'class': 'zm-actions' }, [
+				E('a', { 'class': 'cbi-button cbi-button-action', 'href': luciLogsUrl(), 'target': '_blank', 'rel': 'noopener' }, 'Открыть журнал в LuCI'),
+				E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() { zm.copyText('logread -e steer', 'Команда скопирована'); } }, 'Скопировать команду')
+			]));
+			lgCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Журнал живёт в памяти роутера и очищается при перезагрузке. ' + (cur === 'debug' ? 'Подробный режим лучше выключать сразу после проверки.' : 'Если Steer работает неправильно, включите «Подробный», повторите проблему и откройте журнал.')));
+			if (logLevel === null) loadLogLevel();
 		}
 		function loadView(kind) {
 			if (viewBusy) return;
@@ -63309,7 +63824,7 @@ return view.extend({
 							zm.ask('Пересоздать ключи WARP (MASQUE)? Старые перестанут работать, связь на пару секунд прервётся.').then(function(ok) { if (ok) act('masque_register', 'keep', 'Получаем новые ключи WARP (MASQUE)'); });
 						} }, 'Пересоздать MASQUE') : E([]),
 						mq.have ? E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
-							zm.ask('Удалить ключи MASQUE? Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
+							zm.ask('Удалить MASQUE? Ключи, настройки, расписание пересоздания, сторож, зона firewall и зависимости (openssl-util) будут удалены. Если сервисы идут через MASQUE, они переключатся на VPN или WARP.').then(function(ok) { if (ok) act('masque_remove', '', 'Убираем MASQUE'); });
 						} }, 'Удалить') : E([])
 					]));
 				}
@@ -63577,6 +64092,7 @@ return view.extend({
 			renderSub();
 			renderMain();
 			renderSet();
+			renderLog();
 			renderKeep();
 			renderDns();
 			renderLists();
@@ -63594,7 +64110,7 @@ return view.extend({
 		if (tab === 'dev' && !data.blocker && data.installed) loadDevs();
 		[ connCard, warpCard, wfixCard, subCard, checkCard, routeCard ].forEach(function(n) { panes.conn.appendChild(n); });
 		[ listCard, customCard ].forEach(function(n) { panes.svc.appendChild(n); });
-		[ setCard, keepCard, autoCard ].forEach(function(n) { panes.set.appendChild(n); });
+		[ setCard, lgCard, keepCard, autoCard ].forEach(function(n) { panes.set.appendChild(n); });
 		panes.dev.appendChild(devCard);
 		panes.dev.appendChild(devMapCard);
 		panes.byp.appendChild(exclCard);
@@ -64117,15 +64633,15 @@ LISTS.forEach(function(l) { LIST_BY_ID[l.id] = l; });
 
 var TCH_DOM = [
 	{ id: 'gambling_block', name: 'Казино и букмекеры', approx: '90 тыс. доменов', text: 'Онлайн-казино, букмекеры, слоты и тысячи их зеркал.' },
-	{ id: 'android_ads_block', name: 'Реклама в играх и приложениях Android', approx: '5 тыс. доменов', text: 'AdMob, Unity Ads, AppLovin, IronSource, Яндекс и MyTarget — ролики между уровнями и баннеры в бесплатных приложениях.' },
-	{ id: 'xiaomi_smarttv_ads', name: 'Реклама Xiaomi и Smart TV', approx: '60 доменов', text: 'Встроенная реклама MIUI и HyperOS на Xiaomi, Poco, Redmi и рекламные блоки в телевизорах Samsung и LG.' },
+	{ id: 'android_ads_block', name: 'Реклама в играх и приложениях Android', approx: '250 тыс. доменов', text: 'AdMob, Unity Ads, AppLovin, IronSource, Яндекс и MyTarget — ролики между уровнями и баннеры в бесплатных приложениях.' },
+	{ id: 'xiaomi_smarttv_ads', name: 'Реклама Xiaomi и Smart TV', approx: '1,1 тыс. доменов', text: 'Встроенная реклама MIUI и HyperOS на Xiaomi, Poco, Redmi и рекламные блоки в телевизорах Samsung и LG.' },
 	{ id: 'telemetry_mobile_block', name: 'Телеметрия смартфонов', approx: '1,6 тыс. доменов', text: 'Сбор данных iOS, Android, Huawei и Realme и SDK AppsFlyer, Adjust, Branch.' },
-	{ id: 'win_spy', name: 'Телеметрия Windows', approx: '330 доменов', text: 'Диагностика, отчёты об ошибках и рекламный идентификатор Windows 10 и 11. Изредка мешает Магазину Microsoft — тогда выключите.' }
+	{ id: 'win_spy', name: 'Телеметрия Windows', approx: '540 доменов', text: 'Диагностика, отчёты об ошибках и рекламный идентификатор Windows 10 и 11. Изредка мешает Магазину Microsoft — тогда выключите.' }
 ];
 var TCH_IP = [
-	{ id: 'et_spamhaus_block', name: 'Ботнеты и угнанные сети', approx: '2,3 тыс. сетей', text: 'Spamhaus DROP, Emerging Threats и серверы управления ботнетами Feodo. Без ложных срабатываний.' },
-	{ id: 'hagezi_tif_ip_block', name: 'IP вредоносных серверов', approx: '31 тыс. адресов', text: 'HaGeZi Threat Intelligence и FireHOL: серверы вирусов, управления ботнетами и фишинга.' },
-	{ id: 'botnet_attackers_ip_block', name: 'Атакующие узлы и сканеры', approx: '21 тыс. адресов', text: 'IPsum, CINS Army и Binary Defense: те, кто прямо сейчас сканирует порты и подбирает пароли.' }
+	{ id: 'et_spamhaus_block', name: 'Ботнеты и угнанные сети', approx: '23 тыс. сетей', text: 'Spamhaus DROP, Emerging Threats и серверы управления ботнетами Feodo. Без ложных срабатываний.' },
+	{ id: 'hagezi_tif_ip_block', name: 'IP вредоносных серверов', approx: '32 тыс. адресов', text: 'HaGeZi Threat Intelligence и FireHOL: серверы вирусов, управления ботнетами и фишинга.' },
+	{ id: 'botnet_attackers_ip_block', name: 'Атакующие узлы и сканеры', approx: '28 тыс. адресов', text: 'IPsum, CINS Army и Binary Defense: те, кто прямо сейчас сканирует порты и подбирает пароли.' }
 ];
 var TCH_ORDER = TCH_DOM.concat(TCH_IP).map(function(x) { return x.id; });
 function tchNorm(list) { var on = {}; (list || []).forEach(function(x) { on[x] = true; }); return TCH_ORDER.filter(function(x) { return on[x]; }); }
@@ -81159,7 +81675,8 @@ return view.extend({
 					vpn: 'Сервисы, которые идут через VPN, перейдут с QUIC на обычный HTTPS — через сервер так стабильнее. Остальное не меняется.',
 					all: 'QUIC выключен во всей сети — и через VPN, и напрямую: приложения сразу переходят на обычный HTTPS. Помогает, если какие-то сервисы через раз открываются мимо VPN.' }[qm], 0));
 			} else miscCard.appendChild(sw(draft.quic_off, 'Отключить QUIC для выбранных сервисов', 'Приложения перейдут на обычный HTTPS — через сервер так стабильнее.', function() { set('quic_off', !draft.quic_off); }));
-			miscCard.appendChild(sw(draft.excl_bt, 'Торренты — напрямую', 'Трафик BitTorrent пойдёт мимо VPN, даже если устройство выбрано в секции. Некоторые сервисы блокируют подписку, заметив торренты.', function() { set('excl_bt', !draft.excl_bt); }));
+			miscCard.appendChild(sw(draft.excl_bt, 'Торренты — напрямую', 'Трафик BitTorrent пойдёт мимо VPN, даже если устройство выбрано в секции. Некоторые сервисы блокируют подписку, заметив торренты.', function() { if (draft.excl_bt) { set('excl_bt', false); return; } zm.torrentWarn().then(function(ok) { if (ok) set('excl_bt', true); }); }));
+			if (draft.excl_bt) zm.torrentWarnAuto();
 			if (draft.excl_bt) {
 				miscCard.appendChild(row('Порт торрент-клиента', inp('bt_ports', '51413', 160, 'необязательно')));
 				miscCard.appendChild(hint('Зашифрованные соединения и DHT по протоколу не распознать — укажите порт из настроек клиента (qBittorrent: «Соединение»), и они тоже пойдут мимо VPN.', 0));
@@ -84103,7 +84620,12 @@ function mainCard(st, draw) {
 	var QUIC_MODES = [ [ 0, 'Не отключать' ], [ 1, 'Отключить' ] ];
 	var DNS_MODES = [ [ 'quad9', 'DoH Quad9' ], [ 'provider', 'DNS провайдера' ], [ 'yandex', 'UDP Яндекс' ] ];
 	function paintSet() {
-		fillTiles(btBox, BT_MODES, S.bt, function(v) { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); });
+		if (S.bt && S.bt !== 'off') zm.torrentWarnAuto();
+		fillTiles(btBox, BT_MODES, S.bt, function(v) {
+			var go = function() { S.bt = v; paintSet(); saveAll('BitTorrent: ' + tileText(BT_MODES, v).toLowerCase()); };
+			if (v === 'off') { go(); return; }
+			zm.torrentWarn().then(function(ok) { if (ok) go(); });
+		});
 		fillTiles(v6Box, V6_MODES, S.v6, function(v) { S.v6 = v; paintSet(); saveAll('IPv6: ' + tileText(V6_MODES, v).toLowerCase()); });
 		fillTiles(quicBox, QUIC_MODES, S.quic, function(v) { S.quic = v; paintSet(); saveAll('QUIC: ' + tileText(QUIC_MODES, v).toLowerCase()); });
 		fillTiles(dnsBox, DNS_MODES, S.dns, function(v) { S.dns = v; paintSet(); saveAll('DNS: ' + tileText(DNS_MODES, v)); });
