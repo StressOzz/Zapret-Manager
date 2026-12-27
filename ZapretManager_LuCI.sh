@@ -164,7 +164,11 @@ _zm_zskip_fp() (
 AB_IP_NFT="zm_adblock_ip"
 # Для проверки таблицы и её handle не нужны десятки тысяч адресов bad4.
 _ab_ip_table() {
-	if nft -t --version >/dev/null 2>&1; then set -- -t "$@"; fi
+	local rc
+	nft -t "$@" list table inet "$AB_IP_NFT" 2>/dev/null && return 0
+	rc=$?
+	# Если -t поддерживается, сохраняем ошибку чтения (например, таблицы нет).
+	if [ "$rc" -ge 126 ] || nft -t --version >/dev/null 2>&1; then return "$rc"; fi
 	nft "$@" list table inet "$AB_IP_NFT" 2>/dev/null
 }
 if [ "$1" = zm_watch ]; then
@@ -47508,6 +47512,11 @@ sysinfo_get() {
 }
 ZM_INSTALLER_EOF
 cat > "$_zmi_st/mod/adblock.sh" << 'ZM_INSTALLER_EOF'
+# При обновлении старый backend может подгрузить уже заменённый модуль.
+if ! command -v _ab_ip_table >/dev/null 2>&1; then
+	_ab_ip_table() { nft "$@" list table inet "$AB_IP_NFT" 2>/dev/null; }
+fi
+
 _ab_devmap() {
 	{
 		printf 'R\t127.0.0.1\nR\t::1\n'
