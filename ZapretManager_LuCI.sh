@@ -14532,12 +14532,20 @@ backup_action() {
 
 _mirror_swap() { printf '%s\n' "$1" | sed -E "s#^https?://[^ ]+/(releases|snapshots)/#https://$2/\1/#"; }
 
+# Новый список пишется в сторону (zm-new) и ставится на место только после sync, как в
+# _fk_put_file: с sed -i прямо на месте и без sync обрыв питания оставлял пустыми и сам
+# список репозиториев, и его копию (zm-bak).
 _mirror_write() {
 	local f
 	f="$(_confz)"
 	[ -f "$f" ] || return 1
-	cp -p "$f" "$f.zm-bak" 2>/dev/null
-	sed -i -E "s#https?://[^ ]+/(releases|snapshots)/#https://$1/\1/#g" "$f"
+	if cp -p "$f" "$f.zm-bak" &&
+		sed -E "s#https?://[^ ]+/(releases|snapshots)/#https://$1/\1/#g" "$f" > "$f.zm-new"; then
+		sync
+		mv -f "$f.zm-new" "$f" && return 0
+	fi
+	rm -f "$f.zm-new" "$f.zm-bak"
+	return 1
 }
 
 _mirror_undo() { local f; rm -f "$ZM_SI_STATIC"; f="$(_confz)"; [ -f "$f.zm-bak" ] && mv -f "$f.zm-bak" "$f"; }
