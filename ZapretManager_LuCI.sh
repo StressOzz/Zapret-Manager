@@ -161,6 +161,12 @@ _zm_zskip_fp() (
 	for n in /sys/class/net/*; do { read -r t < "$n/type"; } 2>/dev/null && [ "$t" = 65534 ] && echo "if ${n##*/}"; done
 	for n in $ZSKIP_SVC; do [ -d "/sys/fs/cgroup/services/$n" ] && set -- $(ls -id "/sys/fs/cgroup/services/$n" 2>/dev/null) && echo "svc $n $1"; done
 )
+AB_IP_NFT="zm_adblock_ip"
+# Для проверки таблицы и её handle не нужны десятки тысяч адресов bad4.
+_ab_ip_table() {
+	if nft -t --version >/dev/null 2>&1; then set -- -t "$@"; fi
+	nft "$@" list table inet "$AB_IP_NFT" 2>/dev/null
+}
 if [ "$1" = zm_watch ]; then
 	[ -z "$ZM_WATCH_FORCE" ] && [ -f /opt/zapret-manager-luci/state/watch.off ] && exit 0
 	mkdir -p /tmp/zapret-manager-luci 2>/dev/null; : > /tmp/zapret-manager-luci/watch.last 2>/dev/null
@@ -219,7 +225,7 @@ if [ "$1" = zm_watch ]; then
 				for v in /var/etc/dnsmasq.conf.*; do [ "$v" -nt /var/etc/zm-adblock-free.conf ] && return 1; done
 			fi
 			if grep -q '^tch=.*\(et_spamhaus_block\|hagezi_tif_ip_block\|botnet_attackers_ip_block\)' "$s/adblock/settings" 2>/dev/null; then
-				nft list table inet zm_adblock_ip >/dev/null 2>&1 || return 1
+				_ab_ip_table >/dev/null || return 1
 			fi
 		elif [ -e /var/run/zm-adblock-free.pid ]; then return 1
 		fi
@@ -10861,7 +10867,6 @@ AB_TG_LIST="$AB_DIR/tg.domains"
 AB_TG_URL="${GH_RAW}/Flowseal/tg-ws-proxy/refs/heads/main/.github/cfproxy-domains.txt"
 AB_TCH_DOM="android_ads_block telemetry_mobile_block win_spy xiaomi_smarttv_ads gambling_block"
 AB_TCH_IP="et_spamhaus_block hagezi_tif_ip_block botnet_attackers_ip_block"
-AB_IP_NFT="zm_adblock_ip"
 AB_IP_DIR="$AB_DIR/ip"
 AB_DNS_STAMP="$AB_DIR/dns.hosts"
 _ab_dns_bg() { ( sleep "${1:-20}"; _ab_dns_sync ) >/dev/null 2>&1 </dev/null & }
@@ -48035,7 +48040,7 @@ _ab_stats_reset() {
 	rm -f "$AB_STATS_DIR"/h.* "$AB_STATS_DIR/folded" "$AB_STATS_DIR/jb" "$AB_STATS_DIR/ja" "$AB_STATS_DIR"/chunk.* "$AB_STATS_DIR"/devmap.*
 	rm -f "$AB_STATS_ALL" "$AB_STATS_ALL.zm" "$AB_STATS_ALL.c" "$AB_STATS_ALL.new"
 	_ab_put stats_since "$(date +%s)"
-	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then echo "$(_ab_ip_tbl) $(_ab_ip_hits)" > "$JOBS_DIR/adblock.ip.hits0"; else rm -f "$JOBS_DIR/adblock.ip.hits0"; fi
+	if _ab_ip_table >/dev/null; then echo "$(_ab_ip_tbl) $(_ab_ip_hits)" > "$JOBS_DIR/adblock.ip.hits0"; else rm -f "$JOBS_DIR/adblock.ip.hits0"; fi
 	rmdir "$lk" 2>/dev/null
 	return 0
 }
@@ -48649,19 +48654,19 @@ _ab_ip_load() {
 _ab_ip_sync() {
 	local ids sig n=0 id
 	ids="$(_ab_tch_ip | tr '\n' ' ' | sed 's/ $//')"
-	if ! _ab_on || [ -z "$ids" ]; then nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop; return 0; fi
+	if ! _ab_on || [ -z "$ids" ]; then _ab_ip_table >/dev/null && _ab_ip_stop; return 0; fi
 	for id in $ids; do [ -s "$AB_IP_DIR/$id.txt" ] && n=$((n + $(wc -l < "$AB_IP_DIR/$id.txt"))); done
 	sig="$ids $n"
-	[ "$1" != force ] && [ "$(cat "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" = "$sig" ] && nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && return 0
+	[ "$1" != force ] && [ "$(cat "$JOBS_DIR/adblock.ip.sig" 2>/dev/null)" = "$sig" ] && _ab_ip_table >/dev/null && return 0
 	_ab_ip_load "$ids"
 }
 
-_ab_ip_tbl() { nft -a list table inet "$AB_IP_NFT" 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
+_ab_ip_tbl() { _ab_ip_table -a | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; }
 _ab_ip_hits() { for c in forward_bad input_bad output_bad; do nft list chain inet "$AB_IP_NFT" "$c" 2>/dev/null; done | awk '/drop/ { for (i = 1; i < NF; i++) if ($i == "packets") s += $(i + 1) } END { print s + 0 }'; }
 
 _ab_ip_json() {
 	local live=false n=0 hits=0 h0
-	if nft list table inet "$AB_IP_NFT" >/dev/null 2>&1; then
+	if _ab_ip_table >/dev/null; then
 		live=true
 		n="$(_ab_ip_cnt)"
 		hits="$(_ab_ip_hits)"
@@ -48995,7 +49000,7 @@ _ab_watch() {
 	_ab_stats_logcap
 	if ! _ab_on; then
 		{ _ab_free_alive || nft list table inet "$AB_FREE_NFT" >/dev/null 2>&1; } && _ab_free_stop
-		nft list table inet "$AB_IP_NFT" >/dev/null 2>&1 && _ab_ip_stop
+		_ab_ip_table >/dev/null && _ab_ip_stop
 		return 0
 	fi
 	_job_alive adblock || _ab_free_sync >/dev/null 2>&1
