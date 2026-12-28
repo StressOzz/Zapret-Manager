@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.151
+# Version: 5.152
 ZM_VERSION_EOF
 set -e
 
@@ -8286,23 +8286,40 @@ _st_fw_check() {
 	# затем снова firewall; в конце проверяем, что всё встало. Всё с подробным выводом.
 	# Туннели, которых нет в настройках сети (MASQUE и т.п.), создаёт ядро steer: перезапуск сети их не создаёт.
 	# Для них ждём, пока устройство появится на роутере, и только потом перечитываем firewall.
-	local devs d bad proto_bad tun_no tun_on tun_new pre="" quiet=0 twait=10 k
+	local devs d bad proto_bad tun_no tun_on tun_new pre="" quiet=0 twait=10 k pd
 	devs="$*"
 	[ -n "$(printf '%s' "$devs" | tr -d ' \t')" ] || return 0
 	_st_fw_live "$@" && return 0
 	# во время операции Steer интерфейсы могут ещё только создаваться — долго не ждём, проверим после неё
-	_st_running && { quiet=1; twait=3; }
+	_st_running && quiet=1
 	# что уже есть на роутере до первого перечитывания firewall: если туннель появится позже, перечитаем ещё раз
 	for d in "$@"; do
 		[ -n "$d" ] || continue
 		[ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ] && pre="$pre $d"
 	done
-	_rb_say "Устройств выходов нет в правилах firewall: $devs — перечитываем firewall"
+	if [ "$quiet" = 1 ]; then _rb_say "Проверяем правила firewall для выходов: $devs"
+	else _rb_say "Устройств выходов нет в правилах firewall: $devs — перечитываем firewall"; fi
 	_zm_fw_reload >/dev/null 2>&1
 	sleep 1
 	if _st_fw_live "$@"; then
 		echo "   ✓ Firewall перечитан — устройства в правилах: $devs"
 		logger -t zm-steer "Firewall перечитан — устройства выходов в правилах firewall: $devs"
+		return 0
+	fi
+	if [ "$quiet" = 1 ]; then
+		# Идёт операция Steer: интерфейсы выходов могут ещё только создаваться.
+		# Не шумим и ничего не перезапускаем — проверим и починим правила сразу после её окончания.
+		echo "   · идёт операция Steer — проверим и починим правила сразу после неё"
+		if [ -z "${ZM_FW_DEFER:-}" ]; then
+			pd="$ST_RUN/fw.defer"
+			if [ ! -f "$pd" ] || ! kill -0 "$(cat "$pd" 2>/dev/null)" 2>/dev/null; then
+				( echo $$ > "$pd"; ZM_FW_DEFER=1; w=0
+				  while _st_running && [ "$w" -lt 60 ]; do sleep 5; w=$((w + 1)); done
+				  sleep 2; mkdir -p "$ST_RUN" 2>/dev/null
+				  _st_fw_check "$@" >> "$ST_RUN/fw.check.log" 2>&1
+				  rm -f "$pd" ) </dev/null >/dev/null 2>&1 &
+			fi
+		fi
 		return 0
 	fi
 	_rb_say "Проверяем интерфейсы выходов"
@@ -8348,15 +8365,7 @@ _st_fw_check() {
 			return 0
 		fi
 	fi
-	if [ "$quiet" = 1 ] && [ -n "$bad$proto_bad$tun_no" ]; then
-		echo "   · идёт операция Steer — перезапуск сети отложен, проверим и починим сразу после неё"
-		if [ -z "${ZM_FW_DEFER:-}" ]; then
-			( ZM_FW_DEFER=1; w=0
-			  while _st_running && [ "$w" -lt 60 ]; do sleep 5; w=$((w + 1)); done
-			  sleep 2; mkdir -p "$ST_RUN" 2>/dev/null
-			  _st_fw_check "$@" >> "$ST_RUN/fw.check.log" 2>&1 ) </dev/null >/dev/null 2>&1 &
-		fi
-	elif [ -n "$bad" ] || [ -n "$proto_bad" ]; then
+	if [ -n "$bad" ] || [ -n "$proto_bad" ]; then
 		_rb_warn "Интерфейсы не подняты:${bad:- $proto_bad} — перезапускаем сеть (/etc/init.d/network restart)"
 		logger -t zm-steer "Интерфейсы выходов не подняты:${bad:- $proto_bad} — перезапускаем сеть"
 		if _st_fw_net_restart; then
