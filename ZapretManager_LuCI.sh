@@ -16632,6 +16632,15 @@ _fk_listsvia_patch() {
 	b="$(grep -c '^        # ZM_LISTS_DIRECT 1$' "$f")"
 	tmp="$f.zm-lists"
 	awk -v w0="$w" -v b0="$b" '
+		function direct_ok() {
+			print "            passed=1"
+			print "            service_proxy_address= backup_proxy="
+		}
+		# Upgrade the existing block once, before its success message.
+		prev == "            ZM_LISTS_DIRECT=1" && /^            echolog "GitHub is unavailable through the VPN/ {
+			direct_ok()
+		}
+		{ prev = $0 }
 		BEGIN {
 			w = w0; b = b0
 			old = "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
@@ -16657,6 +16666,7 @@ _fk_listsvia_patch() {
 			print "        # Zapret Manager: the VPN does not answer, GitHub opens directly - download lists directly this time"
 			print "        if [ -n \"$service_proxy_address\" ] && [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
 			print "            ZM_LISTS_DIRECT=1"
+			direct_ok()
 			print "            echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
 			print "            break"
 			print "        fi"
