@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.152
+# Version: 5.153
 ZM_VERSION_EOF
 set -e
 
@@ -8286,40 +8286,38 @@ _st_fw_check() {
 	# затем снова firewall; в конце проверяем, что всё встало. Всё с подробным выводом.
 	# Туннели, которых нет в настройках сети (MASQUE и т.п.), создаёт ядро steer: перезапуск сети их не создаёт.
 	# Для них ждём, пока устройство появится на роутере, и только потом перечитываем firewall.
-	local devs d bad proto_bad tun_no tun_on tun_new pre="" quiet=0 twait=10 k pd
+	local devs d bad proto_bad tun_no tun_on tun_new pre="" twait=10 k pd
 	devs="$*"
 	[ -n "$(printf '%s' "$devs" | tr -d ' \t')" ] || return 0
 	_st_fw_live "$@" && return 0
-	# во время операции Steer интерфейсы могут ещё только создаваться — долго не ждём, проверим после неё
-	_st_running && quiet=1
-	# что уже есть на роутере до первого перечитывания firewall: если туннель появится позже, перечитаем ещё раз
+	# Идёт операция Steer: интерфейсы выходов могут ещё только создаваться — firewall не трогаем,
+	# проверим и починим правила сразу после её окончания.
+	if _st_running; then
+		echo "   · идёт операция Steer — проверим и починим правила firewall сразу после неё"
+		if [ -z "${ZM_FW_DEFER:-}" ]; then
+			pd="$ST_RUN/fw.defer"
+			if [ ! -f "$pd" ] || ! kill -0 "$(cat "$pd" 2>/dev/null)" 2>/dev/null; then
+				( ZM_FW_DEFER=1; w=0
+				  while _st_running && [ "$w" -lt 60 ]; do sleep 5; w=$((w + 1)); done
+				  sleep 2; mkdir -p "$ST_RUN" 2>/dev/null
+				  _st_fw_check "$@" >> "$ST_RUN/fw.check.log" 2>&1
+				  rm -f "$pd" ) </dev/null >/dev/null 2>&1 &
+				echo $! > "$pd"
+			fi
+		fi
+		return 0
+	fi
+	# что уже есть на роутере до первого перечитывания firewall: если туннель появится позже, перечитываем ещё раз
 	for d in "$@"; do
 		[ -n "$d" ] || continue
 		[ -d "/sys/class/net/$(_st_fw_dev_of "$d")" ] && pre="$pre $d"
 	done
-	if [ "$quiet" = 1 ]; then _rb_say "Проверяем правила firewall для выходов: $devs"
-	else _rb_say "Устройств выходов нет в правилах firewall: $devs — перечитываем firewall"; fi
+	_rb_say "Устройств выходов нет в правилах firewall: $devs — перечитываем firewall"
 	_zm_fw_reload >/dev/null 2>&1
 	sleep 1
 	if _st_fw_live "$@"; then
 		echo "   ✓ Firewall перечитан — устройства в правилах: $devs"
 		logger -t zm-steer "Firewall перечитан — устройства выходов в правилах firewall: $devs"
-		return 0
-	fi
-	if [ "$quiet" = 1 ]; then
-		# Идёт операция Steer: интерфейсы выходов могут ещё только создаваться.
-		# Не шумим и ничего не перезапускаем — проверим и починим правила сразу после её окончания.
-		echo "   · идёт операция Steer — проверим и починим правила сразу после неё"
-		if [ -z "${ZM_FW_DEFER:-}" ]; then
-			pd="$ST_RUN/fw.defer"
-			if [ ! -f "$pd" ] || ! kill -0 "$(cat "$pd" 2>/dev/null)" 2>/dev/null; then
-				( echo $$ > "$pd"; ZM_FW_DEFER=1; w=0
-				  while _st_running && [ "$w" -lt 60 ]; do sleep 5; w=$((w + 1)); done
-				  sleep 2; mkdir -p "$ST_RUN" 2>/dev/null
-				  _st_fw_check "$@" >> "$ST_RUN/fw.check.log" 2>&1
-				  rm -f "$pd" ) </dev/null >/dev/null 2>&1 &
-			fi
-		fi
 		return 0
 	fi
 	_rb_say "Проверяем интерфейсы выходов"
@@ -10727,7 +10725,7 @@ _fk_fip_stale() {
 _fk_rs_fatal() {
 	local m="$FK_LOGMARK"
 	if [ -z "$m" ]; then [ "$1" = recent ] || return 0; fi
-	logread 2>/dev/null | { if [ -n "$m" ]; then cat; else tail -n 400; fi; } |
+	_zm_tmo 5 logread 2>/dev/null | { if [ -n "$m" ]; then cat; else tail -n 400; fi; } |
 		awk -v m="$m" 'm != "" && !f { if (index($0, m)) f = 1; next } /sing-box/ && /initial rule-set/ { l = $0 } END { if (l != "") print l }' |
 		sed 's/\x1b\[[0-9;]*m//g' | awk '
 		function rsw(r) {
@@ -10775,9 +10773,9 @@ _fk_why() {
 	local l
 	_fk_panic && { echo "включён режим паники NetShift — служба остановлена, весь трафик идёт напрямую"; return 0; }
 	if [ -n "$FK_LOGMARK" ]; then
-		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
+		l="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	else
-		l="$(logread 2>/dev/null | tail -n 200 | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
+		l="$(_zm_tmo 5 logread 2>/dev/null | tail -n 200 | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	fi
 	case "$l" in
 		*"initial rule-set"*) echo "sing-box не смог скачать набор правил при запуске (подробности выше)" ;;
@@ -10998,7 +10996,7 @@ _fk_service0() {
 	b="$(_fk_engine_state)"
 	[ -n "$b" ] && echo "Состояние: $b"
 	echo "Последние записи журнала:"
-	logread 2>/dev/null | { if [ -n "$FK_LOGMARK" ]; then awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }'; else cat; fi; } |
+	_zm_tmo 5 logread 2>/dev/null | { if [ -n "$FK_LOGMARK" ]; then awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }'; else cat; fi; } |
 		grep -E 'netshift|sing-box' | grep -v 'DEBUG\|\[debug\]\|udhcpc\|is deprecated\|deprecated in sing-box' |
 		sed 's/\x1b\[[0-9;]*m//g; s/\[[0-9;]*m//g' | tail -n 10 | sed 's/^[^]]*\]: //; s/^/   /'
 	return 1
@@ -11006,7 +11004,7 @@ _fk_service0() {
 
 FK_EXT_FAIL="$ZM_STATE_DIR/fk.ext.fail"
 FK_NAIVE_FAIL="$ZM_STATE_DIR/fk.naive.fail"
-_fk_log_ext() { logread 2>/dev/null | grep -ci 'requires sing-box-extended'; }
+_fk_log_ext() { _zm_tmo 5 logread 2>/dev/null | grep -ci 'requires sing-box-extended'; }
 
 FK_DNS_Q="AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
 
@@ -16641,6 +16639,15 @@ _fk_listsvia_patch() {
 	b="$(grep -c '^        # ZM_LISTS_DIRECT 1$' "$f")"
 	tmp="$f.zm-lists"
 	awk -v w0="$w" -v b0="$b" '
+		function direct_ok() {
+			print "            passed=1"
+			print "            service_proxy_address= backup_proxy="
+		}
+		# Upgrade the existing block once, before its success message.
+		prev == "            ZM_LISTS_DIRECT=1" && /^            echolog "GitHub is unavailable through the VPN/ {
+			direct_ok()
+		}
+		{ prev = $0 }
 		BEGIN {
 			w = w0; b = b0
 			old = "            # ZM_LISTS_FALLBACK: the VPN does not answer, GitHub opens directly - lists go directly this time"
@@ -16666,6 +16673,7 @@ _fk_listsvia_patch() {
 			print "        # Zapret Manager: the VPN does not answer, GitHub opens directly - download lists directly this time"
 			print "        if [ -n \"$service_proxy_address\" ] && [ \"$i\" -ge 3 ] && curl -s -m $curl_timeout https://github.com > /dev/null; then"
 			print "            ZM_LISTS_DIRECT=1"
+			direct_ok()
 			print "            echolog \"GitHub is unavailable through the VPN, downloading lists directly this time\" \"warn\""
 			print "            break"
 			print "        fi"
@@ -17741,7 +17749,7 @@ _fk_log_mark() {
 _fk_lists_progress() {
 	local all tot
 	[ -n "$FK_LOGMARK" ] || return 0
-	all="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
+	all="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
 	tot="$(printf '%s\n' "$all" | grep -c .)"
 	[ "$tot" -gt "${FK_LOGSEEN:-0}" ] 2>/dev/null || return 0
 	printf '%s\n' "$all" | awk -v skip="${FK_LOGSEEN:-0}" '
@@ -17801,7 +17809,7 @@ _fk_lists_wait() {
 _fk_dlc_note() {
 	local n
 	[ -n "$FK_LOGMARK" ] || return 0
-	n="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Using a saved copy of the list downloaded/ { c++ } index($0, m) { f = 1 } END { print c + 0 }')"
+	n="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Using a saved copy of the list downloaded/ { c++ } index($0, m) { f = 1 } END { print c + 0 }')"
 	[ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
 	echo "   · Уже скачанные списки ($n) не перекачивали — так применение быстрее. Свежие копии роутер берёт сам по расписанию; сразу — кнопкой «Обновить списки сейчас»"
 }
@@ -17897,7 +17905,7 @@ _fk_sb_reason() {
 		o="$(_zm_run 25 sing-box check -c "$c" 2>&1)" || { l="$(printf '%s\n' "$o" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|ERROR|error|decode|unknown' | head -n 1)"; p="конфиг не прошёл проверку sing-box — "; }
 	fi
 	if [ -z "$l" ] && [ -n "$FK_LOGMARK" ]; then
-		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'sing-box(\[[0-9]+\])?: ' | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|panic|start service|initialize' | tail -n 1)"
+		l="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'sing-box(\[[0-9]+\])?: ' | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|panic|start service|initialize' | tail -n 1)"
 		l="${l#*sing-box*: }"; p=""
 	fi
 	[ -n "$l" ] || return 1
@@ -17933,7 +17941,7 @@ _fk_fmt_back() {
 _fk_dlc_stale() {
 	local r n h
 	[ -n "$FK_LOGMARK" ] || return 0
-	r="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Download failed, using the saved copy of the list downloaded/ { c++; a = $0; sub(/^.*downloaded /, "", a); sub(/ h ago.*$/, "", a); a += 0; if (a > x) x = a } index($0, m) { f = 1 } END { print c + 0, x + 0 }')"
+	r="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Download failed, using the saved copy of the list downloaded/ { c++; a = $0; sub(/^.*downloaded /, "", a); sub(/ h ago.*$/, "", a); a += 0; if (a > x) x = a } index($0, m) { f = 1 } END { print c + 0, x + 0 }')"
 	n="${r%% *}"; h="${r#* }"
 	[ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
 	echo "!! Не скачалось списков: $n — работают их прошлые копии (самой старой $([ "${h:-0}" -lt 1 ] && echo "меньше часа" || echo "$h ч"))"
@@ -17953,7 +17961,7 @@ _fk_lists_errors() {
 	local e
 	[ -n "$FK_LOGMARK" ] || return 0
 	_fk_dlc_stale
-	e="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" '
+	e="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" '
 		function base(u) { sub(/[?#].*$/, "", u); sub(/^.*\//, "", u); return u }
 		function why(s,   c) {
 			c = ""
@@ -18034,7 +18042,7 @@ _fk_sub_wait() {
 		n="$(cat /var/run/netshift_subscription_retry.pid 2>/dev/null)"
 		case "$n" in ''|*[!0-9]*) ;; *) [ "$n" != "$p" ] && kill -0 "$n" 2>/dev/null && { p="$n"; continue; } ;; esac
 		lg=""
-		[ -n "$FK_LOGMARK" ] && lg="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f; index($0, m) { f = 1 }')"
+		[ -n "$FK_LOGMARK" ] && lg="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f; index($0, m) { f = 1 }')"
 		case "$lg" in
 			*'could not apply them'*) _rb_warn "Подписка скачалась, но не применилась — Forkozz повторит при плановом обновлении подписки" ;;
 			*'Deferred subscription refresh succeeded'*) echo "   ✓ Подписка догружена и применена" ;;
@@ -18602,7 +18610,7 @@ _fk_rl_watch() {
 
 _fk_rl_report() {
 	[ -n "$FK_LOGMARK" ] || return 0
-	logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /REALITY \(Zapret Manager\): / { print } index($0, m) { f = 1 }' | awk '
+	_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /REALITY \(Zapret Manager\): / { print } index($0, m) { f = 1 }' | awk '
 		{ sub(/^.*REALITY \(Zapret Manager\): /, "") }
 		/did not accept/ { rej = 1; next }
 		/key share on [0-9]+ of [0-9]+/ { s = $0; rej = 0 }
@@ -18831,7 +18839,7 @@ _fk_sub_update() {
 	while kill -0 "$p" 2>/dev/null; do
 		sleep 2; i=$((i + 2))
 		if [ "$i" -ge 600 ]; then _zm_kill_tree "$p"; echo "!! Подписка не обновилась за 10 минут — прерываем"; rm -f "$out"; return 1; fi
-		all="$(logread 2>/dev/null | awk -v m="$m" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
+		all="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$m" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
 		tot="$(printf '%s\n' "$all" | grep -c .)"
 		[ "$tot" -gt "$seen" ] || continue
 		printf '%s\n' "$all" | awk -v skip="$seen" -v fast="$([ -f /usr/lib/netshift/linkfast.jq ] && echo 1)" '
@@ -18990,7 +18998,7 @@ _fk_sbext_run() {
 	fi
 	ZM_SBX_RESTORE=""
 	_fk_updl_patch
-	logread 2> /dev/null | grep 'Updater: ' > "$seen" || true
+	_zm_tmo 5 logread 2> /dev/null | grep 'Updater: ' > "$seen" || true
 	: > "$errf"
 	/usr/bin/netshift component_action sing_box "$act" > "$out" 2> "$errf" &
 	p=$!
@@ -19003,7 +19011,7 @@ _fk_sbext_run() {
 			echo "!! Движок не закончил установку за 15 минут — прерываем"
 			break
 		fi
-		logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new" || true
+		_zm_tmo 5 logread 2> /dev/null | grep 'Updater: ' | grep -vxF -f "$seen" > "$new" || true
 		if [ -s "$new" ]; then
 			while IFS= read -r l; do
 				case "$l" in
