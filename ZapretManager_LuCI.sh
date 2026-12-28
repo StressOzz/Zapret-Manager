@@ -10766,7 +10766,7 @@ _fk_why() {
 	local l
 	_fk_panic && { echo "включён режим паники NetShift — служба остановлена, весь трафик идёт напрямую"; return 0; }
 	if [ -n "$FK_LOGMARK" ]; then
-		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
+		l="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	else
 		l="$(logread 2>/dev/null | tail -n 200 | grep -E 'netshift|sing-box' | grep -E 'fatal|FATAL|Aborted|error|is not started: no section' | tail -n 1)"
 	fi
@@ -17732,7 +17732,7 @@ _fk_log_mark() {
 _fk_lists_progress() {
 	local all tot
 	[ -n "$FK_LOGMARK" ] || return 0
-	all="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
+	all="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ { print } index($0, m) { f = 1 }')"
 	tot="$(printf '%s\n' "$all" | grep -c .)"
 	[ "$tot" -gt "${FK_LOGSEEN:-0}" ] 2>/dev/null || return 0
 	printf '%s\n' "$all" | awk -v skip="${FK_LOGSEEN:-0}" '
@@ -17792,7 +17792,7 @@ _fk_lists_wait() {
 _fk_dlc_note() {
 	local n
 	[ -n "$FK_LOGMARK" ] || return 0
-	n="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Using a saved copy of the list downloaded/ { c++ } index($0, m) { f = 1 } END { print c + 0 }')"
+	n="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Using a saved copy of the list downloaded/ { c++ } index($0, m) { f = 1 } END { print c + 0 }')"
 	[ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
 	echo "   · Уже скачанные списки ($n) не перекачивали — так применение быстрее. Свежие копии роутер берёт сам по расписанию; сразу — кнопкой «Обновить списки сейчас»"
 }
@@ -17888,7 +17888,7 @@ _fk_sb_reason() {
 		o="$(_zm_run 25 sing-box check -c "$c" 2>&1)" || { l="$(printf '%s\n' "$o" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|ERROR|error|decode|unknown' | head -n 1)"; p="конфиг не прошёл проверку sing-box — "; }
 	fi
 	if [ -z "$l" ] && [ -n "$FK_LOGMARK" ]; then
-		l="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'sing-box(\[[0-9]+\])?: ' | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|panic|start service|initialize' | tail -n 1)"
+		l="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f { print } index($0, m) { f = 1 }' | grep -E 'sing-box(\[[0-9]+\])?: ' | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FATAL|panic|start service|initialize' | tail -n 1)"
 		l="${l#*sing-box*: }"; p=""
 	fi
 	[ -n "$l" ] || return 1
@@ -17924,7 +17924,7 @@ _fk_fmt_back() {
 _fk_dlc_stale() {
 	local r n h
 	[ -n "$FK_LOGMARK" ] || return 0
-	r="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Download failed, using the saved copy of the list downloaded/ { c++; a = $0; sub(/^.*downloaded /, "", a); sub(/ h ago.*$/, "", a); a += 0; if (a > x) x = a } index($0, m) { f = 1 } END { print c + 0, x + 0 }')"
+	r="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /netshift/ && /Download failed, using the saved copy of the list downloaded/ { c++; a = $0; sub(/^.*downloaded /, "", a); sub(/ h ago.*$/, "", a); a += 0; if (a > x) x = a } index($0, m) { f = 1 } END { print c + 0, x + 0 }')"
 	n="${r%% *}"; h="${r#* }"
 	[ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
 	echo "!! Не скачалось списков: $n — работают их прошлые копии (самой старой $([ "${h:-0}" -lt 1 ] && echo "меньше часа" || echo "$h ч"))"
@@ -17944,7 +17944,7 @@ _fk_lists_errors() {
 	local e
 	[ -n "$FK_LOGMARK" ] || return 0
 	_fk_dlc_stale
-	e="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" '
+	e="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" '
 		function base(u) { sub(/[?#].*$/, "", u); sub(/^.*\//, "", u); return u }
 		function why(s,   c) {
 			c = ""
@@ -18025,7 +18025,7 @@ _fk_sub_wait() {
 		n="$(cat /var/run/netshift_subscription_retry.pid 2>/dev/null)"
 		case "$n" in ''|*[!0-9]*) ;; *) [ "$n" != "$p" ] && kill -0 "$n" 2>/dev/null && { p="$n"; continue; } ;; esac
 		lg=""
-		[ -n "$FK_LOGMARK" ] && lg="$(logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f; index($0, m) { f = 1 }')"
+		[ -n "$FK_LOGMARK" ] && lg="$(_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f; index($0, m) { f = 1 }')"
 		case "$lg" in
 			*'could not apply them'*) _rb_warn "Подписка скачалась, но не применилась — Forkozz повторит при плановом обновлении подписки" ;;
 			*'Deferred subscription refresh succeeded'*) echo "   ✓ Подписка догружена и применена" ;;
@@ -18593,7 +18593,7 @@ _fk_rl_watch() {
 
 _fk_rl_report() {
 	[ -n "$FK_LOGMARK" ] || return 0
-	logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /REALITY \(Zapret Manager\): / { print } index($0, m) { f = 1 }' | awk '
+	_zm_tmo 5 logread 2>/dev/null | awk -v m="$FK_LOGMARK" 'f && /REALITY \(Zapret Manager\): / { print } index($0, m) { f = 1 }' | awk '
 		{ sub(/^.*REALITY \(Zapret Manager\): /, "") }
 		/did not accept/ { rej = 1; next }
 		/key share on [0-9]+ of [0-9]+/ { s = $0; rej = 0 }
