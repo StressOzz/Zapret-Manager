@@ -7099,13 +7099,14 @@ _st_loglvl_sync() {
 }
 _stl_tq() {
 	[ -n "$ZM_STL_NOTQ" ] && return 0
-	[ -n "$1" ] && return 0
+	# Правила с .srs: torrent ядро принимает с 2.8.3 (ZM_STL_TQSRS ставит stl_apply), quic — пока нет.
+	[ -n "$1" ] && [ -z "$ZM_STL_TQSRS" ] && return 0
 	case "$(_st_torrent)" in
 		allow) ;;
 		direct) case "$2" in "$ST_DIRECT_OUT"|direct) ;; *) printf ',"torrent":"direct"' ;; esac ;;
 		*) printf ',"torrent":"%s"' "$(_st_torrent)" ;;
 	esac
-	[ "$(_st_quic)" = block ] && printf ',"quic":"block"'
+	[ -z "$1" ] && [ "$(_st_quic)" = block ] && printf ',"quic":"block"'
 	return 0
 }
 _st_cttl() { local v; v="$(cat /etc/zm-steer/dns.ttlmin 2>/dev/null)"; case "$v" in 300|900|3600) echo "$v" ;; *) echo 0 ;; esac; }
@@ -37252,10 +37253,10 @@ _stl_upd_hint() {
 }
 
 _stl_hist_push() {
-	# Копия спека перед «Применить»: последние 5, 0600, как history.uc у SteerUI.
-	local src="$STL_SPEC" d="$ST_DIR/spec-history" f last n
+	# Прежний спек после успешного «Применить» ($1): последние 5, 0600, как history.uc у SteerUI.
+	local src="$1" d="$ST_DIR/spec-history" f last n
 	[ -s "$src" ] || return 0
-	[ "$(stl_spec_whose 2>/dev/null)" = zm ] || return 0
+	[ "$(STL_YAML=/nonexistent STL_SPEC="$src" stl_spec_whose 2>/dev/null)" = zm ] || return 0
 	mkdir -p "$d" 2>/dev/null || return 0
 	last="$(ls -1t "$d" 2>/dev/null | head -n 1)"
 	if [ -n "$last" ] && [ -s "$d/$last" ] && cmp -s "$src" "$d/$last"; then return 0; fi
@@ -37277,24 +37278,93 @@ $(ls -1t "$d" 2>/dev/null | grep -E '^[0-9]+-[0-9]+\.json$')
 EOF
 	printf ']}\n'
 }
+do_steer_spec_restore() {
+	# Копия идёт обычным путём: проверка ядром, запись, применение, откат.
+	local f="$ST_DIR/spec-history/$1.json" new="$STL_SPEC.zm.$$" err
+	_st_phase rules
+	( umask 077; cp -f "$f" "$new" ) 2>/dev/null && chmod 600 "$new" || { rm -f "$new"; echo "ОШИБКА: не удалось прочитать копию"; return 1; }
+	_stl_say "Проверяем копию правил"
+	if ! err="$(_stl_check "$new")"; then
+		rm -f "$new"
+		echo "ОШИБКА: ядро steer не принимает эту копию — остались текущие правила"
+		printf '%s\n' "$err" | tail -n 5 | _st_outs_text
+		return 1
+	fi
+	_stl_commit "$new" "$STL_SPEC.zm.prev" || return 1
+	_st_own "steer-spec"
+	echo "   · Копия действует до следующего «Сохранить и применить»: оно соберёт правила заново по выбору в панели"
+	_rb_say "Готово"
+}
 _stl_hist_restore() {
-	local id="$1" d="$ST_DIR/spec-history" f
+	local id="$1" f
 	case "$id" in ''|*[!0-9-]*) echo '{"error":"нужен идентификатор копии"}'; return 1 ;; esac
-	f="$d/$id.json"
+	f="$ST_DIR/spec-history/$id.json"
 	[ -s "$f" ] || { echo '{"error":"копия не найдена"}'; return 1; }
 	_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 	[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас занято другим менеджером"}'; return 1; }
-	cp -f "$f" "$STL_SPEC.zm.hist" && mv -f "$STL_SPEC.zm.hist" "$STL_SPEC" || { echo '{"error":"не удалось вернуть копию"}'; return 1; }
-	if stl_running; then _stl_t 120 steer apply >/dev/null 2>&1; else "$STL_INIT" start >/dev/null 2>&1; fi
-	echo '{"ok":true}'
+	_st_installed || { echo '{"error":"Steer ещё не установлен"}'; return 1; }
+	[ ! -f "$ST_OFF" ] || { echo '{"error":"Steer выключен — сначала включите его"}'; return 1; }
+	job_start steer do_steer_spec_restore "$id"
 }
+_stl_put_back() {
+	# Вернуть прежний спек ($1); не было — убрать новый.
+	if [ -s "$1" ]; then mv -f "$1" "$STL_SPEC"; else rm -f "$1" "$STL_SPEC"; fi
+}
+
+# Поставить проверенный спек $1 и применить; $2 — куда отложить прежний. Не вышло — возвращаем и файл, и
+# состояние ядра. Прежний спек уходит в историю только после успеха.
+_stl_commit() {
+	local new="$1" prev="$2" err rc w=0 was=""
+	rm -f "$prev"
+	if [ -s "$STL_SPEC" ]; then
+		( umask 077; cp -f "$STL_SPEC" "$prev" ) && chmod 600 "$prev" || { rm -f "$new" "$prev"; echo "ОШИБКА: не удалось отложить прежние правила — новые не применены"; return 1; }
+	fi
+	stl_enabled && was=1
+	mv -f "$new" "$STL_SPEC" || { rm -f "$new" "$prev"; echo "ОШИБКА: не удалось записать правила — остались прежние"; return 1; }
+	"$STL_INIT" enable >/dev/null 2>&1
+	if stl_running; then
+		err="$(_stl_t 300 steer apply 2>&1 >/dev/null)"; rc=$?
+		if [ "$rc" != 0 ]; then
+			_stl_put_back "$prev"
+			# Таймаут — не отказ: ядро могло успеть взять новые правила. Возвращаем и его к прежним.
+			case "$rc" in
+				124|137|143)
+					echo "ОШИБКА: ядро steer не ответило за 5 минут — возвращаем прежние правила"
+					if [ -s "$STL_SPEC" ]; then _stl_t 120 steer apply >/dev/null 2>&1 || stl_restart || echo "   ! Прежние правила не применились — нажмите «Перезапустить»"
+					else stl_stop; fi ;;
+				*) echo "ОШИБКА: ядро steer не применило правила — остались прежние" ;;
+			esac
+			printf '%s\n' "$err" | tail -n 5 | _st_outs_text
+			return 1
+		fi
+		_stl_hist_push "$prev"; rm -f "$prev"
+		_stl_say "Правила Steer применены — ядро тронуло только изменившееся"
+		return 0
+	fi
+	"$STL_INIT" start >/dev/null 2>&1
+	while [ "$w" -lt 10 ] && ! stl_running; do sleep 1; w=$((w + 1)); done
+	if ! stl_running; then
+		"$STL_INIT" stop >/dev/null 2>&1
+		_stl_put_back "$prev"
+		[ -n "$was" ] || "$STL_INIT" disable >/dev/null 2>&1
+		echo "ОШИБКА: служба steer не запустилась — прежние правила возвращены, загляните в системный журнал"
+		return 1
+	fi
+	_stl_hist_push "$prev"; rm -f "$prev"
+	_stl_say "Правила Steer применены"
+	return 0
+}
+
 stl_apply() {
-	local new="$STL_SPEC.zm.$$" prev="$STL_TMP/spec.prev" err w=0 i=0 ck=0 fx="" again="" plg="" x
-	local ZM_STL_NOV6T="" ZM_STL_NOCTTL="" ZM_STL_NODNS="" ZM_STL_NOFO="" ZM_STL_NOTQ="" tqok=""
+	local new="$STL_SPEC.zm.$$" prev="$STL_SPEC.zm.prev" err i=0 ck=0 fx="" again="" plg="" x
+	local ZM_STL_NOV6T="" ZM_STL_NOCTTL="" ZM_STL_NODNS="" ZM_STL_NOFO="" ZM_STL_NOTQ="" ZM_STL_TQSRS="" tqok=""
 	STL_DUP_SAID=""
 	x="$(stl_version)"; _stl_ver_ok "$x" && ! _st_ver_lt "$x" 2.1.0 && tqok=1
+	[ -n "$tqok" ] && ! _st_ver_lt "$x" 2.8.3 && ZM_STL_TQSRS=1
 	mkdir -p "$STL_ETC" "$STL_TMP"
 	rm -f "$ST_DIR/nofam"
+	# В спеке бывает закрытый ключ MASQUE — файл только для root.
+	: > "$new"; chmod 600 "$new" 2>/dev/null
 	_stl_spec "$1" > "$new"; x=$?
 	if [ "$x" != 0 ]; then
 		rm -f "$new"
@@ -37315,6 +37385,7 @@ stl_apply() {
 		elif [ -z "$ZM_STL_NOV6T" ] && grep -q '"kind":"tunnel"' "$new" && printf '%s' "$err" | grep -qi 'ipv6'; then ZM_STL_NOV6T=1
 		elif [ -z "$ZM_STL_NOCTTL" ] && grep -q '"cache_ttl"' "$new" && printf '%s' "$err" | grep -q 'cache_ttl'; then ZM_STL_NOCTTL=1; fx="$fx ct"
 		elif [ -z "$ZM_STL_NODNS" ] && grep -q '"zm_tun' "$new" && printf '%s' "$err" | grep -q 'zm_tun'; then ZM_STL_NODNS=1; fx="$fx dns"
+		elif [ -n "$ZM_STL_TQSRS" ] && grep -q '"torrent":' "$new" && printf '%s' "$err" | grep -qi 'torrent'; then ZM_STL_TQSRS=""; fx="$fx srs"
 		elif [ -z "$ZM_STL_NOTQ" ] && grep -qE '"(torrent|quic)":' "$new" && printf '%s' "$err" | grep -qiE 'torrent|quic'; then ZM_STL_NOTQ=1; fx="$fx tq"
 		elif [ -z "$ZM_STL_NOFO" ] && grep -q '"zm_fo[0-9]' "$new" && printf '%s' "$err" | grep -qE 'zm_fo|group|members|групп'; then ZM_STL_NOFO=1; fx="$fx fo"
 		elif [ -z "$again" ]; then again=1; sleep 1; err="$(_stl_check "$new")" && ck=1; continue
@@ -37335,28 +37406,10 @@ stl_apply() {
 	case "$fx" in *ct*) _stl_say "Ядро steer не знает настройку «Помнить адреса сервисов» — правила применены без неё. $(_stl_upd_hint)" ;; esac
 	case "$fx" in *dns*) _stl_say "Ядро steer не умеет DNS через туннель — правила применены без него. $(_stl_upd_hint)" ;; esac
 	case "$fx" in *tq*) _stl_say "Ядро steer не знает настройки «Торренты» и «QUIC» — правила применены без них. $(_stl_upd_hint 2.1.0)" ;; esac
+	case "$fx" in *srs*) _stl_say "Ядро steer не приняло «Торренты» у правил из наборов (srs) — к ним настройка не применена" ;; esac
 	case "$fx" in *fo*) _stl_say "Ядро steer не приняло запасные пути секций — сервис, выбранный в нескольких секциях, идёт только через первую. $(_stl_upd_hint)" ;; esac
 	[ "$(stl_spec_whose)" = none ] && [ -s "$STL_SPEC" ] && [ ! -f "$STL_KEEP" ] && cp -f "$STL_SPEC" "$STL_KEEP"
-	rm -f "$prev"; [ -s "$STL_SPEC" ] && cp -f "$STL_SPEC" "$prev"
-	_stl_hist_push
-	mv -f "$new" "$STL_SPEC"
-	"$STL_INIT" enable >/dev/null 2>&1
-	if stl_running; then
-		if ! err="$(_stl_t 300 steer apply 2>&1 >/dev/null)"; then
-			if [ -s "$prev" ]; then mv -f "$prev" "$STL_SPEC"; else rm -f "$STL_SPEC"; fi
-			echo "ОШИБКА: ядро steer не применило правила — остались прежние"
-			printf '%s\n' "$err" | tail -n 5 | _st_outs_text
-			return 1
-		fi
-		rm -f "$prev"
-		_stl_say "Правила Steer применены — ядро тронуло только изменившееся"
-		return 0
-	fi
-	rm -f "$prev"
-	"$STL_INIT" start >/dev/null 2>&1
-	while [ "$w" -lt 10 ] && ! stl_running; do sleep 1; w=$((w + 1)); done
-	stl_running || { echo "ОШИБКА: служба steer не запустилась — загляните в системный журнал"; return 1; }
-	_stl_say "Правила Steer применены"
+	_stl_commit "$new" "$prev"
 }
 
 stl_reload() {
@@ -62148,11 +62201,9 @@ return view.extend({
 			var v21 = !data.version || !verLt(String(data.version), '2.1.0'), need = v21 ? '' : data.pin ? ' В закреплённом ядре steer ' + data.version + ' этого нет — есть в последней версии («Сменить версию» в карточке Steer).' : ' Нужно ядро steer 2.1 — обновите его в карточке ядра.';
 			var tor = data.torrent || 'allow';
 			if (tor !== 'allow') zm.torrentWarnAuto();
-			var srsLim = (tor !== 'allow' || data.quic === 'block')
-				? ' Правила из наборов (srs) этот режим пока не получают: ядро steer принимает его только у правил с доменами, префиксами и у устройств целиком.'
-				: '';
-			var srsLimQ = data.quic === 'block'
-				? ' Правила из наборов (srs) — то же ограничение: режим к ним пока не применяется.'
+			var srsTor = !!data.version && !verLt(String(data.version), '2.8.3');
+			var srsLim = tor !== 'allow' && !srsTor
+				? ' На правила из наборов (srs) этот режим действует с ядром steer 2.8.3 — обновите его в карточке ядра.'
 				: '';
 			var torGo = function(mode) {
 				if (!v21) { zm.toast('Нужно ядро steer 2.1', 'warning'); return; }
@@ -62178,7 +62229,7 @@ return view.extend({
 			]));
 			setCard.appendChild(E('p', { 'class': 'zm-hint' }, (qb
 				? 'QUIC (HTTP/3, UDP) сервисов в туннели не пускается — браузеры и приложения сразу переходят на обычный HTTPS. Видео и сайты через туннель открываются без задержки на попытку QUIC.'
-				: 'Помогает, если туннель плохо возит UDP: Tor и прокси без UDP, провайдер режет UDP. Тогда YouTube и сайты сначала пробуют QUIC и открываются с задержкой — «Запретить» её убирает.') + need + srsLimQ));
+				: 'Помогает, если туннель плохо возит UDP: Tor и прокси без UDP, провайдер режет UDP. Тогда YouTube и сайты сначала пробуют QUIC и открываются с задержкой — «Запретить» её убирает.') + need));
 			var nq = data.nopq || {}, nqm = nq.mode === 'on' || nq.mode === 'off' ? nq.mode : 'auto';
 			setCard.appendChild(seg('ClientHello', [
 				[ nqm === 'auto', 'Авто', function() { if (nqm !== 'auto') act('nopq', 'auto', 'ClientHello: Авто'); } ],
