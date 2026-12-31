@@ -7763,9 +7763,51 @@ stl_sub_mods() {
 _stl_insec() { [ -f "${1%/*}/sub.insecure" ]; }
 _stl_insec_arg() { _stl_insec "$1" && echo --insecure; }
 
+# Версии ядра и плагина могут различаться. Проверяем схему установленного VLESS.
+_stl_fm_supported() {
+	local schema="$STL_PLUG/vless/kinds/vless.schema.json"
+	[ -s "$schema" ] && grep -q '"fm_on"' "$schema" && grep -q '"fm_off"' "$schema"
+}
+
+# Файл секции содержит режим и точное имя через табуляцию. Без ссылок и индексов.
+_stl_fm_fields() {
+	local f="$1/sub.fm"
+	[ -s "$f" ] && _stl_fm_supported || return 0
+	LC_ALL=C awk -F'\t' "$ZM_JESC_AWK"'
+		NF == 2 && ($1 == "on" || $1 == "off") && $2 != "" && $2 !~ /[[:cntrl:]]/ && !seen["@" $2]++ {
+			n = jesc($2)
+			a[$1] = a[$1] (a[$1] == "" ? "" : ",") "\"" n "\""
+		}
+		END {
+			if (a["on"] != "") printf "\"fm_on\":[%s]", a["on"]
+			if (a["off"] != "") printf "%s\"fm_off\":[%s]", (a["on"] == "" ? "" : ","), a["off"]
+		}' "$f"
+}
+
+# Проба по файлу не видит fm_on/fm_off. Временный выход нужен и для
+# незакреплённых узлов. Рабочие правила при проверке не меняются.
+_stl_probe_run() (
+	local file="$1" proto="$2" idx="$3" wait="${4:-40}" fm="" spec="" insecure=""
+	[ -f "$ST_NOPQ_ON" ] && export STEER_NOPQ=1
+	[ "$proto" = vless ] && fm="$(_stl_fm_fields "${file%/*}")"
+	if [ -n "$fm" ]; then
+		umask 077
+		mkdir -p "$STL_TMP" || exit 1
+		spec="$(mktemp "$STL_TMP/fm-probe.XXXXXX")" || exit 1
+		trap 'rm -f "$spec"' EXIT
+		_stl_insec "$file" && insecure=',"insecure":true'
+		printf '{"version":2,"outputs":{"fm_probe":{"kind":"tunnel","protocol":"vless","subscription":"%s"%s,%s}}}\n' \
+			"$(esc "$file")" "$insecure" "$fm" > "$spec" || exit 1
+		set -- fm_probe --spec "$spec"
+	else
+		set -- "$file" $(_stl_insec_arg "$file")
+	fi
+	_stl_t "$wait" steer "$proto-probe" "$@" --node "$idx" --timeout 8
+)
+
 stl_probe() {
 	local j
-	j="$([ -f "$ST_NOPQ_ON" ] && export STEER_NOPQ=1; _stl_t "${4:-40}" steer "$2-probe" "$1" --node "$3" --timeout 8 $(_stl_insec_arg "$1") 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+	j="$(_stl_probe_run "$@" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
 	case "$j" in '{'*'}') printf '%s' "$j" ;; *) return 1 ;; esac
 }
 
@@ -9670,7 +9712,7 @@ steer_action() {
 			w="${mode#?}"; w="${w%%\~*}"; mode="${mode#?$w?}"
 			_st_sec_ok "$w" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
 			case "$action" in
-				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|lat_mode|node_pol|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
+				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|lat_mode|node_pol|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
 				*) echo '{"error":"это действие общее для всех секций"}'; return 1 ;;
 			esac
 			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
@@ -9855,7 +9897,7 @@ steer_action() {
 			printf '{"links":"%s"}\n' "$(esc_ml "$(grep -iE "$STL_LINK_RE" "$ST_SUB")")"
 			;;
 		sub_ping_tick) steer_ping_tick; _st_secs_ping_tick; printf '{"ok":true}\n' ;;
-		sub_set|sub_links|sub_update|sub_remove|sub_exit|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_pick|sub_ping|sub_insecure|sub_happ|iface_forget|tun_probe)
+		sub_set|sub_links|sub_update|sub_remove|sub_exit|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ|iface_forget|tun_probe)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
 			[ -z "$(_st_blocker)" ] || { echo '{"error":"ядро steer сейчас настраивает не Zapret Manager — панель его не трогает"}'; return 1; }
 			steer_sub_action "$action" "$mode"
@@ -37080,9 +37122,13 @@ _stl_rule() {
 _stl_dns_need() { case " $dnsn " in *" $1:$2 "*) ;; *) dnsn="$dnsn $1:$2" ;; esac; }
 
 _stl_tun_json() {
-	local o m n
+	local o m n fm
 	o="$(_stl_js "$1"):{\"kind\":\"tunnel\",\"protocol\":\"$2\",\"device\":\"$6\",\"subscription\":$(_stl_js "$3")"
 	case "$2" in vless|trojan|vmess|http) _stl_insec "$3" && o="$o,\"insecure\":true" ;; esac
+	if [ "$2" = vless ]; then
+		fm="$(_stl_fm_fields "${3%/*}")"
+		[ -n "$fm" ] && o="$o,$fm"
+	fi
 	n="$(printf '%s' "$4" | tr -cd '0-9,' | sed 's/,,*/,/g; s/^,//; s/,$//')"
 	[ "$4" != - ] && [ -n "$n" ] && o="$o,\"nodes\":[$n]"
 	m=""; [ "$5" = - ] || m="$(printf '%s' "$5" | tr '|,' '\n\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep . | awk '!s[tolower($0)]++' | while IFS= read -r n; do printf ',%s' "$(_stl_js "$n")"; done | sed 's/^,//')"
@@ -37789,7 +37835,7 @@ BEGIN {
 		if (pos == "") pos = 100000 + seq
 		seq++
 		if (name == "") name = host ":" port
-		printf "%d\t%s\t%d\t%d\t%s\t%s\t%s\t%d\n", pos, proto, pidx, fidx, name, tr, sec, vis
+		printf "%d\t%s\t%d\t%d\t%s\t%s\t%s\t%d\t%d\n", pos, proto, pidx, fidx, name, tr, sec, vis, (proto == "vless" && sfield(ch, "fm") == "tlshello")
 	}
 }
 END {
@@ -37800,7 +37846,7 @@ END {
 }
 ' | sort -n -k1,1 | LC_ALL=C awk -F'\t' 'BEGIN { OFS = "\t" }
 		{ k = $5; c = ++D[k]; if (c > 1) k = k " (" c ")"; while (k in U) { c++; k = $5 " (" c ")" } U[k] = 1
-		  print NR - 1, $2, $3, $4, k, $6, $7, $8, $1 }' > "$2"
+		  print NR - 1, $2, $3, $4, k, $6, $7, $8, $1, ($2 == "vless" ? $5 : ""), $9 }' > "$2"
 }
 
 stl_sub_check() {
@@ -43200,7 +43246,7 @@ _st_nodes() {
 		_st_bom_strip "$ST_SUB"; _st_json_map "$ST_SUB"; : > "$ST_SUB.map.jt"; [ -s "$ST_SUB.map" ] && rm -f "$ST_SUB_NODES"
 	fi
 	mods="$(_stl_mods_present)$(_stl_insec "$ST_SUB" && echo insecure)"
-	mods="${mods% } n3"
+	mods="${mods% } n4"
 	if _st_nodes_need "$mods"; then
 		mkdir -p "$ST_DIR"
 		lock="$ST_SUB_NODES.lock"
@@ -44066,6 +44112,7 @@ do_steer_sub_set() {
 			rm -f "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_INFO"
 			_st_autogrp_sync quiet
 			[ -z "$old" ] && keep=1
+			rm -f "$ST_VDIR/sub.fm"
 			_rb_say "Ссылки сохранены"
 			;;
 	esac
@@ -44073,7 +44120,7 @@ do_steer_sub_set() {
 		_st_sub_node_gone
 		[ -s "$ST_SUB_NODE" ] || [ -n "$(_st_grp_cur)" ] && _rb_say "Выбор сохранён: $(_st_node_label)"
 	else
-		rm -f "$ST_SUB_NODE" "$ST_SUB_HOME" "$ST_SUB_GRP"
+		rm -f "$ST_SUB_NODE" "$ST_SUB_HOME" "$ST_SUB_GRP" "$ST_VDIR/sub.fm"
 	fi
 	echo vpn > "$ST_EXIT"
 	_rb_say "Выбранные сервисы теперь идут через подписку"
@@ -44096,6 +44143,7 @@ do_steer_sub_links() {
 	rm -f "$ST_SUB.raw"
 	rm -f "$ST_SUB.bak"
 	_st_sub_commit
+	[ ! -s "$ST_SUB_URL" ] || rm -f "$ST_VDIR/sub.fm"
 	rm -f "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_INFO"
 	_st_autogrp_sync quiet
 	_st_sub_node_gone
@@ -44309,7 +44357,7 @@ do_steer_sub_remove() {
 	_st_phase sub
 	rm -f "$ST_STOP_FLAG"
 	_st_use_vpn && was=1
-	rm -f "$ST_SUB" "$ST_SUB.bak" "$ST_SUB.map" "$ST_SUB.map.jt" "$ST_SUB_URL.happ" "$ST_SUB_NODES" "$ST_SUB_NODES.meta" "$ST_SUB_NODES.hp" "$ST_VDIR/sub.insecure" "$ST_SUB_INFO" "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_NODE" "$ST_SUB_FELL" "$ST_SUB_HOME" "$ST_SUB_PING" "$ST_SUB_ORDER" "$ST_SUB_GRP" "$ST_SUB_GRPS" "$ST_SUB_GRPS.chk" "$ST_SUB_GRPS.nojq" "$ST_SUB_GRPS.all" "$ST_SUB_GRPS.v2"
+	rm -f "$ST_SUB" "$ST_SUB.bak" "$ST_SUB.map" "$ST_SUB.map.jt" "$ST_SUB_URL.happ" "$ST_SUB_NODES" "$ST_SUB_NODES.meta" "$ST_SUB_NODES.hp" "$ST_VDIR/sub.insecure" "$ST_SUB_INFO" "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_NODE" "$ST_SUB_FELL" "$ST_SUB_HOME" "$ST_SUB_PING" "$ST_SUB_ORDER" "$ST_SUB_GRP" "$ST_SUB_GRPS" "$ST_SUB_GRPS.chk" "$ST_SUB_GRPS.nojq" "$ST_SUB_GRPS.all" "$ST_SUB_GRPS.v2" "$ST_VDIR/sub.fm"
 	if [ -z "$ST_SEC" ]; then
 		case "$(cat "$ST_EXIT" 2>/dev/null)" in
 			masque) _st_masque_on || echo warp > "$ST_EXIT" ;;
@@ -44326,6 +44374,55 @@ do_steer_sub_remove() {
 	else _rb_say "Подписка удалена — туннеля больше нет, сервисы идут напрямую"; fi
 	if [ "$was" = 1 ] && _st_installed; then _st_sub_apply || return 1; fi
 	return 0
+}
+
+# Исходные имена VLESS до добавления « (2)» в панели. Записи для пропавших
+# или неоднозначных имён можно сбросить, но нельзя привязать к другому узлу.
+_st_fm_save() {
+	local mode="${1%%:*}" key="${1#*:}" t dst="$ST_VDIR/sub.fm" tmp
+	_stl_fm_supported || { echo '{"error":"Установленный модуль VLESS не поддерживает fm"}'; return 1; }
+	case "$1" in on:?*|off:?*|auto:?*) ;; *) echo '{"error":"Неверная настройка fm"}'; return 1 ;; esac
+	if [ ! -s "$ST_SUB" ] || [ "$key" != "$(printf '%s' "$key" | LC_ALL=C tr -d '\000-\037\177')" ]; then
+		echo '{"error":"Проверьте подписку и имя узла"}'; return 1
+	fi
+	if [ "$mode" != auto ]; then
+		t="$(_st_nodes)" && ZM_W="$key" awk -F'\t' '
+			$2 == "vless" && ("@" $10) == ("@" ENVIRON["ZM_W"]) {
+				count++; if ($7 == "tls" || $7 == "reality") ok = 1
+			}
+			END { exit !(count == 1 && ok) }' "$t" ||
+			{ echo '{"error":"Нужен узел VLESS с TLS или REALITY и уникальным именем. Обновите список."}'; return 1; }
+	fi
+	tmp="$(mktemp "$dst.XXXXXX")" || { echo '{"error":"Не удалось создать файл настройки fm"}'; return 1; }
+	if { [ ! -f "$dst" ] || ZM_W="$key" awk -F'\t' '("@" $2) != ("@" ENVIRON["ZM_W"])' "$dst"; } > "$tmp" &&
+	   { [ "$mode" = auto ] || printf '%s\t%s\n' "$mode" "$key" >> "$tmp"; }; then
+		if _st_use_vpn && _st_installed && [ ! -f "$ST_OFF" ] && _st_work; then
+			job_start steer do_steer_fm "$tmp"
+			return $?
+		fi
+		if _st_fm_commit "$tmp"; then echo '{"ok":true,"saved":true}'; return 0; fi
+	fi
+	rm -f "$tmp"
+	echo '{"error":"Не удалось записать настройку fm"}'; return 1
+}
+
+_st_fm_commit() {
+	local dst="$ST_VDIR/sub.fm"
+	mv -f "$1" "$dst" || return 1
+	[ -s "$dst" ] || rm -f "$dst"
+	rm -f "$ST_SUB_PING" "$ST_SUB_ORDER"
+	return 0
+}
+
+do_steer_fm() {
+	local dst="$ST_VDIR/sub.fm" prev="$1.prev"
+	if [ -f "$dst" ] && ! cp -p "$dst" "$prev"; then
+		rm -f "$1" "$prev"; echo "ОШИБКА: не удалось сохранить прежнюю настройку fm"; return 1
+	fi
+	_st_fm_commit "$1" || { rm -f "$1" "$prev"; echo "ОШИБКА: не удалось записать fm"; return 1; }
+	if do_steer_switch -; then rm -f "$prev"; return 0; fi
+	if [ -f "$prev" ]; then mv -f "$prev" "$dst"; else rm -f "$dst"; fi
+	echo "ОШИБКА: настройка fm не применена"; return 1
 }
 
 steer_sub_action() {
@@ -44489,6 +44586,9 @@ steer_sub_action() {
 				printf '{"ok":true,"saved":true}\n'
 			fi
 			;;
+		sub_fm)
+			_st_fm_save "$mode"
+			;;
 		sub_noauto)
 			local nf="$JOBS_DIR/steer.noauto.in" tsv total cnt mk xf="$ST_VDIR/sub.noauto.try.$$" err
 			[ -s "$ST_SUB" ] || { echo '{"error":"подписки нет"}'; return 1; }
@@ -44651,10 +44751,15 @@ do_steer_sub_exit_vpn() {
 }
 
 _st_nodes_json() {
-	awk -F'\t' -v meta="$ST_SUB_NODES.meta" '
+	local fm=false
+	if _stl_fm_supported; then fm=true; printf '{"fm":{%s},' "$(_stl_fm_fields "$ST_VDIR")"
+	else printf '{'; fi
+	awk -F'\t' -v fm="$fm" -v meta="$ST_SUB_NODES.meta" '
 		function j(s,    o, i, c, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c < " ") o = o " "; else o = o c } return o }
-		BEGIN { while ((getline l < meta) > 0) { if (l ~ /^skipped=/) sk = substr(l, 9); if (l ~ /^reasons=/) rs = substr(l, 9); if (l ~ /^fail=/) fl = substr(l, 6); if (l ~ /^nomod=/) nm = substr(l, 7) }; printf "{\"nodes\":[" }
-		{ printf "%s{\"index\":%d,\"name\":\"%s\",\"proto\":\"%s\",\"type\":\"%s\",\"security\":\"%s\",\"vision\":%s}", (NR > 1 ? "," : ""), $1, j($5), $2, j($6), j($7), ($8 == 1 ? "true" : "false") }
+		BEGIN { while ((getline l < meta) > 0) { if (l ~ /^skipped=/) sk = substr(l, 9); if (l ~ /^reasons=/) rs = substr(l, 9); if (l ~ /^fail=/) fl = substr(l, 6); if (l ~ /^nomod=/) nm = substr(l, 7) }; printf "\"nodes\":[" }
+		{ printf "%s{\"index\":%d,\"name\":\"%s\",\"proto\":\"%s\",\"type\":\"%s\",\"security\":\"%s\",\"vision\":%s", (NR > 1 ? "," : ""), $1, j($5), $2, j($6), j($7), ($8 == 1 ? "true" : "false")
+		  if (fm == "true" && $2 == "vless" && $10 != "") printf ",\"fm_name\":\"%s\",\"fm_default\":%s", j($10), ($11 == 1 ? "true" : "false")
+		  printf "}" }
 		END { printf "],\"usable\":%d,\"skipped\":%d,\"skipped_reasons\":%s,\"fail\":%s,\"nomod\":%s}", NR, sk + 0, (rs == "" ? "[]" : rs), (fl == "" ? "[]" : fl), (nm == "" ? "[]" : nm) }' "$1"
 }
 
@@ -61474,7 +61579,7 @@ var PHASE_TEXT = {
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
 var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
-var SEC_BOUND = { sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
+var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
 	if (!(ms > 0)) return 'zm-lat-none';
@@ -64068,9 +64173,10 @@ return view.extend({
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
+					var oldFm = JSON.stringify(subData && subData.list && subData.list.fm);
 					subData = res;
 					var now = res.list && res.list.nodes ? res.list.nodes.map(function(n) { return n.name; }).join('|') : null;
-					if (old !== now) lat = {};
+					if (old !== now || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
 				}
 				renderSub();
 				next();
@@ -64085,6 +64191,57 @@ return view.extend({
 
 		function subAct(action, arg, toastText) {
 			act(action, arg, toastText);
+		}
+
+		// Панель может добавлять « (2)» к имени на карточке. Ядру передаём исходное имя.
+		function fmEditor(list, locked, save) {
+			if (!list || !list.fm) return null;
+			var defs = Object.create(null), saved = Object.create(null), names = [];
+			list.nodes.forEach(function(n) {
+				if (!n.fm_name) return;
+				var k = n.fm_name;
+				if (k in defs) { defs[k] = null; return; }
+				defs[k] = n.security === 'tls' || n.security === 'reality' ? n : null;
+				names.push(k);
+			});
+			['on', 'off'].forEach(function(v) {
+				(list.fm['fm_' + v] || []).forEach(function(k) {
+					if (!(k in defs)) names.push(k);
+					saved[k] = v;
+				});
+			});
+			if (!names.length) return null;
+			var box = E('details', {}, [E('summary', {}, 'Фрагментация TLS (fm) для VLESS')]);
+			var node = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Узел VLESS', 'style': 'max-width:100%' });
+			var mode = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Режим fm' });
+			var hint = E('p', { 'class': 'zm-hint' });
+			var apply = E('button', { 'class': 'cbi-button cbi-button-action', 'type': 'button' }, 'Применить fm');
+			function key() { return names[node.selectedIndex]; }
+			function update() { apply.disabled = locked || mode.value === (saved[key()] || 'auto'); }
+			function select() {
+				var k = key(), n = defs[k];
+				mode.value = saved[k] || 'auto';
+				mode.options[1].disabled = mode.options[2].disabled = !n;
+				mode.disabled = locked || (!n && !saved[k]);
+				hint.textContent = n ? 'В подписке fm ' + (n.fm_default ? 'включён' : 'выключен') + '. Настройка сохраняется по точному имени после обновления подписки. Проверка «Только TCP» не проверяет TLS.'
+					: 'Узел отсутствует, имя повторяется или нет TLS/REALITY. Доступен только сброс к настройке из подписки.';
+				update();
+			}
+			names.forEach(function(k, i) {
+				var opt = E('option', { 'value': String(i) });
+				opt.textContent = k + (saved[k] ? (saved[k] === 'on' ? ' · fm вкл.' : ' · fm выкл.') : '') + (!defs[k] ? ' · недоступен' : '');
+				node.appendChild(opt);
+			});
+			['Из подписки', 'Включить', 'Отключить'].forEach(function(label, i) {
+				mode.appendChild(E('option', { 'value': ['auto', 'on', 'off'][i] }, label));
+			});
+			node.addEventListener('change', select);
+			mode.addEventListener('change', update);
+			apply.addEventListener('click', function() { if (!apply.disabled) save(mode.value + ':' + key()); });
+			box.appendChild(E('div', { 'class': 'zm-actions' }, [node, mode, apply]));
+			box.appendChild(hint);
+			select();
+			return box;
 		}
 
 		var PROTO_NAMES = { hysteria2: 'Hysteria2', trojan: 'Trojan', shadowsocks: 'Shadowsocks', socks: 'SOCKS', http: 'HTTP', vmess: 'VMess' };
@@ -64436,6 +64593,13 @@ return view.extend({
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, lm === 'fast'
 					? 'Проверяется только порт — быстро и легко для роутера, но узел под блокировкой может выглядеть живым.'
 					: 'Порт и настоящий запрос через узел. «Порт открыт, не пускает» — трафик не проходит, обычно блокирует провайдер.'));
+			}
+			if (!hideMode && !linksOpen) {
+				var fmBox = fmEditor(subData.list, busy || probing, function(value) {
+					if (busy || probing) return;
+					subAct('sub_fm', value, 'Применяем настройку fm');
+				});
+				if (fmBox) subCard.appendChild(fmBox);
 			}
 			if (linksOpen && subData.kind === 'links' && !hideMode) {
 				subCard.appendChild(E('div', { 'class': 'zm-hide-box', 'style': 'border-style:solid; border-color:rgba(127,127,127,.3); background:transparent' }, [
