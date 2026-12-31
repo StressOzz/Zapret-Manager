@@ -77186,6 +77186,8 @@ html.zm-theme-dark .zm-steer-ux :is(.sv,.sv-dialog) {
 @media (max-width: 760px) {
 	body.zmw-body:has(.zmw-view .zm-steer-ux.sv-unified),
 	.zmw-shell:has(.zmw-view .zm-steer-ux.sv-unified) { min-height:100dvh; }
+	/* Reserve the same space on short and long tabs without overriding modal scroll locks. */
+	body.zmw-body:has(.zmw-view .zm-steer-ux.sv-unified):not(.zmw-locked,.zmw-drawer-open) { overflow-y:scroll; }
 	.zmw-view:has(.zm-steer-ux.sv-unified) { display:flex; flex-direction:column; padding-bottom:0; }
 	.zmw-view:has(.zm-steer-ux.sv-unified) + .zmw-foot:empty { display:none; }
 	.zmw-view .zm-steer-ux.sv-unified,

@@ -48,6 +48,34 @@ class Layout(Workspace):
             self.assertLessEqual(abs(nav.evaluate('el=>innerHeight-el.getBoundingClientRect().bottom')),1)
             p.close()
 
+    def test_mobile_tabs_keep_their_size_when_scrollbar_appears(self):
+        # Headless Chromium hides classic scrollbars by default.
+        if self.browser.browser_type.name=='chromium':
+            self.browser=self.pw.chromium.launch(ignore_default_args=['--hide-scrollbars'],
+                args=['--disable-features=OverlayScrollbar,OverlayScrollbars'])
+            self.addCleanup(self.browser.close)
+        p=self.open(390,'?start')
+        for w,h in [(390,844),(320,900),(430,932)]:
+            self.resize(p,w,h)
+            reference=None
+            for key in ['services','servers','devices','exclusions','settings','route','servers']:
+                with self.subTest(width=w,tab=key):
+                    self.hit('tab-'+key)
+                    expect(self.q('tab-'+key)).to_have_attribute('aria-pressed','true')
+                    if key in ['services','servers']:
+                        self.assertEqual(p.evaluate('document.documentElement.scrollHeight>innerHeight+1'),key=='services')
+                    bounds=p.locator('.sv-nav, .sv-nav button').evaluate_all("""els=>els.map(e=>{
+                        const r=e.getBoundingClientRect();
+                        return [r.left,r.top,r.width,r.height];
+                    })""")
+                    self.assertEqual(len(bounds),7)
+                    reference=reference or bounds
+                    for i,(before,after) in enumerate(zip(reference,bounds)):
+                        for axis,(a,b) in enumerate(zip(before,after)):
+                            self.assertAlmostEqual(a,b,delta=1 if axis==1 else 0.1,msg=(key,i,before,after))
+                    self.assert_reachable(self.q('tab-settings'))
+        p.close()
+
     def test_mobile_dock_never_covers_navigation(self):
         for w in [320,390]:
             with self.subTest(width=w):
