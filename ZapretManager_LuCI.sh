@@ -1636,6 +1636,7 @@ _st_sub_via_clear() { _zmL steer2 && _st_sub_via_clear "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 steer_sub_status() { _zmL steer2 && steer_sub_status "$@"; }
+steer_sub_scan() { _zmL steer2 && steer_sub_scan "$@"; }
 steer_sub_tcp() { _zmL steer2 && steer_sub_tcp "$@"; }
 _st_bind() { _zmL steer2 && _st_bind "$@"; }
 _st_sec_ok() { _zmL steer2 && _st_sec_ok "$@"; }
@@ -7283,6 +7284,7 @@ _stl_ver_ok() {
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() {
 	local o v=""
+	[ -z "$_ST_SCAN_VERSION" ] || { printf '%s\n' "$_ST_SCAN_VERSION"; return 0; }
 	if [ -S "$STL_SOCK" ]; then
 		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
 		o="$(_stl_ctl_unwrap "$o")"
@@ -9787,12 +9789,12 @@ steer_action() {
 			w="${mode#?}"; w="${w%%\~*}"; mode="${mode#?$w?}"
 			_st_sec_ok "$w" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
 			case "$action" in
-				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
+				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|sub_scan|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
 				*) echo '{"error":"это действие общее для всех секций"}'; return 1 ;;
 			esac
-			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
+			( _st_bind "$w" "$action"; steer_action "$action" "$mode" ); return $? ;;
 	esac
-	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
+	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron|sub_status|sub_probe|sub_tcp|sub_scan) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
 	case "$action" in
 		install|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_lat|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -9938,6 +9940,7 @@ steer_action() {
 			;;
 		sub_probe) steer_sub_probe "$mode" ;;
 		sub_tcp) steer_sub_tcp "$mode" ;;
+		sub_scan) steer_sub_scan "$mode" ;;
 		lat_mode)
 			case "$mode" in
 				real) mkdir -p "$ST_DIR"; echo real > "$ST_LAT_MODE" ;;
@@ -44867,6 +44870,182 @@ _st_nodes_json() {
 		END { printf "],\"usable\":%d,\"skipped\":%d,\"skipped_reasons\":%s,\"fail\":%s,\"nomod\":%s}", NR, sk + 0, (rs == "" ? "[]" : rs), (fl == "" ? "[]" : fl), (nm == "" ? "[]" : nm) }' "$1"
 }
 
+# Одно поколение списка, параметров и модулей. В ответ не попадают
+# содержимое подписки и отпечатки её ключей. При отсутствии sha256sum
+# остаётся совместимый поузловой режим.
+_st_scan_rev() {
+	local h
+	command -v cmp >/dev/null && command -v sha256sum >/dev/null || return 1
+	[ -s "$ST_SUB" ] && [ -s "$ST_SUB_NODES" ] || return 1
+	h="$( {
+		LC_ALL=C ls -ind "$ST_SUB" "$STL_SPEC" "$STL_STATE_J" "$ST_NOPQ_ON" "$ST_VDIR/sub.insecure" \
+			"$STL_PLUG/vless/plugin.json" "$STL_PLUG/proxy/plugin.json" "$STL_PLUG/hysteria2/plugin.json" 2>/dev/null
+		sha256sum "$ST_SUB_NODES" "$ST_VDIR/sub.fm" "$ST_SUB_HIDE" "$ST_SUB_EXCL" 2>/dev/null
+	} | sha256sum 2>/dev/null)"
+	[ -n "$h" ] && printf '%s' "${h%% *}"
+}
+
+_st_scan_limit() {
+	# Консервативный предел при неизвестном запасе памяти.
+	awk '/^MemAvailable:/ { kb=$2 }
+	     /^processor[ \t]*:/ { cpu++ }
+	     END { print (cpu < 2 || kb < 32768 ? 1 : kb < 65536 ? 2 : 3) }' /proc/meminfo /proc/cpuinfo 2>/dev/null || echo 1
+}
+
+# Один запуск ядра для нескольких локальных индексов одного модуля.
+# Общий таймаут пропорционален размеру пакета. Индивидуальный остаётся 8 с.
+_st_scan_probe() {
+	local p="$1" ids="$2" n="$3" arg=--node
+	[ "$n" -gt 1 ] && arg=--nodes
+	if [ "$p" = vless ] && [ -s "$job/fm" ]; then
+		set -- fm_probe --spec "$job/fm"
+	else
+		set -- "$job/sub.txt" $insecure
+	fi
+	_stl_t "$((17*n))" steer "$p-probe" "$@" "$arg" "$ids" --timeout 8 2>/dev/null | tr '\n' ' '
+}
+
+_st_scan_batch() {
+	local num="$1" p="$2" gids="$3" ids="$4" n="$5" reply start i
+	start="$(date +%s)"
+	reply="$(_st_scan_probe "$p" "$ids" "$n")"
+	case "$reply" in
+		'{'*'"results":['*'}'*) ;;
+		*)	# Старый бинарник с новой схемой или прерванная запись.
+			: > "$job/slow"
+			reply='{"singles":['
+			for i in $(printf '%s' "$ids" | tr ',' ' '); do
+				local one=""
+				if [ "$n" -gt 1 ] && [ ! -f "$job/stop" ]; then one="$(_st_scan_probe "$p" "$i" 1)"; fi
+				case "$one" in '{'*'"results":['*'}'*) ;; *) one=null ;; esac
+				reply="$reply$one,"
+			done
+			reply="${reply%,}]}";;
+	esac
+	[ "$(( $(date +%s) - start ))" -lt "$((4*n))" ] || : > "$job/slow"
+	printf '{"ids":[%s],"local":[%s],"data":%s}\n' "$gids" "$ids" "$reply" > "$job/tmp.$num" &&
+		mv "$job/tmp.$num" "$job/part.$num"
+}
+
+_st_scan_valid() {
+	[ ! -f "$job/stop" ] && [ "$(_st_lat_mode)" = real ] && [ "$rev" = "$(_st_scan_rev)" ] && cmp -s "$ST_SUB" "$job/sub.txt" &&
+		[ -z "$(_st_over_dev)" ] && [ "$(( $(date +%s) - $(cat "$job/lease") ))" -lt 90 ]
+}
+
+_st_scan_work() (
+	local job="$1" rev="$2" t fm insecure="" flag="" p avail="" batch="" lim used=0 num=0 gid ids n recovery=0
+	umask 077
+	trap 'rm -f "$job/sub.txt" "$job/fm" "$job/plan" "$job/hide"; rmdir "$ST_RUN/ping.lock" 2>/dev/null
+		[ ! -d "$job" ] || [ -f "$job/done" ] || : > "$job/stale"
+		for n in 1 2 4 8 15 30 30 30; do [ -d "$job" ] || exit 0; sleep "$n"; done
+		rm -rf "$job"' EXIT
+	# Все обращения к stl_has и _st_nodes внутри этого процесса видят одну версию.
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
+	[ -n "$_ST_SCAN_VERSION" ] && _st_vpn_ok && t="$(_st_nodes)" || exit 1
+	# Временная копия доступна только процессу проверки. Она удаляется
+	# сразу после завершения измерений, до ожидания подтверждения от панели.
+	cp "$ST_SUB" "$job/sub.txt" && _st_scan_valid || exit 1
+	[ ! -f "$ST_NOPQ_ON" ] || export STEER_NOPQ=1
+	if _stl_insec "$ST_SUB"; then insecure=--insecure; flag=',"insecure":true'; fi
+	fm="$(_stl_fm_fields "$ST_VDIR")"
+	if [ -n "$fm" ]; then
+		printf '{"version":2,"outputs":{"fm_probe":{"kind":"tunnel","protocol":"vless","subscription":"%s"%s,%s}}}\n' \
+			"$(esc "$job/sub.txt")" "$flag" "$fm" > "$job/fm" || exit 1
+	fi
+	for p in vless proxy hysteria2; do
+		stl_has "$p" || continue
+		avail="$avail $p "
+		grep -q -e '--nodes ' "$STL_PLUG/$p/plugin.json" 2>/dev/null && batch="$batch $p "
+	done
+	cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" > "$job/hide" || exit 1
+	awk -F'\t' -v have="$avail" -v batch="$batch" '
+		FILENAME == ARGV[1] { hidden[$1]=1; next }
+		$1 in hidden { next }
+		{
+			p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy")
+			if ($1 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || seen[$1]++ || !index(have," " p " ")) exit 1
+			if (last != p || n >= (index(batch," " p " ") ? 3 : 1)) {
+				if (n) print last,g,l,n
+				last=p; g=l=""; n=0
+			}
+			g=g (n?",":"") $1; l=l (n?",":"") $4; n++
+		}
+		END { if (n) print last,g,l,n }' "$job/hide" "$t" > "$job/plan" || exit 1
+	while read -r p gid ids n; do
+		if [ "$used" = 0 ]; then
+			_st_scan_valid || exit 1
+			lim="$(_st_scan_limit)"
+			case "$lim" in 2|3) ;; *) lim=1 ;; esac
+			# После задержки пробуем один узел, затем два. Новая задержка
+			# начинает восстановление заново. Предел по памяти действует всегда.
+			if [ -f "$job/slow" ]; then rm -f "$job/slow"; recovery=2; fi
+			case "$recovery" in
+				2) lim=1; recovery=1 ;;
+				1) [ "$lim" -le 2 ] || lim=2; recovery=0 ;;
+			esac
+			touch "$ST_RUN/ping.lock"
+		fi
+		num=$((num+1))
+		_st_scan_batch "$num" "$p" "$gid" "$ids" "$n" </dev/null &
+		used=$((used+1))
+		if [ "$used" -ge "$lim" ]; then wait; used=0; fi
+	done < "$job/plan"
+	wait
+	_st_scan_valid && printf '%s\n' "$num" > "$job/done.tmp" && mv "$job/done.tmp" "$job/done"
+)
+
+steer_sub_scan() (
+	local mode="$1" base="$ST_RUN/scan.${ST_SEC:-main}." job token rev pos sep="" n=0
+	umask 077
+	case "$mode" in
+		start:*)
+			rev="${mode#*:}"
+			[ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+			[ -z "$(_st_over_dev)" ] && [ "$(_st_lat_mode)" = real ] || { echo '{"legacy":true}'; exit; }
+			mkdir -p "$ST_RUN" && mkdir "$ST_RUN/ping.lock" 2>/dev/null || { echo '{"busy":true}'; exit; }
+			job="$(mktemp -d "$base"XXXXXXXX)" || { rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit; }
+			if ! { printf '%s\n' "$rev" > "$job/rev" && date +%s > "$job/lease"; }; then
+				rm -rf "$job"; rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit
+			fi
+			( exec </dev/null >/dev/null 2>&1; _st_scan_work "$job" "$rev" ) &
+			printf '{"token":"%s"}\n' "${job##*.}"
+			exit ;;
+		*:*:*:*) echo '{"error":"mode"}'; exit ;;
+		read:*:*|slow:*:*|stop:*:*|ack:*:*) ;;
+		*) echo '{"error":"mode"}'; exit ;;
+	esac
+	token="${mode#*:}"; pos="${token##*:}"; token="${token%%:*}"
+	case "$token" in *[!A-Za-z0-9]*|'') echo '{"error":"id"}'; exit ;; esac
+	case "$pos" in *[!0-9]*|''|0?*) echo '{"error":"cursor"}'; exit ;; esac
+	[ "${#token}" = 8 ] && [ "${#pos}" -le 6 ] || { echo '{"error":"id"}'; exit; }
+	job="$base$token"
+	[ -d "$job" ] || { echo '{"stale":true}'; exit; }
+	case "$mode" in
+		stop:*) : > "$job/stop"; echo '{}'; exit ;;
+		ack:*)
+			if [ -s "$job/done" ] && [ "$(_st_lat_mode)" = real ] && [ -s "$job/rev" ] && [ "$(cat "$job/rev")" = "$(_st_scan_rev)" ] && [ "$pos" = "$(cat "$job/done")" ]; then
+				rm -rf "$job"; echo '{"ok":true}'
+			else echo '{"stale":true}'; fi
+			exit ;;
+		slow:*) : > "$job/slow" ;;
+	esac
+	rev="$(cat "$job/rev")"
+	[ ! -f "$job/stale" ] && [ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+	date +%s > "$job/lease.tmp" && mv "$job/lease.tmp" "$job/lease"
+	printf '{"parts":['
+	while [ "$n" -lt 6 ] && [ -s "$job/part.$((pos+1))" ]; do
+		pos=$((pos+1)); n=$((n+1))
+		printf '%s' "$sep"; cat "$job/part.$pos"; sep=,
+	done
+	printf '],"cursor":%s' "$pos"
+	if [ -s "$job/done" ]; then
+		if [ "$pos" = "$(cat "$job/done")" ]; then printf ',"done":true'
+		elif [ ! -s "$job/part.$((pos+1))" ]; then printf ',"stale":true'; fi
+	fi
+	echo '}'
+)
+
 steer_sub_status() {
 	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
 	_st_vpn_ok && ext=true
@@ -44901,8 +45080,8 @@ steer_sub_status() {
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
 	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
-	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
-		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
+	printf '{"scan_rev":"%s","ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
+		"$(_st_scan_rev)" "$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
 		"$(esc "$up")" "$(esc "$down")" "$(esc "$total")" "$(esc "$expire")" "${mt:-0}" "$list" "$vpn" "$hidden" "$(esc "$(cat "$ST_SUB_EXCL" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_HIDE")" \
 		"$(esc "$(cat "$ST_SUB_NOAUTO_MK" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_NOAUTO")" "$(esc "$(head -n1 "$ST_SUB_FELL" 2>/dev/null)")" \
 		"$(_st_pick)" "$(_st_pick_iv)" "$(_st_pick_tol)" "$(date -r "$ST_SUB_PING" +%s 2>/dev/null || echo 0)" \
@@ -44958,45 +45137,51 @@ _st_tcp_one() {
 	rm -f "$out.a" "$out.b"
 }
 
-steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
+steer_sub_tcp() (
+	local t dir i hp retry="" out="" sep="" ms ov
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
+	case "$1" in ''|*[!0-9,]*) echo '{"error":"неверный список узлов"}'; return 1 ;; esac
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
-	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	ids="$(printf '%s' "$1" | tr ',' ' ')"
-	printf '%s\n' $ids > "$dir/ids"
-	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
-	for i in $ids; do
-		case "$i" in ''|*[!0-9]*) continue ;; esac
-		pr=""; f=""
-		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
-		p="$(_stl_mod_of "$pr")"
-		hp=""
-		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
-		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
-		echo "$hp" > "$dir/$i.k"
+	umask 077
+	mkdir -p "$ST_RUN"
+	dir="$(mktemp -d "$ST_RUN/tcp.XXXXXXXX")" || { echo '{"error":"temp"}'; return 1; }
+	trap 'rm -rf "$dir"' EXIT
+	# Один проход по таблицам вместо отдельного процесса для каждого порта.
+	# У разных модулей могут совпадать локальные индексы.
+	awk -F'\t' -v ids="$1" -v hp="$ST_SUB_NODES.hp" '
+		BEGIN {
+			n=split(ids,a,",")
+			while ((getline < hp)>0) addr[$1,$2]=$3 " " $4
+			close(hp)
+		}
+		{ p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy"); target[$1]=addr[p,$4] }
+		END {
+			for (k=1;k<=n;k++) {
+				i=a[k]
+				if (i ~ /^(0|[1-9][0-9]*)$/ && !sent[i]++) print i,(target[i]!="" ? target[i] : "udp")
+			}
+		}' "$t" > "$dir/table" || { echo '{"error":"nodes"}'; return 1; }
+	while read -r i hp; do
+		[ "$hp" != udp ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
-		list="$list $i"
-	done
+	done < "$dir/table"
 	wait
-	for i in $list; do
-		[ "$(cat "$dir/$i.k")" != udp ] && [ ! -s "$dir/$i" ] || continue
-		hp="$(cat "$dir/$i.k")"
+	while read -r i hp; do
+		[ "$hp" != udp ] && [ ! -s "$dir/$i" ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 6 "$dir/$i" "$ov" &
 		retry=1
-	done
+	done < "$dir/table"
 	[ -n "$retry" ] && wait
-	for i in $list; do
-		if [ "$(cat "$dir/$i.k")" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
-		elif ms="$(cat "$dir/$i" 2>/dev/null)" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
+	while read -r i hp; do
+		if [ "$hp" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
+		elif [ -s "$dir/$i" ] && read -r ms < "$dir/$i" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
 		else out="$out$sep\"$i\":{\"ok\":false}"; fi
 		sep=","
-	done
-	rm -rf "$dir"
+	done < "$dir/table"
 	printf '{"results":{%s}}\n' "$out"
-}
+)
 
 _st_pick() { set -- $(head -n1 "$ST_SUB_PICK" 2>/dev/null); [ "$1" = ping ] && echo ping || echo order; }
 
@@ -45026,7 +45211,7 @@ _st_bind() {
 	ST_SUB_PICK="$d/sub.pick"; ST_LAT_MODE="$d/lat.mode"; ST_SUB_PING="$d/sub.ping"; ST_SUB_ORDER="$d/sub.order"
 	ST_SUB_GRP="$d/sub.group"; ST_SUB_GRPS="$d/sub.autogrp"
 	ST_SUB_VIA="$d/sub.via"; ST_SUB_VIA_ERR="$d/sub.via.err"
-	rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
+	[ "${2:-}" = sub_scan ] || rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
 	STL_VPN_DEVS="$STL_VPN_DEV ${STL_VPN_PFX}_vless ${STL_VPN_PFX}_hy2 ${STL_VPN_PFX}_trojan ${STL_VPN_PFX}_ss ${STL_VPN_PFX}_socks ${STL_VPN_PFX}_http ${STL_VPN_PFX}_vmess"
 }
 
@@ -45291,6 +45476,8 @@ _st_ping_cron() {
 }
 
 _st_ping_measure() {
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
 	local t dir hid i proto pidx fidx name rest p hp k n=0 hy=0 f ms j tab kd ov ci
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || return 1
 	_zm_has curl || return 1
@@ -45453,7 +45640,10 @@ _st_heads() {
 
 _st_ping_line() { awk -F'\t' -v w="$1" '$1 == w { print $2; exit }' "$ST_SUB_PING" 2>/dev/null; }
 
-_st_ping_refresh() {
+_st_ping_refresh() (
+	mkdir -p "$ST_RUN"
+	mkdir "$ST_RUN/ping.lock" 2>/dev/null || { _rb_warn "Уже идёт проверка серверов"; return 1; }
+	trap 'rmdir "$ST_RUN/ping.lock" 2>/dev/null' EXIT
 	local cur="" total ok best ms blk fast fms
 	_rb_say "Замеряем пинг узлов подписки"
 	_st_owns "steer-spec" && stl_running && stl_state vpn >/dev/null 2>&1 && [ "$STL_UP" = true ] && cur="$(_st_active_key)"
@@ -45473,7 +45663,7 @@ _st_ping_refresh() {
 	elif [ "$ok" -gt 0 ]; then echo "   ✓ Отвечают $ok из $total"
 	else _rb_warn "Ни один узел не ответил на пинг — ядро steer переберёт их само по порядку"; fi
 	return 0
-}
+)
 
 _st_ping_ready() {
 	[ "$(_st_pick)" = ping ] && [ -s "$ST_SUB" ] && [ ! -s "$ST_SUB_NODE" ] && _st_use_vpn && _st_installed &&
@@ -61725,7 +61915,7 @@ var PHASE_TEXT = {
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
 var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
-var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
+var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, sub_scan: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
 	if (!(ms > 0)) return 'zm-lat-none';
@@ -61800,7 +61990,7 @@ return view.extend({
 
 	render: function(data) {
 		data = data || {};
-		var wrap = E('div', { 'class': 'zm-wrap' });
+		var wrap = E('div', { 'class': 'zm-wrap zm-steer-ux' });
 		var hostsWarn = zm.hostsWarn('Steer');
 		var busy = false, lastAction = '', pick = null, autoBusy = false, diagRes = null, diagBusy = false, chkRes = null, chkBusy = false, chkOpen = {}, viewKind = null, viewRes = null, viewBusy = false, logLevel = null, logBusy = false;
 		var warpPick = null, ownTa = null, ownOpen = false, ownLoaded = false;
@@ -61846,7 +62036,7 @@ return view.extend({
 			return f && f.kind === 'awg' ? 'на вкладке AmneziaWG: там он чинится автопочинкой, меняется и удаляется' : 'в LuCI, в разделе Сеть → Интерфейсы: там он подключается, меняется и удаляется';
 		}
 
-		var mainCard = E('div', { 'class': 'zm-card' });
+		var mainCard = E('div', { 'class': 'zm-card zm-st-overview' });
 		var logEl = E('pre', { 'class': 'zm-log' });
 		var dnsCard = E('div', {});
 		var listCard = E('div', { 'class': 'zm-card' });
@@ -62056,8 +62246,9 @@ return view.extend({
 			else if (lastAction === 'sec_kind') msg = 'Подключение секции «' + secName(secCur) + '» применено';
 			else if (lastAction === 'sec_del') msg = 'Секция удалена';
 			else if (lastAction === 'sec_off') msg = secOffMsg || 'Готово';
-			zm.toast(msg, ok ? 'info' : 'error');
+			(quick && quick.active() ? quick.report : zm.toast)(msg, ok ? 'info' : 'error');
 			var done = lastAction;
+			if (quick) quick.finish(ok, done);
 			lastAction = '';
 			if (ok && (done === 'warp_own' || done === 'warp_mode' || done === 'warp_iface' || done === 'warp_setup')) { warpPick = null; ownOpen = false; extPick = null; wayOpen = false; }
 			var exitWarp = ok && warpExitAfter && /^warp_(setup|own|mode|iface)$/.test(done) && data.exit === 'vpn' && data.warp_on;
@@ -62067,7 +62258,7 @@ return view.extend({
 			if (done === 'warp_iface' || done === 'ext_pick' || done === 'warp_restart') awgData = null;
 			if (ok && (done === 'sub_set' || done === 'sub_links' || done === 'sub_update')) {
 				probeAfterLoad = true;
-				zm.toast('Серверы обновлены — проверяем задержку до каждого', 'info');
+				(quick && quick.active() ? quick.report : zm.toast)('Серверы обновлены — проверяем задержку до каждого', 'info');
 			}
 			diagRes = null;
 			domData = {};
@@ -62112,16 +62303,22 @@ return view.extend({
 				if (done) done(!res.error);
 				if (res.error) { zm.toast(res.error, 'error'); return; }
 				if (res.saved) {
-					zm.toast(!data.installed ? 'Выбор сохранён — применится после установки Steer' : data.stopped ? 'Выбор сохранён — применится, когда включите Steer' : 'Выбор сохранён — заработает, как только выберете сервисы или устройства', 'info');
-					if (action !== 'onfail' && action !== 'devs_set') pick = null;
+					(quick && quick.active() ? quick.report : zm.toast)(!data.installed ? 'Выбор сохранён — применится после установки Steer' : data.stopped ? 'Выбор сохранён — применится, когда включите Steer' : 'Выбор сохранён — заработает, как только выберете сервисы или устройства', 'info');
+					if (action === 'lists' || action === 'remove') pick = null;
 					if (action === 'sub_set' || action === 'sub_exit' || action === 'sec_kind' || action === 'iface_forget') { connPick = null; ifChoose = false; ifSel = null; }
-					refresh().then(function() { if (subShow()) loadSub(); }); return;
+					refresh().then(function() {
+						if (quick) quick.finish(true, action);
+						if (subShow()) loadSub();
+					}).catch(function() {
+						if (quick) quick.finish(false, action);
+						zm.toast('Выбор сохранён, но обновить состояние не удалось. Перезагрузите страницу.', 'warning');
+					}); return;
 				}
 				if (action === 'lists') pick = null;
-				if (toastText) zm.toast(toastText, 'warning');
+				if (toastText) (quick && quick.active() ? quick.report : zm.toast)(toastText, 'warning');
 				lastAction = action;
 				data.running = true;
-				setTimeout(function() { try { logEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }, 50);
+				if (action!=='sub_fm') setTimeout(function() { try { logEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {} }, 50);
 				data.phase = action === 'install' ? 'pkgs' : action === 'remove' ? 'remove' : /^(warp_|ext_)/.test(action) ? 'warp' : /^sub_/.test(action) ? 'sub' : action === 'engine' ? 'pkgs' : 'rules';
 				follow();
 			}).catch(function() { if (done) done(false); zm.toast('Роутер не ответил', 'error'); });
@@ -62161,6 +62358,7 @@ return view.extend({
 		function devAllCount() { return (data.devices || []).filter(function(d) { return d.mode === 'all'; }).length; }
 		function devBypCount() { return (data.devices || []).filter(function(d) { return d.mode === 'byp'; }).length; }
 		function renderDevs() {
+			if (quick && quick.active()) quick.schedule();
 			devCard.innerHTML = '';
 			devCard.style.display = data.blocker || !data.installed ? 'none' : '';
 			if (data.blocker || !data.installed) { renderDevMap(); return; }
@@ -62194,13 +62392,17 @@ return view.extend({
 				renderDevs();
 			}
 			function grid(mode) {
-				var g = E('div', { 'class': 'zm-nodes' });
-				rows.forEach(function(r) {
+				var g = E('div', { 'class': 'zm-nodes zm-st-devices' });
+				rows.forEach(function(r, i) {
 					var on = !!(cur[r.key] && cur[r.key].mode === mode), mine = cur[r.key] && cur[r.key].mode !== mode;
 					var tags = [ r.ip, r.mac && r.mac !== r.ip ? r.mac : '' ].filter(Boolean).join(' · ') + (r.manual ? ' · добавлено вручную' : '');
 					if (mine) tags += ' · ' + MODE_TAG[cur[r.key].mode];
 					else if (!on && other[r.key]) tags += ' · ' + other[r.key];
-					g.appendChild(E('div', { 'class': 'zm-node' + (on ? ' zm-active' : ''), 'click': function() { setMode(r, mode); } }, [
+					g.appendChild(E('div', { 'role': 'button', 'tabindex': '0', 'aria-pressed': String(on), 'keydown': pressCard, 'class': 'zm-node' + (on ? ' zm-active' : ''), 'data-mode': mode, 'click': function(ev) {
+						setMode(r, mode);
+						var next = devCard.querySelectorAll('[data-mode="' + mode + '"]')[i];
+						if (!ev.detail && next) next.focus({ preventScroll: true });
+					} }, [
 						E('div', { 'class': 'zm-node-name' }, [ String(r.name || r.ip || r.mac) ]),
 						E('div', { 'class': 'zm-node-foot' }, [ E('span', {}, [ tags ]), E('span') ])
 					]));
@@ -62213,9 +62415,10 @@ return view.extend({
 				return n ? badge(cls, n + ' ' + plural(n, 'устройство', 'устройства', 'устройств')) : E([]);
 			}
 			var ex = secExit(secCur), sname = '«' + secName(secCur) + '»';
-			var via = ex === 'vpn' ? 'VPN' + (main && data.sub_label ? ' (' + data.sub_label + ')' : '') : ex === 'warp' ? warpName() : ex === 'iface' ? tunName(secCur) : 'туннель';
+			var via = ex === 'vpn' ? 'VPN' + (main && data.sub_label ? ' (' + data.sub_label + ')' : '') : ex === 'warp' ? warpName() : ex === 'iface' ? tunName(secCur) : ex === 'masque' ? 'MASQUE' : 'туннель';
 			var fall = data.onfail === 'drop' ? 'интернета у них не будет, пока он не вернётся' : 'пойдут напрямую';
 			if (hasSecs()) devCard.appendChild(E('p', { 'class': 'zm-hint' }, [ 'Секция ', E('b', {}, sname), ' · выход: ' + (ex === 'none' ? 'не подключён' : via) ]));
+			devCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Для каждого устройства можно выбрать один режим. Повторное нажатие снимает выбор.'));
 			devCard.appendChild(E('h3', {}, [ main ? 'Весь трафик устройства через Steer ' : 'Весь трафик устройства через секцию ', cnt('all', 'zm-ok') ]));
 			devCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Весь трафик выбранных устройств идёт через ' + via + ', а не только выбранные сервисы. Локальная сеть — напрямую. Если туннель упал — ' + fall + '.' +
 				(hasSecs() ? ' Устройство с таким выбором в нескольких секциях пойдёт через первую из них.' : '')));
@@ -62231,7 +62434,7 @@ return view.extend({
 				devCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Сервисы секции ' + sname + ' идут через неё только с отмеченных устройств, остальные открывают их как обычно. Ничего не отмечено — сервисы секции идут через неё со всех устройств.'));
 			}
 			devCard.appendChild(grid(M2));
-			var inp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'aa:bb:cc:dd:ee:ff или 192.168.1.100', 'style': 'flex:1; min-width:200px' });
+			var inp = E('input', { 'type': 'text', 'aria-label': 'MAC или IP устройства', 'class': 'cbi-input-text', 'placeholder': 'MAC или IP устройства', 'style': 'flex:1; min-width:200px' });
 			function add(mode) {
 				var v = inp.value.trim().toLowerCase().replace(/-/g, ':');
 				if (!MAC_RE.test(v) && !IP4_RE.test(v)) { zm.toast('Введите MAC (aa:bb:cc:dd:ee:ff) или IP-адрес одного устройства (192.168.1.100)', 'warning'); return; }
@@ -62262,6 +62465,7 @@ return view.extend({
 			});
 			bar.set(changed, false);
 			devCard.appendChild(bar);
+			if (changed && devCard.getClientRects().length) zm.dock(bar, true);
 			renderDevMap();
 		}
 
@@ -62366,7 +62570,7 @@ return view.extend({
 				return data.steer_running ? badge('zm-ok', 'работает') : badge('zm-bad', 'не работает');
 			}
 			if (!n && !devAllCount()) return badge('zm-off', 'сервисы не выбраны');
-			if (data.exit === 'none') return badge('zm-warn', 'подключите WARP или VPN');
+			if (data.exit === 'none') return badge('zm-warn', 'нет подключения');
 			if (data.exit === 'iface') {
 				var mts = tunState(data.main_tun);
 				if (!data.steer_running) return badge('zm-bad', 'не работает');
@@ -62474,7 +62678,7 @@ return view.extend({
 
 		function seg(label, items) {
 			return E('div', { 'class': 'zm-row' }, [ E('span', { 'class': 'zm-label' }, label), E('div', { 'class': 'zm-seg' }, items.map(function(it) {
-				return E('div', { 'class': 'zm-seg-item' + (it[0] ? ' zm-active' : ''), 'click': function() { if (busy || it[0]) return; it[2](); } }, it[1]);
+				return E('div', { 'role': 'button', 'aria-pressed': String(!!it[0]), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (it[0] ? ' zm-active' : ''), 'click': function() { if (busy || it[0]) return; it[2](); } }, it[1]);
 			})) ]);
 		}
 
@@ -62538,7 +62742,7 @@ return view.extend({
 			setCard.appendChild(E('h3', {}, 'Настройки Steer'));
 			if (hasSecs()) setCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, 'Общие для всех секций.'));
 			var isDrop = data.onfail === 'drop';
-			setCard.appendChild(seg('Если туннель упал', [
+			setCard.appendChild(seg('Если пропала связь с туннелем', [
 				[ !isDrop, 'Пустить напрямую', function() { act('onfail', 'direct', 'Без туннеля сервисы пойдут напрямую'); } ],
 				[ isDrop, 'Остановить', function() { act('onfail', 'drop', 'Без туннеля сервисы будут остановлены'); } ]
 			]));
@@ -62661,11 +62865,16 @@ return view.extend({
 			]);
 		}
 
+		var manageOpen = false, autoOpen = false;
+		function pressCard(ev) {
+			if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); if (!ev.repeat) ev.currentTarget.click(); }
+		}
+
 		function renderMain() {
 			hostsWarn.set(!!(data && data.installed && data.hosts_extra));
 			mainCard.innerHTML = '';
-			mainCard.appendChild(E('h3', {}, 'Steer'));
-			mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Выбранные сервисы идут через туннель — бесплатный Cloudflare WARP или ваш VPN (подписка или свои серверы). Остальной интернет — как обычно.'));
+			var head = E('div', { 'class': 'zm-st-head' }, [ E('h3', {}, quick && quick.available() ? 'Состояние' : 'Steer') ]);
+			mainCard.appendChild(head);
 
 			if (data.blocker) {
 				mainCard.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [ String(BLOCKERS[data.blocker] || data.blocker) ]));
@@ -62686,7 +62895,7 @@ return view.extend({
 			}
 
 			var withSecs = hasSecs();
-			if (!withSecs) mainCard.appendChild(row('Состояние', statusBadge()));
+			if (!withSecs) head.appendChild(statusBadge());
 			if (withSecs) {
 				mainCard.appendChild(topBox());
 				var ids = secIds(), cols = ids.length === 4 ? 2 : Math.min(ids.length, 3);
@@ -62695,23 +62904,23 @@ return view.extend({
 				var n = selectedCount(), ts = tunnelState();
 				if (data.exit === 'iface' || data.exit_want === 'iface') {
 					var mt = data.main_tun || {}, mst = tunState(mt);
-					mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'Туннель ' + (mt.name || '—') + (mt.label ? ' · ' + mt.label : '') + ' ', badge(mst[1], data.exit === 'iface' ? mst[0] : 'не найден — сервисы идут ' + (data.exit === 'vpn' ? 'через VPN' : data.exit === 'warp' ? 'через ' + warpName() : 'напрямую')) ])));
-				} else if (data.warp_on && data.has_sub && data.ext) {
+					mainCard.appendChild(row('Подключение', E('span', {}, [ 'Туннель ' + (mt.name || '—') + (mt.label ? ' · ' + mt.label : '') + ' ', badge(mst[1], data.exit === 'iface' ? mst[0] : 'не найден — сервисы идут ' + (data.exit === 'vpn' ? 'через VPN' : data.exit === 'warp' ? 'через ' + warpName() : 'напрямую')) ])));
+				} else if ((data.exit === 'vpn' || data.exit === 'warp') && data.warp_on && data.has_sub && data.ext) {
 					var isVpn = data.exit === 'vpn';
 					mainCard.appendChild(E('div', { 'class': 'zm-row' }, [
-						E('span', { 'class': 'zm-label' }, 'Сервисы идут через'),
+						E('span', { 'class': 'zm-label' }, 'Подключение'),
 						E('div', { 'class': 'zm-seg' }, [
-							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) act('sub_exit', 'warp', 'Переключаем на ' + warpName()); } }, warpName()),
-							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) act('sub_exit', 'vpn', 'Переключаем на VPN'); } }, [ String(data.sub_label || 'VPN') ])
+							E('div', { 'role': 'button', 'aria-pressed': String(!isVpn), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) act('sub_exit', 'warp', 'Переключаем на ' + warpName()); } }, warpName()),
+							E('div', { 'role': 'button', 'aria-pressed': String(isVpn), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) act('sub_exit', 'vpn', 'Переключаем на VPN'); } }, [ String(data.sub_label || 'VPN') ])
 						]),
-						isVpn ? vpnBadge() : badge(ts[1], ts[0])
+						isVpn ? (data.stopped || data.failopen || !data.steer_running ? '' : vpnBadge()) : badge(ts[1], ts[0])
 					]));
-				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', vpnBadge() ]))); }
-				else if (data.exit === 'masque') { var mqs = data.steer_running ? (data.failopen ? ['zm-bad', 'MASQUE не принят'] : ['zm-ok', 'работает']) : ['zm-bad', 'не работает']; mainCard.appendChild(row('Сервисы идут через', E('span', {}, [ 'MASQUE · WARP через HTTP/3 ', badge(mqs[0], mqs[1]) ]))); }
-				else if (data.exit === 'warp') mainCard.appendChild(row('Сервисы идут через', badge(ts[1], warpName() + ' · ' + ts[0])));
-				else mainCard.appendChild(row('Сервисы идут через', badge('zm-warn', 'выберите VPN или WARP')));
+				} else if (data.exit === 'vpn') { var mvNode = (data.main_vpn && data.main_vpn.state && data.main_vpn.state.up && data.main_vpn.state.node) || (data.main_vpn && data.main_vpn.pinned) || ''; mainCard.appendChild(row('Подключение', E('span', {}, [ 'VPN' + (data.sub_label ? ' · ' + data.sub_label : '') + (mvNode ? ' · ' + mvNode : '') + ' ', data.stopped || data.failopen || !data.steer_running ? '' : vpnBadge() ]))); }
+				else if (data.exit === 'masque') { var mqs = data.steer_running ? (data.failopen ? ['zm-bad', 'MASQUE не принят'] : ['zm-ok', 'работает']) : ['zm-bad', 'не работает']; mainCard.appendChild(row('Подключение', E('span', {}, [ 'MASQUE · WARP через HTTP/3 ', badge(mqs[0], mqs[1]) ]))); }
+				else if (data.exit === 'warp') mainCard.appendChild(row('Подключение', badge(ts[1], warpName() + ' · ' + ts[0])));
+				else mainCard.appendChild(row('Подключение', badge('zm-warn', 'выберите во вкладке «Подключение»')));
 				var dAll = devAllCount();
-				mainCard.appendChild(row('Через туннель', E('span', {}, [ n ? n + ' ' + plural(n, 'сервис', 'сервиса', 'сервисов') : (dAll ? 'сервисы не выбраны' : 'ничего не выбрано'),
+				mainCard.appendChild(row('Сохранено', E('span', {}, [ n ? n + ' ' + plural(n, 'сервис', 'сервиса', 'сервисов') : (dAll ? 'сервисы не выбраны' : 'ничего не выбрано'),
 					dAll ? ' · весь трафик ' + dAll + ' ' + plural(dAll, 'устройства', 'устройств', 'устройств') : '' ].join(''))));
 				if (data.doh) {
 					mainCard.appendChild(row('Шифрованный DNS', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
@@ -62720,9 +62929,9 @@ return view.extend({
 					])));
 				}
 				var newer = data.latest && data.version && verLt(data.version, data.latest);
-				mainCard.appendChild(row('Версия Steer', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
-					E('span', {}, (data.version || '—') + (newer ? ' · доступна ' + data.latest : (!data.ext && data.version ? ' · ядро нужно обновить' : '')))
-				])));
+				if (data.version) head.appendChild(E('span', { 'class': 'zm-st-version' }, data.version));
+				if (newer || (!data.ext && data.version))
+					mainCard.appendChild(row('Обновление', E('span', {}, newer ? 'Доступна версия ' + data.latest : 'Обновите ядро Steer')));
 			}
 
 			if (busy) {
@@ -62738,6 +62947,7 @@ return view.extend({
 			}
 
 			if (!data.installed) {
+				mainCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Steer позволяет выбрать, какие сервисы и устройства пойдут через VPN или другой туннель.'));
 				mainCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() {
 						act('install', 'latest', 'Устанавливаем Steer — это займёт пару минут');
@@ -62751,7 +62961,7 @@ return view.extend({
 			if (data.stopped) actions.push(E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() { act('start', '', 'Включаем Steer'); } }, 'Включить'));
 			else {
 				actions.push(E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() { act('apply', '', 'Перезапускаем туннели и правила'); } }, 'Перезапустить'));
-				actions.push(E('button', { 'class': 'cbi-button', 'click': function() { if (withSecs) offDialog(); else act('stop', '', 'Выключаем Steer'); } }, withSecs ? 'Выключить…' : 'Выключить'));
+				actions.push(E('button', { 'class': 'cbi-button', 'click': function() { if (withSecs) offDialog(); else zm.ask('Выключить Steer? Сервисы пойдут напрямую. Настройки сохранятся.', { okText: 'Выключить' }).then(function(ok) { if (ok) act('stop', '', 'Выключаем Steer'); }); } }, withSecs ? 'Выключить…' : 'Выключить'));
 				offIds.forEach(function(id) {
 					actions.push(E('button', { 'class': 'cbi-button cbi-button-action', 'title': 'Сервисы секции снова пойдут через её подключение', 'click': function() { secOffSet(id, false); } }, 'Включить «' + secName(id) + '»'));
 				});
@@ -62766,11 +62976,23 @@ return view.extend({
 						'Сервисы, которые шли через туннель, пойдут напрямую'
 					] } ]
 				}).then(function(v) { if (v) act('remove', '', 'Удаляем Steer'); });
-			} }, 'Удалить'));
-			mainCard.appendChild(E('div', { 'class': 'zm-actions' }, actions));
-			mainCard.appendChild(E('p', { 'class': 'zm-hint' }, withSecs
-				? '«Выключить…» — весь Steer или только одну секцию: её сервисы пойдут напрямую, остальные секции продолжат работать. Настройки и выбор сервисов сохранятся.'
-				: '«Выключить» — всё пойдёт напрямую, настройки и выбор сервисов сохранятся.'));
+			} }, 'Удалить Steer'));
+			if (data.stopped) head.appendChild(actions.shift());
+			if (!withSecs && (data.sec_max || 6) > 1)
+				actions.splice(actions.length - 1, 0, E('button', { 'class': 'cbi-button', 'type': 'button',
+					'title': 'Направить часть сервисов через другое подключение', 'click': secAddDialog }, '+ Добавить секцию'));
+			if (data.version) actions.unshift(E('span', { 'class': 'zm-st-mobile-version' }, 'Steer ' + data.version));
+			var menu = E('div', { 'class': 'zm-actions zm-st-actions' }, actions);
+			var toggle = E('button', { 'type': 'button', 'class': 'cbi-button zm-st-manage', 'click': function() {
+				manageOpen = !manageOpen; syncMenu();
+			} }, 'Управление');
+			function syncMenu() {
+				menu.style.display = manageOpen ? '' : 'none';
+				toggle.setAttribute('aria-expanded', String(manageOpen));
+			}
+			syncMenu();
+			head.appendChild(toggle);
+			mainCard.appendChild(menu);
 		}
 
 		var secOffMsg = '';
@@ -63198,27 +63420,81 @@ return view.extend({
 			}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 		}
 
+		// Фильтры действуют на представление. Не меняют выбор, список проверки и индексы из подписки.
+		var svcFilter = {}, nodeFilter = {};
+		function folded(text) {
+			return String(text || '').toLowerCase().replace(/ё/g, 'е').trim();
+		}
+		function listTools(host, state, placeholder, entries, filters, draw) {
+			var box = E('div', { 'class': 'zm-st-tools' });
+			var input = E('input', { 'type': 'search', 'aria-label': placeholder, 'placeholder': placeholder,
+				'autocomplete': 'off', 'spellcheck': 'false', 'class': 'zm-st-search' });
+			input.value = state.query || '';
+			var group = E('div', { 'class': 'zm-st-filters', 'role': 'group', 'aria-label': 'Фильтры' });
+			var stats = E('span', { 'class': 'zm-st-count', 'role': 'status', 'aria-atomic': 'true' });
+			var clear = E('button', { 'type': 'button', 'class': 'zm-st-reset', 'click': reset }, 'Сбросить');
+			var options = [ [ 'all', 'Все', function() { return true; } ] ].concat(filters);
+			if (!options.some(function(opt) { return opt[0] === state.mode; })) state.mode = 'all';
+			var buttons = options.map(function(opt) {
+				var btn = E('button', { 'type': 'button', 'data-filter': opt[0], 'click': function() {
+					state.mode = opt[0]; update();
+				} }, [ opt[1], E('span', {}, String(entries.filter(opt[2]).length)) ]);
+				group.appendChild(btn);
+				return btn;
+			});
+			function reset() { state.mode = 'all'; input.value = ''; update(); input.focus(); }
+			function update() {
+				state.query = input.value;
+				var q = folded(state.query), active = !!q || state.mode !== 'all', test;
+				buttons.forEach(function(b, i) {
+					var on = options[i][0] === state.mode;
+					b.setAttribute('aria-pressed', String(on));
+					if (on) test = options[i][2];
+				});
+				var hits = entries.filter(function(it) { return test(it) && (!q || it.text.indexOf(q) !== -1); });
+				stats.textContent = !hits.length ? (active ? 'Ничего не найдено' : 'Список пуст')
+					: active ? 'Показано ' + hits.length + ' из ' + entries.length : '';
+				clear.style.display = active ? '' : 'none';
+				draw(active, hits);
+			}
+			input.addEventListener('input', update);
+			input.addEventListener('keydown', function(ev) {
+				if (ev.key === 'Escape' && !ev.isComposing) { ev.preventDefault(); reset(); }
+			});
+			box.appendChild(E('div', { 'class': 'zm-st-field' }, [ findSvg('zm-find-ico', FIND_LOUPE), input ]));
+			box.appendChild(group);
+			box.appendChild(E('div', { 'class': 'zm-st-result' }, [ stats, clear ]));
+			host.appendChild(box);
+			update();
+		}
+
 		function renderLists() {
 			listCard.innerHTML = '';
 			listCard.style.display = data.blocker ? 'none' : '';
 			if (data.blocker) return;
-			var cur = currentPick(), sel = pick || cur, changed = false, other = svcElse(), above = svcAbove();
+			var cur = currentPick(), sel = pick || cur, changed = 0, other = svcElse(), above = svcAbove();
 			var all = data.services || [];
 			var list = all.filter(function(s) { return s.id !== 'custom'; }).map(function(s) {
 				if (!/^c_itdoginfo_/.test(s.id) && !/^itdoginfo/i.test(s.group || '')) return s;
 				return { id: s.id, name: s.name, group: '', cat: true, on: s.on, skip: s.skip, dom: s.dom };
 			});
-			list.forEach(function(s) { if (!!sel[s.id] !== !!cur[s.id]) changed = true; });
+			list.forEach(function(s) { if (!!sel[s.id] !== !!cur[s.id]) changed++; });
 			domCards = {};
 			function tile(s) {
 				var oth = sel[s.id] && above[s.id] ? 'идёт через «' + secName(above[s.id]) + '» — она выше' : other[s.id] ? (sel[s.id] ? 'ещё и в «' : 'в секции «') + secName(other[s.id]) + '»' : '';
-				var el = zm.svcCard({ name: s.name, key: s.id, sub: oth || s.desc || '', title: s.desc ? s.name + ' — ' + s.desc : '', on: !!sel[s.id], inc: !!sel.russia_inside && s.id !== 'russia_inside' && !s.group && zm.riCovers(s.id), extra: domIcon(s), click: function() {
+				var el = zm.svcCard({ name: s.name, key: s.id, sub: oth || s.desc || '', title: s.desc ? s.name + ' — ' + s.desc : '', on: !!sel[s.id], inc: !!sel.russia_inside && s.id !== 'russia_inside' && !s.group && zm.riCovers(s.id), extra: domIcon(s), click: function(ev) {
 					if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 					pick = {};
 					for (var k in sel) if (sel[k] && k !== 'custom') pick[k] = true;
 					zm.svcPickToggle(pick, s.id);
 					renderLists();
+					if (ev && ev.type === 'keydown') {
+						var same = listCard.querySelectorAll('.zm-svc[data-service]'), focus = null;
+						for (var j = 0; j < same.length; j++) if (same[j].getAttribute('data-service') === s.id) focus = same[j].querySelector('[role=switch]');
+						(focus || listCard.querySelector('.zm-st-search')).focus();
+					}
 				} });
+				el.setAttribute('data-service', s.id);
 				if (s.dom) domCards[s.id] = el;
 				return el;
 			}
@@ -63228,16 +63504,19 @@ return view.extend({
 			listCard.appendChild(E('div', { 'class': 'zm-find-head' }, [
 				E('h4', { 'style': 'margin:0' }, hasSecs() ? 'Сервисы секции «' + secName(secCur) + '»' : 'Сервисы'),
 				E('button', { 'type': 'button', 'class': 'zm-find-open', 'title': 'Найти сайт или IP-адрес в списках (Ctrl+K)', 'aria-label': 'Найти сайт или IP-адрес в списках', 'click': findOpen }, [
-					findSvg('zm-find-ico', FIND_LOUPE), 'Найти сайт или IP'
+					findSvg('zm-find-ico', FIND_LOUPE), 'Проверить сайт или IP'
 				])
 			]));
 			if (hasSecs()) listCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:6px 0 10px' }, 'Отмеченное здесь идёт через подключение этой секции. Сервис, выбранный в нескольких секциях, идёт через первую по порядку (' + secIds().map(secName).join(' → ') + '), а если её подключение упадёт — через следующую.'));
-			listCard.appendChild(zm.svcGrid(svcs.map(tile)));
+			else listCard.appendChild(E('p', { 'class': 'zm-hint' }, data.stopped ? 'Steer выключен. Выбор применится после включения.' :
+				data.exit === 'none' ? 'Выберите сервисы, сохраните и настройте «Подключение».' : 'Включите нужные сервисы и сохраните выбор.'));
+			var shelf = E('div', {}), content = E('div', {});
+			shelf.appendChild(zm.svcGrid(svcs.map(tile)));
 			if (cats.length) {
-				listCard.appendChild(E('h4', { 'style': 'margin:18px 0 0' }, 'Категории'));
-				listCard.appendChild(zm.svcGrid(cats.map(tile)));
-				if (sel.russia_inside) listCard.appendChild(zm.riNote(list, sel));
-				else listCard.appendChild(E('p', { 'class': 'zm-hint' }, '«Всё сразу» — полный список Russia inside: все категории и сервисы одним набором. Он большой, на слабых роутерах лучше включать отдельные пункты.'));
+				shelf.appendChild(E('h4', { 'style': 'margin:18px 0 0' }, 'Категории'));
+				shelf.appendChild(zm.svcGrid(cats.map(tile)));
+				if (sel.russia_inside) shelf.appendChild(zm.riNote(list, sel));
+				else shelf.appendChild(E('p', { 'class': 'zm-hint' }, '«Всё сразу» — полный список Russia inside: все категории и сервисы одним набором. Он большой, на слабых роутерах лучше включать отдельные пункты.'));
 			}
 			var groups = [], tGroups = [];
 			remote.forEach(function(s) { var to = zm.isTchGroup(s.group) ? tGroups : groups; if (to.indexOf(s.group) < 0) to.push(s.group); });
@@ -63254,17 +63533,34 @@ return view.extend({
 					toggle: function(o) { openGroups[g] = o; }
 				});
 			}
-			listCard.appendChild(E('h4', { 'style': 'margin:20px 0 4px' }, 'Дополнительные списки'));
-			listCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 10px' }, 'Готовые наборы доменов и подсетей из каталога списков и ваши «Мои списки». Разверните источник и отметьте нужное.'));
-			groups.forEach(function(g) { listCard.appendChild(groupEl(g)); });
-			listCard.appendChild(zm.catalogBlock(data.catalog, { reload: function() { refresh(); } }));
-			listCard.appendChild(zm.ownBlock(data.catalog, { reload: function() { refresh(); }, added: function(g) { openGroups[g] = true; } }));
+			shelf.appendChild(E('h4', { 'style': 'margin:20px 0 4px' }, 'Дополнительные списки'));
+			shelf.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:0 0 10px' }, 'Готовые наборы доменов и подсетей из каталога списков и ваши «Мои списки». Разверните источник и отметьте нужное.'));
+			groups.forEach(function(g) { shelf.appendChild(groupEl(g)); });
+			shelf.appendChild(zm.catalogBlock(data.catalog, { reload: function() { refresh(); } }));
+			shelf.appendChild(zm.ownBlock(data.catalog, { reload: function() { refresh(); }, added: function(g) { openGroups[g] = true; } }));
 			var tchT = (data.catalog || {}).tachyon || {};
-			listCard.appendChild(zm.tachyonSection(tchT, {
+			shelf.appendChild(zm.tachyonSection(tchT, {
 				groups: tGroups.map(groupEl),
 				picked: remote.filter(function(s) { return zm.isTchGroup(s.group) && sel[s.id]; }).length,
 				reload: function() { refresh(); }
 			}));
+			var original = domCards;
+			var entries = list.map(function(s) {
+				return { svc: s, text: folded([s.name, s.desc, s.group].join(' ')), selected: !!sel[s.id],
+					changed: !!sel[s.id] !== !!cur[s.id] };
+			});
+			listTools(listCard, svcFilter, 'Сервис или категория', entries, [
+				[ 'on', 'Выбрано', function(it) { return it.selected; } ],
+				[ 'edit', 'Изменено', function(it) { return it.changed; } ]
+			], function(active, hits) {
+				domCards = active ? {} : original;
+				content.textContent = '';
+				if (!active) content.appendChild(shelf);
+				else if (hits.length) content.appendChild(zm.svcGrid(hits.map(function(it) { return tile(it.svc); })));
+				if (domOpen && !domCards[domOpen]) domOpen = null;
+				if (content.parentNode) domPlace();
+			});
+			listCard.appendChild(content);
 			var canRun = data.installed && !data.stopped && secIds().some(function(id) { return secWork(id) && secExit(id) !== 'none'; });
 			var li = data.lists || {}, lBusy = !!li.busy || listsBusy;
 			listCard.appendChild(zm.listsNowRow({
@@ -63287,25 +63583,31 @@ return view.extend({
 					return new Promise(function(done) { act('lists', ids.join(','), 'Применяем выбор', done); });
 				}
 			});
-			bar.set(changed, false);
+			bar.set(!!changed, false, 'Изменений в сервисах — ' + changed);
 			listCard.appendChild(bar);
+			if (changed && listCard.getClientRects().length) zm.dock(bar, true);
 			if (domOpen && !domCards[domOpen]) domOpen = null;
 			domPlace();
 			if (findEl) findDraw();
 		}
 
+		function listUnavailable(card, loading, retry) {
+			card.appendChild(E('p', { 'class':'zm-hint', 'role':'status' },
+				loading ? 'Загружаем список…' : 'Не удалось прочитать список. Повторите загрузку перед редактированием.'));
+			if (!loading) card.appendChild(E('button', { 'class':'cbi-button', 'type':'button', 'click':retry }, 'Загрузить снова'));
+		}
+
 		function loadCustom() {
 			var gen = secGen;
 			customLoading = true;
-			renderCustom();
+			if (!customDirty) renderCustom();
 			return stC('list_get', 'custom').then(function(res) {
 				if (gen !== secGen) return;
 				customLoading = false;
 				if (res.error) { customData = null; renderCustom(); zm.toast(res.error, 'error'); return; }
 				customData = res;
-				customDraft = null;
-				customDirty = false;
-				renderCustom();
+				// Ответ на фоновое чтение может прийти уже после начала редактирования.
+				if (!customDirty) renderCustom();
 			}).catch(function() { if (gen !== secGen) return; customLoading = false; renderCustom(); });
 		}
 
@@ -63345,7 +63647,7 @@ return view.extend({
 			customCard.appendChild(E('h3', {}, multi ? 'Свой список секции «' + secName(secCur) + '»' : 'Свой список'));
 			customCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Домены и IP-адреса из этого списка пойдут через Steer. Впишите их и нажмите «Применить и включить» — список сохранится и сразу заработает. Переключатель — чтобы выключить, не стирая.' +
 				(multi ? ' У каждой секции свой список: здесь — список секции «' + secName(secCur) + '», он идёт через её подключение.' : '')));
-			if (customLoading && !customData) { customCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Загружаем список…')); return; }
+			if (!customData && !customDirty) { listUnavailable(customCard, customLoading, loadCustom); return; }
 			var n = customData ? (parseInt(customData.count, 10) || 0) : 0, where = multi ? ' секцию «' + secName(secCur) + '»' : ' Steer';
 			customCard.appendChild(zm.swRow(cOn, multi ? 'Свой список секции «' + secName(secCur) + '»' : 'Свой список', cOn ? 'Включён: домены и IP-адреса из списка идут через' + where + '. Выключите — они пойдут напрямую, сам список останется.' : 'Выключен: список не используется. Включите — домены и IP-адреса из него пойдут через' + where + '.', function() {
 				if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
@@ -63366,12 +63668,13 @@ return view.extend({
 				: badge('zm-warn', multi && !isMain() ? 'настройте подключение секции' : 'подключите WARP или VPN')));
 			customCard.appendChild(row('В списке', E('span', {}, customData && customData.domains != null ? 'доменов: ' + customData.domains + ' · IP и подсетей: ' + customData.subnets : String(n))));
 			customEditor = E('textarea', {
-				'class': 'zm-config-editor', 'spellcheck': 'false', 'style': 'min-height:200px', 'placeholder': 'example.com\nsite.org\n91.108.4.0/22\n149.154.167.99'
+				'aria-label': 'Адреса своего списка', 'class': 'zm-config-editor', 'spellcheck': 'false', 'style': 'min-height:200px', 'placeholder': 'example.com\nsite.org\n91.108.4.0/22\n149.154.167.99'
 			});
 			customEditor.value = (customData && customData.content) || '';
 			customCard.appendChild(customEditor);
 			var live = data.installed && !data.stopped;
 			var cbar = zm.editorBar(customEditor, {
+				onCancel: function() { customDraft = null; customDirty = false; renderCustom(); },
 				saveLabel: cOn ? (live ? 'Применить' : 'Сохранить') : (live ? 'Применить и включить' : 'Сохранить и включить'),
 				text: cOn ? 'Свой список изменён' : 'Свой список изменён — применить и включить?',
 				onSave: function(v) {
@@ -63392,14 +63695,12 @@ return view.extend({
 
 		function loadExcl() {
 			exclLoading = true;
-			renderExcl();
+			if (!exclDirty) renderExcl();
 			return qcall(function() { return zm.steerAction('list_get', 'exclude'); }).then(function(res) {
 				exclLoading = false;
 				if (res.error) { exclData = null; renderExcl(); zm.toast(res.error, 'error'); return; }
 				exclData = res;
-				exclDraft = null;
-				exclDirty = false;
-				renderExcl();
+				if (!exclDirty) renderExcl();
 				if (hasSecs() && !busy) renderMain();
 			}).catch(function() { exclLoading = false; renderExcl(); });
 		}
@@ -63470,8 +63771,8 @@ return view.extend({
 			exclCard.style.display = data.blocker ? 'none' : '';
 			if (data.blocker) return;
 			exclCard.appendChild(E('h3', {}, 'Исключения'));
-			exclCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Эти домены и IP всегда идут напрямую, мимо WARP и VPN — даже если входят в выбранный сервис.' + (hasSecs() ? ' Исключения общие — действуют во всех секциях.' : '')));
-			if (exclLoading && !exclData) { exclCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Загружаем список…')); return; }
+			exclCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Эти адреса открываются напрямую, даже если входят в выбранный сервис. Введите по одному домену, IP или подсети в строке.' + (hasSecs() ? ' Исключения общие — действуют во всех секциях.' : '')));
+			if (!exclData && !exclDirty) { listUnavailable(exclCard, exclLoading, loadExcl); return; }
 			var nd = exclData ? (parseInt(exclData.domains, 10) || 0) : 0, np = exclData ? (parseInt(exclData.subnets, 10) || 0) : 0;
 			exclCard.appendChild(row('Состояние', !(nd + np) ? badge('zm-off', 'исключений нет')
 				: !data.installed ? badge('zm-warn', 'заработают после установки Steer')
@@ -63479,11 +63780,12 @@ return view.extend({
 				: badge('zm-ok', 'действуют — идут напрямую')));
 			if (nd + np) exclCard.appendChild(row('В списке', E('span', {}, 'доменов: ' + nd + ' · IP и подсетей: ' + np)));
 			exclEditor = E('textarea', {
-				'class': 'zm-config-editor', 'spellcheck': 'false', 'style': 'min-height:160px', 'placeholder': 'music.youtube.com\nbank.example.ru\n203.0.113.0/24'
+				'aria-label': 'Адреса исключений', 'class': 'zm-config-editor', 'spellcheck': 'false', 'style': 'min-height:160px', 'placeholder': 'music.youtube.com\nbank.example.ru\n203.0.113.0/24'
 			});
 			exclEditor.value = (exclData && exclData.content) || '';
 			exclCard.appendChild(exclEditor);
 			var ebar = zm.editorBar(exclEditor, {
+				onCancel: function() { exclDraft = null; exclDirty = false; renderExcl(); },
 				saveLabel: data.installed && !data.stopped ? 'Сохранить и применить' : 'Сохранить',
 				onSave: function(v) {
 					if (!v.trim()) { zm.toast('Добавьте хотя бы один домен или IP, либо нажмите «Очистить»', 'warning'); return false; }
@@ -63496,7 +63798,7 @@ return view.extend({
 			if (nd + np) exclCard.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'click': function() {
 				return zm.ask('Очистить исключения?\n\nЭти адреса снова пойдут так, как велят сервисы.').then(function(ok) { if (!ok) return; saveExcl('list_reset', 'exclude', 'Исключения очищены'); });
 			} }, 'Очистить') ]));
-			exclCard.appendChild(E('p', { 'class': 'zm-hint' }, 'По одному на строку: домен (поддомены включаются сами), IP-адрес или подсеть. Сайты исключайте доменом: подсеть не остановит сайт, который Steer ловит по имени — устройство тогда ходит на подменный адрес, а не на настоящий.'));
+			exclCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Для сайта укажите домен. Поддомены добавятся автоматически. Одной подсети может быть недостаточно, если Steer определяет сайт по имени.'));
 			exclCard.appendChild(ebar);
 		}
 
@@ -63567,7 +63869,7 @@ return view.extend({
 				chkRes = c && c.groups && c.groups.length ? c : null;
 				chkBusy = false; diagBusy = false;
 				renderCheck();
-				stStatus().then(function(r) { if (r) { data = r; renderMain(); renderSet(); } }).catch(function() {});
+				stStatus().then(function(r) { if (r) { data = r; renderMain(); renderSet(); if (quick && quick.active()) quick.schedule(); } }).catch(function() {});
 				if (!quiet) {
 					var t = chkTally();
 					zm.toast('Проверка закончена — ' + (t.fail ? 'есть поломка' : t.warn ? 'есть замечания' : 'всё в порядке'), (t.fail || t.warn) ? 'warning' : 'info');
@@ -63576,6 +63878,7 @@ return view.extend({
 		}
 
 		function renderCheck() {
+			if (quick && quick.active()) quick.schedule();
 			checkCard.innerHTML = '';
 			checkCard.style.display = data.installed && !data.blocker ? '' : 'none';
 			if (!data.installed || data.blocker) return;
@@ -64296,50 +64599,41 @@ return view.extend({
 				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
 				subLoading = false;
-				subErr = !!(res && res.error);
+				subErr = !res || !!res.error;
 				if (probeAfterLoad && res && !res.error) {
 					probeAfterLoad = false;
 					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(); }, 300);
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
+					var oldRev = subData && subData.scan_rev;
 					var oldFm = JSON.stringify(subData && subData.list && subData.list.fm);
 					subData = res;
 					var now = res.list && res.list.nodes ? res.list.nodes.map(function(n) { return n.name; }).join('|') : null;
-					if (old !== now || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
+					if (old !== now || oldRev !== res.scan_rev || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
 				}
 				renderSub();
+				if (quick) quick.readBack();
 				next();
 			}).catch(function() {
 				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
-				subLoading = false; subErr = true; renderSub();
+				subLoading = false; subErr = true; renderSub(); if (quick) quick.readBack();
 				next();
 			});
 			return p;
 		}
 
 		function subAct(action, arg, toastText) {
+			if (action === 'sub_node' && quick && quick.active()) { quick.save(action, arg); return; }
 			act(action, arg, toastText);
 		}
 
 		// Панель может добавлять « (2)» к имени на карточке. Ядру передаём исходное имя.
 		function fmEditor(list, locked, save) {
-			if (!list || !list.fm) return null;
-			var defs = Object.create(null), saved = Object.create(null), names = [];
-			list.nodes.forEach(function(n) {
-				if (!n.fm_name) return;
-				var k = n.fm_name;
-				if (k in defs) { defs[k] = null; return; }
-				defs[k] = n.security === 'tls' || n.security === 'reality' ? n : null;
-				names.push(k);
-			});
-			['on', 'off'].forEach(function(v) {
-				(list.fm['fm_' + v] || []).forEach(function(k) {
-					if (!(k in defs)) names.push(k);
-					saved[k] = v;
-				});
-			});
+			var state=fmIndex(list);
+			if (!state) return null;
+			var names=state.names, saved=state.saved, defs=state.defs;
 			if (!names.length) return null;
 			var box = E('details', {}, [E('summary', {}, 'Фрагментация TLS (fm) для VLESS')]);
 			var node = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Узел VLESS', 'style': 'max-width:100%' });
@@ -64373,6 +64667,25 @@ return view.extend({
 			box.appendChild(hint);
 			select();
 			return box;
+		}
+
+		function fmIndex(list) {
+			if (!list || !list.fm) return null;
+			var defs = Object.create(null), saved = Object.create(null), names = [];
+			list.nodes.forEach(function(n) {
+				if (!n.fm_name) return;
+				var k = n.fm_name;
+				if (k in defs) { defs[k] = null; return; }
+				defs[k] = n.security === 'tls' || n.security === 'reality' ? n : null;
+				names.push(k);
+			});
+			['on', 'off'].forEach(function(v) {
+				(list.fm['fm_' + v] || []).forEach(function(k) {
+					if (!(k in defs)) names.push(k);
+					saved[k] = v;
+				});
+			});
+			return {defs:defs,saved:saved,names:names};
 		}
 
 		var PROTO_NAMES = { hysteria2: 'Hysteria2', trojan: 'Trojan', shadowsocks: 'Shadowsocks', socks: 'SOCKS', http: 'HTTP', vmess: 'VMess' };
@@ -64412,7 +64725,7 @@ return view.extend({
 
 		function nodeLat(n) {
 			var l = nodeLat0(n), v = subData && subData.vpn;
-			if (l && !l.ok && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
+			if (l && !l.ok && !l.incomplete && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
 				return { ok: true, inUse: true, ms: l.tcp > 0 ? l.tcp : 0, why: l.why || '' };
 			return l;
 		}
@@ -64497,7 +64810,7 @@ return view.extend({
 		function pickNode(n) {
 			if (busy || picking || subData.node === n.name) return;
 			var l = nodeLat(n);
-			if (l && !l.busy && !l.pend && !l.ok && !l.router) { askDead(n, l); return; }
+			if (l && !l.busy && !l.pend && !l.incomplete && !l.ok && !l.router) { askDead(n, l); return; }
 			picking = true;
 			var bt = zm.busyToast('Проверяем узел «' + n.name + '»', 'запрос через узел — обычно до 10 секунд'), g = secGen;
 			var go = function() { subAct('sub_node', n.name, 'Выбираем узел ' + n.name); };
@@ -64506,6 +64819,7 @@ return view.extend({
 				stA('sub_probe', String(n.index) + ':d').catch(function() { return null; })
 			]).then(function(rr) {
 				picking = false; bt.close();
+				if (quick && quick.active()) quick.schedule();
 				if (g !== secGen) return;
 				var t = rr[0] && rr[0].results && rr[0].results[n.index], r = rr[1] && rr[1].results && rr[1].results[0];
 				if (!r && rr[1] && rr[1].over && t && t.ok === false) { lat[n.index] = { ok: false, why: 'нет соединения с сервером через подложку' }; renderSub(); askDead(n, lat[n.index]); return; }
@@ -64541,6 +64855,12 @@ return view.extend({
 				onReset: function() { return subActP('sub_noauto', JSON.stringify({ reset: true }), 'Возвращаем все серверы в «Авто»'); } });
 		}
 		var autoPick = mkNoAuto();
+
+		function resultState(l, fast) {
+			if (!l || l.busy || l.pend || l.incomplete) return 'pending';
+			if (!l.ok || l.inUse) return 'error';
+			return l.tcpOnly && !fast ? 'pending' : 'ok';
+		}
 
 		function probeAll() {
 			var hm = subHidden(), nodes = subNodesAll().filter(function(n) { return !hm[n.index]; });
@@ -64584,19 +64904,120 @@ return view.extend({
 				});
 			}
 			function nextCore() { return core.length ? one(core.shift()).then(nextCore) : Promise.resolve(); }
-			Promise.all([ nextChunk(), nextChunk() ]).then(function() { return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]); }).then(function() {
+			// Старые ядра и секции с подложкой сохраняют свой путь проверки.
+			function legacy() {
+				return Promise.all([ nextChunk(), nextChunk() ]).then(function() {
+					return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]);
+				});
+			}
+			var prefix = isMain() ? '' : '~' + secCur + '~';
+			var rev = subData && subData.scan_rev, token, cursor = 0, retries = 0, idle = 0;
+			var expected = {}, seen = {}, failed = [], diagnostics = {};
+			nodes.forEach(function(n) { expected[n.index] = n; });
+			function current() {
+				return g === secGen && subData && subData.scan_rev === rev && subData.lat_mode !== 'fast';
+			}
+			function request(action) {
+				return stA('sub_scan', action + ':' + token + ':' + cursor);
+			}
+			function consume(part) {
+				var d = part.data, rows = d && d.results;
+				if (!Array.isArray(part.ids) || !part.ids.length || !Array.isArray(part.local) ||
+					part.ids.length !== part.local.length || !d) throw Error();
+				if (Array.isArray(d.singles)) rows = d.singles.map(function(x) {
+					return x && x.results && x.results.length === 1 ? x.results[0] : null;
+				});
+				if (!Array.isArray(rows) || rows.length !== part.ids.length) throw Error();
+				rows.forEach(function(r, k) {
+					var i = part.ids[k];
+					if (!Number.isInteger(i) || !expected[i] || seen[i] || !Number.isInteger(part.local[k])) throw Error();
+					seen[i] = true;
+					if (r && (r.index !== part.local[k] || typeof r.ok !== 'boolean')) throw Error();
+					if (r && r.ok) {
+						lat[i] = { ok: true, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why };
+						probeDone++;
+					} else {
+						diagnostics[i] = r;
+						failed.push(i);
+					}
+				});
+			}
+			// Открытый порт лишь уточняет причину сбоя. Он не подтверждает работу VPN.
+			function diagnose() {
+				if (!current()) throw Error();
+				if (!failed.length) return request('ack').then(function(x) { if (!x || !x.ok || !current()) throw Error(); });
+				var part = failed.splice(0, 8);
+				return stA('sub_tcp', part.join(',')).then(function(reply) {
+					if (!current()) throw Error();
+					part.forEach(function(i) {
+						var port = reply && reply.results && reply.results[i], r = diagnostics[i];
+						if (port && port.ok && port.ms > 0) lat[i] = r ?
+							{ ok: false, blocked: true, tcp: port.ms, why: r.why || '' } :
+							{ ok: true, tcpOnly: true, ms: port.ms, why: 'только TCP' };
+						else if (!r) lat[i] = { incomplete: true, why: 'Нет результата проверки' };
+						else lat[i] = { ok: false, why: port && port.ok === false ? 'нет TCP-соединения с сервером' : r.why };
+						probeDone++;
+					});
+					subFlush();
+					return diagnose();
+				});
+			}
+			function poll() {
+				if (!current() || idle > 500) throw Error();
+				return request(retries ? 'slow' : 'read').then(function(x) {
+					if (!current() || !x || !Array.isArray(x.parts) || x.stale ||
+						x.cursor !== cursor + x.parts.length) throw Error();
+					retries = 0;
+					idle = x.parts.length ? 0 : idle + 1;
+					x.parts.forEach(consume);
+					cursor = x.cursor;
+					if (x.parts.length) subFlush();
+					if (x.done) {
+						if (Object.keys(seen).length !== ids.length) throw Error();
+						return diagnose();
+					}
+					return new Promise(function(resolve) { setTimeout(resolve, x.parts.length === 6 ? 0 : 240); }).then(poll);
+				}, function(err) {
+					if (!current() || ++retries > 2) throw err;
+					return new Promise(function(resolve) { setTimeout(resolve, 400 * retries); }).then(poll);
+				});
+			}
+			function run() {
+				if (!realMode || !rev) return legacy();
+				return stA('sub_scan', 'start:' + rev).then(function(x) {
+					if (!x) throw Error();
+					if (/^[a-zA-Z0-9]{8}$/.test(x.token || '')) token = x.token;
+					if (!current()) throw Error();
+					if (x.legacy) return legacy();
+					if (x.busy) throw Error('busy');
+					if (!token) throw Error();
+					return poll();
+				});
+			}
+			run().then(function() {
 				if (g !== secGen) return;
 				probing = false;
-				var ok = nodes.filter(function(n) { var l = nodeLat(n); return l && l.ok; }).length;
-				var blk = nodes.filter(function(n) { var l = nodeLat(n); return l && l.blocked; }).length;
-				zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + probeTotal + (blk ? ', порт открыт, но не пускают — ' + blk : ''), ok ? 'info' : 'warning');
+				var totals = { ok: 0, error: 0, pending: 0 };
+				nodes.forEach(function(n) { totals[resultState(nodeLat(n), !realMode)]++; });
+				(quick && quick.active() ? quick.report : zm.toast)((realMode ? 'Запрос прошёл у ' : 'Порт открыт у ') + totals.ok + ' из ' + probeTotal +
+					(totals.error ? ' · с ошибкой ' + totals.error : '') +
+					(totals.pending ? ' · без результата ' + totals.pending : ''), totals.ok ? 'info' : 'warning', 4500);
 				renderSub();
+			}).catch(function(err) {
+				if (token) qcall(function() { return zm.steerAction('sub_scan', prefix + 'stop:' + token + ':' + cursor); }).catch(function() {});
+				if (g !== secGen) return;
+				probing = false;
+				lat = {};
+				renderSub();
+				(quick && quick.active() ? quick.report : zm.toast)(err && err.message === 'busy' ? 'Проверка уже идёт' :
+					'Проверка прервана. Обновляем список серверов.', 'warning', 4500);
+				loadSub();
 			});
 		}
 
 		function nodeCard(opts) {
 			var cls = 'zm-node' + (opts.active ? ' zm-active' : '') + (opts.live && !opts.active ? ' zm-node-live' : '') + (opts.dead ? ' zm-node-dead' : '') + (opts.blk ? ' zm-node-blk' : '') + (opts.grp ? ' zm-node-grp' : '');
-			return E('div', { 'class': cls, 'title': opts.title || '', 'aria-current': opts.active ? 'true' : null, 'click': opts.click }, [
+			return E('div', { 'class': cls, 'role': 'button', 'tabindex': '0', 'keydown': pressCard, 'title': opts.title || '', 'aria-current': opts.active ? 'true' : null, 'click': opts.click }, [
 				E('div', { 'class': 'zm-node-name' }, [ String(opts.name || '') ]),
 				E('div', { 'class': 'zm-node-foot' }, [
 					E('span', {}, [ String(opts.foot || '') ]),
@@ -64611,6 +65032,9 @@ return view.extend({
 			return mainKind() === 'vpn';
 		}
 		function renderSub() {
+			if (typeof quick !== 'undefined' && quick && quick.active()) { quick.schedule(); if (!quick.expanded()) return; }
+			var focused = document.activeElement, keep = subCard.contains(focused) && focused.classList.contains('zm-st-search');
+			var cursor = keep ? [ focused.selectionStart, focused.selectionEnd ] : null;
 			subCard.innerHTML = '';
 			var show = subShow();
 			subCard.style.display = show ? '' : 'none';
@@ -64621,7 +65045,7 @@ return view.extend({
 
 			if (!subData.has) {
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, (isMain() ? 'Выбранные сервисы пойдут через ваш VPN.' : 'Сервисы секции «' + secName(secCur) + '» пойдут через свой VPN — отдельный от других секций.') + ' Вставьте ссылку на подписку или ссылки на серверы — VLESS, Hysteria2, Trojan, Shadowsocks, VMess, SOCKS или HTTP, по одной на строку.'));
-				var ta = E('textarea', { 'class': 'zm-config-editor zm-sub-input zm-secret-in', 'spellcheck': 'false', 'rows': '3', 'placeholder': 'https://… или vless:// trojan:// hysteria2:// …' });
+				var ta = E('textarea', { 'aria-label': 'Подписка или серверы', 'class': 'zm-config-editor zm-sub-input zm-secret-in', 'spellcheck': 'false', 'rows': '3', 'placeholder': 'https://… или vless:// trojan:// hysteria2:// …' });
 				ta.value = subInput;
 				ta.addEventListener('input', function() { subInput = ta.value; });
 				subCard.appendChild(ta);
@@ -64675,7 +65099,9 @@ return view.extend({
 			var vpn = isMain() ? (data.exit || subData.exit) === 'vpn' : subData.exit === 'vpn';
 			if (vpn) {
 				var v = subData.vpn || {}, pr = v.probe || {}, st;
-				if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
+				if (data.stopped) st = badge('zm-off', 'Steer выключен');
+				else if (isMain() && data.vpn_live === false && v.up) st = badge('zm-bad', 'нет связи');
+				else if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
 				else if (pr.state === 'probing') st = badge('zm-warn', 'ищем рабочий узел · ' + pr.node + ' из ' + pr.total);
 				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один узел не ответил');
 				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного узла больше нет');
@@ -64688,9 +65114,9 @@ return view.extend({
 			var acts = [];
 			if (subData.kind === 'url') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_update', '', 'Обновляем подписку'); } }, 'Обновить'));
 			if (subData.kind === 'links') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (linksOpen) { linksOpen = false; renderSub(); } else openLinks(); } }, linksOpen ? 'Скрыть серверы' : 'Изменить серверы'));
-			acts.push(E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': (probing || busy || !nodes.length) ? '' : null, 'click': probeAll },
-				probing ? 'Проверяем ' + probeDone + ' из ' + probeTotal : 'Проверить задержку'));
-			acts.push(E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
+			if (!quick || !quick.active()) acts.push(E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': (probing || busy || !nodes.length) ? '' : null, 'click': probeAll },
+				probing ? 'Проверяем ' + probeDone + ' из ' + probeTotal : 'Проверить все (' + nodes.length + ')'));
+			var removeSub = E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
 				var own = subData.kind === 'links';
 				zm.dialog({ title: own ? 'Удалить свои серверы?' : 'Удалить подписку?', danger: true, okText: own ? 'Удалить серверы' : 'Удалить подписку',
 					blocks: [ { type: 'list', title: 'Что произойдёт', items: [
@@ -64698,9 +65124,9 @@ return view.extend({
 						!isMain() ? 'Сервисы секции «' + secName(secCur) + '» пойдут напрямую, пока не добавите подписку или не смените её подключение' : data.warp_on ? 'Выбранные сервисы пойдут через WARP' : 'Туннеля не останется — сервисы пойдут напрямую'
 					] } ]
 				}).then(function(v) { if (v) subAct('sub_remove', '', own ? 'Удаляем серверы' : 'Удаляем подписку'); });
-			} }, subData.kind === 'links' ? 'Удалить серверы' : 'Удалить подписку'));
-			if (!hideMode) subCard.appendChild(E('div', { 'class': 'zm-actions' }, acts));
-			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length > 1) subCard.appendChild(zm.swRow(sortPing, 'Сортировать по пингу', 'Быстрые — первыми, неотвечающие — в конце.', function() {
+			} }, subData.kind === 'links' ? 'Удалить серверы' : 'Удалить подписку');
+			if (!hideMode) subCard.appendChild(E('div', { 'class': 'zm-actions' }, acts.concat([ E('details', { 'class': 'zm-st-more' }, [ E('summary', {}, 'Ещё'), removeSub ]) ])));
+			if ((!quick || !quick.active()) && !hideMode && !(linksOpen && subData.kind === 'links') && nodes.length > 1) subCard.appendChild(zm.swRow(sortPing, 'Сортировать по пингу', 'Быстрые — первыми, неотвечающие — в конце.', function() {
 				sortPing = !sortPing;
 				try { localStorage.setItem('zm.steer.sort', sortPing ? 'ping' : 'list'); } catch (e) {}
 				var tested = nodes.some(function(n) { return lat[n.index] && !lat[n.index].busy; });
@@ -64710,12 +65136,12 @@ return view.extend({
 			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length) {
 				var lm = subData.lat_mode === 'fast' ? 'fast' : 'real';
 				subCard.appendChild(row('Проверка узлов', E('div', { 'class': 'zm-seg' }, [ { id: 'fast', label: 'Только TCP' }, { id: 'real', label: 'Через узел' } ].map(function(o) {
-					return E('div', { 'class': 'zm-seg-item' + (lm === o.id ? ' zm-active' : ''), 'click': function() {
+					return E('div', { 'role': 'button', 'aria-pressed': String(lm === o.id), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (lm === o.id ? ' zm-active' : ''), 'click': function() {
 						if (lm === o.id) return;
 						if (probing || busy) { zm.toast('Дождитесь окончания проверки', 'warning'); return; }
 						stA('lat_mode', o.id).then(function(res) {
 							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
-							subData.lat_mode = res.mode;
+							subData.lat_mode = res.mode; lat = {}; nodeFilter.mode = 'all';
 							zm.toast(res.mode === 'fast' ? 'Узлы проверяются только по TCP' : 'Узлы проверяются запросом через узел', 'info');
 							renderSub();
 						}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
@@ -64723,7 +65149,7 @@ return view.extend({
 				}))));
 				subCard.appendChild(E('p', { 'class': 'zm-hint' }, lm === 'fast'
 					? 'Проверяется только порт — быстро и легко для роутера, но узел под блокировкой может выглядеть живым.'
-					: 'Порт и настоящий запрос через узел. «Порт открыт, не пускает» — трафик не проходит, обычно блокирует провайдер.'));
+					: 'Steer проверит запрос через каждый сервер. Если открыт только порт, это ещё не подтверждает работу VPN.'));
 			}
 			if (!hideMode && !linksOpen) {
 				var fmBox = fmEditor(subData.list, busy || probing, function(value) {
@@ -64749,42 +65175,47 @@ return view.extend({
 				if (f && h && f !== h && fm > 0 && hm > fm) return 'держим по порогу: самый быстрый — ' + f + ' (' + fm + ' мс), он быстрее всего на ' + (hm - fm) + ' мс при пороге смены ' + (subData.pick_tol != null ? subData.pick_tol : 50) + ' мс' + (full ? '; «Замерить и выбрать сейчас» перейдёт на него' : '');
 				return 'первым по пингу — ' + h;
 			}
+			var automatic = E('details', { 'class': 'zm-st-auto' }, [
+				E('summary', {}, 'Автовыбор и действия при сбое')
+			]);
+			automatic.open = autoOpen;
+			automatic.addEventListener('toggle', function() { if (subCard.contains(automatic)) autoOpen = automatic.open; });
 			if (!hideMode && nodes.length > 1) {
-				subCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Автовыбор узла'));
-				subCard.appendChild(row('Режим «Авто»', E('div', { 'class': 'zm-seg' }, [ { id: 'order', label: 'Первый рабочий' }, { id: 'ping', label: 'По пингу' } ].map(function(o) {
-					return E('div', { 'class': 'zm-seg-item' + ((isPing ? 'ping' : 'order') === o.id ? ' zm-active' : ''), 'click': function() {
+				subCard.appendChild(automatic);
+				automatic.appendChild(row('Режим «Авто»', E('div', { 'class': 'zm-seg' }, [ { id: 'order', label: 'Первый рабочий' }, { id: 'ping', label: 'По пингу' } ].map(function(o) {
+					return E('div', { 'role': 'button', 'aria-pressed': String((isPing ? 'ping' : 'order') === o.id), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + ((isPing ? 'ping' : 'order') === o.id ? ' zm-active' : ''), 'click': function() {
 						if (busy || (isPing ? 'ping' : 'order') === o.id) return;
 						subAct('sub_pick', o.id === 'ping' ? 'ping:' + (subData.pick_iv || 15) + ':' + (subData.pick_tol != null ? subData.pick_tol : 50) : 'order', o.id === 'ping' ? 'Включаем автовыбор по пингу — замеряем узлы' : 'Автовыбор: первый рабочий узел');
 					} }, o.label);
 				}))));
 				if (isPing) {
 					var IVS = [ { id: 15, label: '15 мин' }, { id: 30, label: '30 мин' }, { id: 60, label: '1 ч' }, { id: 180, label: '3 ч' } ];
-					subCard.appendChild(row('Перепроверять', E('div', { 'class': 'zm-seg' }, IVS.map(function(o) {
-						return E('div', { 'class': 'zm-seg-item' + (+subData.pick_iv === o.id ? ' zm-active' : ''), 'click': function() {
+					automatic.appendChild(row('Перепроверять', E('div', { 'class': 'zm-seg' }, IVS.map(function(o) {
+						return E('div', { 'role': 'button', 'aria-pressed': String(+subData.pick_iv === o.id), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (+subData.pick_iv === o.id ? ' zm-active' : ''), 'click': function() {
 							if (busy || +subData.pick_iv === o.id) return;
 							subAct('sub_pick', 'ping:' + o.id + ':' + (subData.pick_tol != null ? subData.pick_tol : 50), 'Перепроверка пинга: раз в ' + o.label);
 						} }, o.label);
 					}))));
 					var tolIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'style': 'width:80px', 'value': String(subData.pick_tol != null ? subData.pick_tol : 50) });
-					subCard.appendChild(row('Порог смены', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [ tolIn,
+					automatic.appendChild(row('Порог смены', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [ tolIn,
 						E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'мс'),
 						E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
 							var v = tolIn.value.trim();
 							if (!/^\d{1,5}$/.test(v) || +v > 10000) { zm.toast('Порог смены — число от 0 до 10000 мс', 'warning'); return; }
 							subAct('sub_pick', 'ping:' + (subData.pick_iv || 15) + ':' + (+v), 'Сохраняем порог смены');
 						} }, 'Сохранить') ])));
-					subCard.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_ping', '', 'Замеряем пинг и выбираем самый быстрый узел'); } }, 'Замерить и выбрать сейчас'),
+					automatic.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_ping', '', 'Замеряем пинг и выбираем самый быстрый узел'); } }, 'Замерить и выбрать сейчас'),
 						subData.ping_at > 0 ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'Последний замер: ' + fmtAge(Math.max(0, Math.floor(Date.now() / 1000) - subData.ping_at))) : E([]) ]));
 				}
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, isPing
+				automatic.appendChild(E('p', { 'class': 'zm-hint' }, isPing
 					? '«Замерить и выбрать сейчас» ставит самый быстрый узел. Дальше раз в ' + ((IVS.filter(function(o) { return o.id === +subData.pick_iv; })[0] || IVS[0]).label) + ' Steer перепроверяет пинг и переходит на другой узел, только если тот быстрее больше чем на порог смены, — так VPN не прыгает между узлами с почти одинаковым пингом. Порог 0 — всегда самый быстрый.'
 					: 'Работает первый отвечающий узел по порядку подписки. «По пингу» — первым встаёт самый быстрый.'));
 			}
 			if (!hideMode && nodes.length > 1) {
 				var NP = [ { id: 'back', label: 'Перейти и вернуться' }, { id: 'switch', label: 'Перейти на рабочий' }, { id: 'hold', label: 'Держать выбранный' } ];
 				var np = subData.node_pol === 'switch' || subData.node_pol === 'hold' ? subData.node_pol : 'back';
-				subCard.appendChild(row('Если узел не отвечает', E('div', { 'class': 'zm-seg' }, NP.map(function(o) {
-					return E('div', { 'class': 'zm-seg-item' + (np === o.id ? ' zm-active' : ''), 'click': function() {
+				automatic.appendChild(row('Если узел не отвечает', E('div', { 'class': 'zm-seg' }, NP.map(function(o) {
+					return E('div', { 'role': 'button', 'aria-pressed': String(np === o.id), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (np === o.id ? ' zm-active' : ''), 'click': function() {
 						if (np === o.id) return;
 						stA('node_pol', o.id).then(function(res) {
 							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
@@ -64795,7 +65226,7 @@ return view.extend({
 						}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 					} }, o.label);
 				}))));
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, np === 'hold'
+				automatic.appendChild(E('p', { 'class': 'zm-hint' }, np === 'hold'
 					? 'Steer ждёт узел, пока тот молчит — сервисы ' + (data.onfail === 'drop' ? 'остановлены' : 'идут напрямую') + '.'
 					: np === 'switch'
 						? 'Узел замолчал — Steer переходит на рабочий и остаётся на нём.'
@@ -64805,7 +65236,7 @@ return view.extend({
 				var wdS = subData.wd || {}, wdCk = +wdS.check || 0, wdFl = +wdS.fails || 2, wdBk = +wdS.back || 10;
 				var wdSeg = function(label, opts, cur, key, ok) {
 					return row(label, E('div', { 'class': 'zm-seg' }, opts.map(function(o) {
-						return E('div', { 'class': 'zm-seg-item' + (cur === o[0] ? ' zm-active' : ''), 'click': function() {
+						return E('div', { 'role': 'button', 'aria-pressed': String(cur === o[0]), 'tabindex': '0', 'keydown': pressCard, 'class': 'zm-seg-item' + (cur === o[0] ? ' zm-active' : ''), 'click': function() {
 							if (cur === o[0] || busy) return;
 							stA('wd_set', key + ':' + o[0]).then(function(res) {
 								if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
@@ -64816,13 +65247,13 @@ return view.extend({
 						} }, o[1]);
 					})));
 				};
-				subCard.appendChild(wdSeg('Проверка VPN', [ [0, 'Как фоновые'], [60, '1 мин'], [120, '2 мин'], [180, '3 мин'] ], wdCk, 'check',
+				automatic.appendChild(wdSeg('Проверка VPN', [ [0, 'Как фоновые'], [60, '1 мин'], [120, '2 мин'], [180, '3 мин'] ], wdCk, 'check',
 					function(l) { return l === 'Как фоновые' ? 'Проверка VPN — как фоновые проверки' : 'Проверка VPN — раз в ' + l; }));
-				subCard.appendChild(wdSeg('Подтверждений отказа', [ [1, '1'], [2, '2'], [3, '3'] ], wdFl, 'fails',
+				automatic.appendChild(wdSeg('Подтверждений отказа', [ [1, '1'], [2, '2'], [3, '3'] ], wdFl, 'fails',
 					function(l) { return 'Переходим на рабочий узел после ' + l + ' подряд неудачных проверок'; }));
-				if (np === 'back') subCard.appendChild(wdSeg('Проверка возврата', [ [1, '1 мин'], [3, '3 мин'], [5, '5 мин'], [10, '10 мин'] ], wdBk, 'back',
+				if (np === 'back') automatic.appendChild(wdSeg('Проверка возврата', [ [1, '1 мин'], [3, '3 мин'], [5, '5 мин'], [10, '10 мин'] ], wdBk, 'back',
 					function(l) { return 'Возврат на прежний узел — проверка раз в ' + l; }));
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сторож VPN проверяет туннель сам, без открытой панели. «Как фоновые» — по расписанию из «Фоновых проверок»; своя частота будит роутер чаще и расходует чуть больше ресурсов. Настройки у каждого раздела свои.'));
+				automatic.appendChild(E('p', { 'class': 'zm-hint' }, 'Сторож VPN проверяет туннель сам, без открытой панели. «Как фоновые» — по расписанию из «Фоновых проверок»; своя частота будит роутер чаще и расходует чуть больше ресурсов. Настройки у каждого раздела свои.'));
 			}
 			var grid = E('div', { 'class': 'zm-nodes' });
 			if (subData.node) manualView = false;
@@ -64870,19 +65301,20 @@ return view.extend({
 				if (l.tcpOnly && subData.lat_mode !== 'fast') return 5e7 + l.ms;
 				return l.ms > 0 ? l.ms : 1e7;
 			}
-			var shown = listNodes.map(function(n, i) { return { n: n, i: i }; });
+			var shown = (quick && quick.active() ? [] : listNodes).map(function(n, i) { return { n: n, i: i }; });
 			if (sortPing && !probing) shown.sort(function(a, b) { return pingRank(a.n) - pingRank(b.n) || a.i - b.i; });
+			var servers = [];
+			var fmNodes=fmIndex(subData.list);
 			shown.forEach(function(sn) {
 				var n = sn.n, ni = sn.i;
 				var l = latOf(n), txt = '', cls = 'zm-lat-none', dead = false, ttl = l && l.why ? l.why : '';
 				if (l && l.busy) txt = '…';
 				else if (l && l.pend) { txt = l.ms + ' мс…'; ttl = 'TCP ' + l.ms + ' мс — проверяем запросом через узел'; }
-				else if (l && l.inUse) { txt = 'в работе'; cls = 'zm-lat-good';
-					ttl = 'Узел работает — через него идёт трафик. Разовая проверка не прошла' + (l.why ? ': ' + l.why : ''); }
-				else if (l && l.blocked) { txt = 'порт открыт, не\u00a0пускает'; cls = 'zm-lat-blk'; dead = true;
-					ttl = 'Порт узла открыт' + (l.tcp > 0 ? ' (TCP ' + l.tcp + ' мс)' : '') + (/ClientHello/.test(l.why || '')
-						? ', но на TLS-рукопожатие с роутера узел не ответил — чаще всего так провайдер закрывает сервер по имени (SNI). Нажмите на узел — панель проверит подробнее'
-						: ', но запрос через узел не прошёл — скорее всего, узел блокирует провайдер' + (l.why ? ' (' + l.why + ')' : '')); }
+				else if (l && l.incomplete) txt = 'нет результата';
+				else if (l && l.inUse) { txt = 'сбой теста'; cls = 'zm-lat-mid';
+					ttl = 'Сервер используется, но разовая проверка не прошла' + (l.why ? ': ' + l.why : ''); }
+				else if (l && l.blocked) { txt = 'запрос не прошёл'; cls = 'zm-lat-blk'; dead = true;
+					ttl = 'Порт открыт' + (l.tcp > 0 ? ' (TCP ' + l.tcp + ' мс)' : '') + ', но запрос через сервер не прошёл. Нажмите для проверки' + (l.why ? ' (' + l.why + ')' : ''); }
 				else if (l && l.ok && l.tcpOnly && subData.lat_mode !== 'fast') { txt = 'TCP ' + l.ms + ' мс'; }
 				else if (l && l.ok) { txt = l.ms > 0 ? l.ms + ' мс' : '<1 мс'; cls = latClass(l.ms); if (l.tcp > 0) ttl = 'Запрос через узел: ' + l.ms + ' мс · TCP: ' + l.tcp + ' мс'; }
 				else if (l) { txt = 'нет ответа'; cls = 'zm-lat-bad'; dead = true; }
@@ -64898,10 +65330,44 @@ return view.extend({
 							.then(function(ok) { if (ok) pickNode(n); });
 					}
 				}));
+				var fmControl=quick && quick.cardButton(n,fmNodes);
+				if (fmControl) {
+					var originalNode=grid.lastChild;
+					var nodeBox=E('div',{'class':'sv-native-node'},[originalNode,E('div',{'class':'sv'},[fmControl])]);
+					grid.appendChild(nodeBox);
+				}
+				servers.push({ el: grid.lastChild, text: folded([ n.name, n.proto, foot ].join(' ')),
+					result: resultState(l, subData.lat_mode === 'fast') });
 			});
 			var inGrp = {}; grps.forEach(function(g) { g.nodes.forEach(function(n) { inGrp[n.index] = true; }); });
 			var outN = nodes.filter(function(n) { return !inGrp[n.index]; });
-			if (!hideMode) subCard.appendChild(grid);
+			if (!hideMode && !(quick && quick.active())) {
+				subCard.appendChild(E('h4', {}, gmode === 'group' ? 'Серверы группы' : 'Серверы VPN'));
+				if (servers.length) {
+					subCard.appendChild(E('p', { 'class': 'zm-hint' },
+						'Нажмите на сервер, чтобы закрепить его. При проверке учитываются все нескрытые серверы.'));
+					var pending = servers.filter(function(it) { return it.result === 'pending'; }).length;
+					if (pending) subCard.appendChild(E('p', { 'class': 'zm-hint' }, probing
+						? 'Идёт проверка. Осталось ' + pending + ' из ' + servers.length
+						: 'Без результата выбранной проверки — ' + pending + ' из ' + servers.length));
+					listTools(subCard, nodeFilter, 'Сервер или протокол', servers, [
+						[ 'ok', subData.lat_mode === 'fast' ? 'Порт открыт' : 'Прошли', function(it) { return it.result === 'ok'; } ],
+						[ 'error', 'С ошибкой', function(it) { return it.result === 'error'; } ]
+					], function(active, hits) {
+						if (!grps.length) grid.firstChild.style.display = active ? 'none' : '';
+						servers.forEach(function(it) { it.el.style.display = 'none'; });
+						hits.forEach(function(it) { it.el.style.display = ''; });
+						grid.style.display = hits.length ? '' : 'none';
+					});
+					subCard.appendChild(grid);
+					if (keep) {
+						var field = subCard.querySelector('.zm-st-search');
+						field.focus({ preventScroll: true });
+						field.setSelectionRange(cursor[0], cursor[1]);
+					}
+				} else subCard.appendChild(E('p', { 'class': 'zm-hint' }, allNodes.length
+					? 'Все серверы скрыты. Проверьте список скрытых серверов ниже.' : 'Список пуст. Проверьте подписку или добавьте серверы.'));
+			}
 			if (!hideMode && gmode === 'group') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Группа как в Happ: ' + curGrp.nodes.length + ' ' + plural(curGrp.nodes.length, 'узел', 'узла', 'узлов') + ', работает ' + (isPing ? 'самый быстрый' : 'первый отвечающий') + '. Нажмите на узел, чтобы закрепить его.' +
 				(outN.length ? ' Ещё ' + outN.length + ' ' + plural(outN.length, 'узел', 'узла', 'узлов') + ' — в «Вручную».' : '')));
 			else if (!hideMode && grps.length && gmode === 'auto') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Steer выбирает узел сам. Нажмите на узел, чтобы закрепить его.'));
@@ -65093,6 +65559,7 @@ return view.extend({
 			function go() {
 				if (id !== secCur) {
 					secCur = id; secGen++;
+					svcFilter = {}; nodeFilter = {}; autoOpen = false;
 					try { localStorage.setItem('zm.steer.sec', id); } catch (e) {}
 					pick = null; devPick = null; subData = null; subErr = false; lat = {}; probing = false; picking = false;
 					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = '';
@@ -65257,7 +65724,7 @@ return view.extend({
 		function renderSecs() {
 			if (dragActive) { secDirty = true; return; }
 			secCard.innerHTML = '';
-			var show = !!data.installed && !data.blocker;
+			var show = !!data.installed && !data.blocker && hasSecs();
 			secCard.style.display = show ? '' : 'none';
 			if (!show) return;
 			var common = isCommon(tab), ids = secIds(), n = ids.length;
@@ -65265,8 +65732,7 @@ return view.extend({
 			secCard.appendChild(E('h3', {}, [ 'Секции ', badge(n > 1 ? 'zm-ok' : 'zm-off', n + ' ' + plural(n, 'секция', 'секции', 'секций')) ]));
 			secCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:-6px' }, common
 				? 'WARP, исключения и настройки — общие для всех секций. Нажмите на секцию, чтобы настроить её подключение, сервисы и устройства.'
-				: n > 1 ? 'Каждая секция ведёт свои сервисы через своё подключение: VPN, WARP или готовый туннель роутера.'
-					: 'Секция — свои сервисы через своё подключение. Например, видео через VPN, нейросети через WARP, игры через туннель SSTP или AmneziaWG.'));
+				: 'У каждой секции своё подключение, сервисы и устройства.'));
 			var tiles = ids.map(function(id) {
 				var s = secObj(id), ex = secExit(id), c = secSvc(id).length, w = secWork(id);
 				var foot = !s ? (ex === 'vpn' ? 'VPN' : ex === 'masque' ? 'MASQUE' : ex === 'warp' ? warpName() : ex === 'iface' ? tunName('main') : 'не подключена')
@@ -65279,7 +65745,7 @@ return view.extend({
 					E('div', { 'class': 'zm-node-foot' }, [ E('span', {}, [ foot ]), E('span', { 'class': 'zm-lat ' + (so ? 'zm-lat-none' : ex === 'none' && w ? 'zm-lat-mid' : w ? 'zm-lat-good' : 'zm-lat-none'), 'style': 'flex:0 1 auto' }, right) ])
 				];
 				if (n > 1) kids.push(E('span', { 'class': 'zm-sec-grip', 'click': function(ev) { ev.stopPropagation(); } }, '⠿'));
-				var el = E('div', { 'class': 'zm-node zm-sec' + (id === secCur ? ' zm-active' : '') + (so ? ' zm-sec-off' : ''), 'data-id': id, 'title': 'Секция «' + secName(id) + '»' + (so ? ' — выключена' : '') + (n > 1 ? '. Порядок меняется перетаскиванием за ⠿' : ''), 'pointerdown': function() { dragged = null; }, 'click': function() { if (dragged === id) { dragged = null; return; } secTo(id, common); } }, kids);
+				var el = E('div', { 'class': 'zm-node zm-sec' + (id === secCur ? ' zm-active' : '') + (so ? ' zm-sec-off' : ''), 'data-id': id, 'role': 'button', 'aria-pressed': String(id === secCur), 'tabindex': '0', 'keydown': pressCard, 'title': 'Секция «' + secName(id) + '»' + (so ? ' — выключена' : '') + (n > 1 ? '. Порядок меняется перетаскиванием за ⠿' : ''), 'pointerdown': function() { dragged = null; }, 'click': function() { if (dragged === id) { dragged = null; return; } secTo(id, common); } }, kids);
 				if (n > 1) bindSecDrag(el, id);
 				return el;
 			});
@@ -65453,8 +65919,17 @@ return view.extend({
 					secAct('sec_kind', target + '|masque', msg);
 				})
 			];
-			if (ifChoose) opts.forEach(function(o, k) { o.classList.toggle('zm-active', k === 2); });
-			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : opts.length === 4 ? ' zm-seg-4' : '') }, opts) ]));
+			if (ifChoose) opts.forEach(function(o, k) { o.classList.toggle('zm-active', k === 2); o.setAttribute('aria-checked', String(k === 2)); });
+			connCard.appendChild(E('div', { 'class': 'zm-row zm-st-mode' }, [ E('span', { 'class': 'zm-label' }, 'Куда идут сервисы'), E('div', { 'role': 'radiogroup', 'aria-label': 'Подключение для сервисов', 'class': 'zm-seg' + (opts.length === 3 ? ' zm-seg-3' : opts.length === 4 ? ' zm-seg-4' : '') }, opts) ]));
+			connCard.appendChild(E('details', { 'class': 'zm-st-help' }, [
+				E('summary', {}, 'Как выбрать подключение?'),
+				E('ul', {}, [
+					E('li', {}, [ E('b', {}, 'VPN'), ' — если у вас есть ссылка на подписку или сервер.' ]),
+					E('li', {}, [ E('b', {}, 'WARP'), ' — подключение через Cloudflare без своей подписки.' ]),
+					E('li', {}, [ E('b', {}, 'Туннель'), ' — если вы уже настроили подключение на роутере.' ]),
+					E('li', {}, [ E('b', {}, 'MASQUE'), ' — вариант WARP через HTTP/3.' ])
+				])
+			]));
 
 			if (ifChoose) {
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
@@ -65529,7 +66004,7 @@ return view.extend({
 			} else if (kind === 'vpn') {
 				var vp = main ? null : s.vpn || {};
 				if (main ? !data.has_sub : !vp.has) connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Подписки ещё нет — добавьте её ниже. ' + (main ? 'После этого сервисы пойдут через VPN.' : 'У каждой VPN-секции своя подписка и свой выбор сервера.')));
-				else connCard.appendChild(E('p', { 'class': 'zm-hint' }, (main ? 'Подписка, выбор сервера и проверка задержки — ниже.' : 'У этой секции своя подписка и свой выбор сервера — они ниже и не влияют на другие секции.')));
+				else connCard.appendChild(E('p', { 'class': 'zm-hint' }, (main ? 'При выборе уже настроенного подключения маршрут может измениться сразу.' : 'У этой секции своя подписка и свой выбор сервера — они ниже и не влияют на другие секции.')));
 				if (main ? data.has_sub : vp.has) overRow(main ? { id: 'main', over: data.main_over || '' } : s);
 			}
 			if (!main) connCard.appendChild(E('div', { 'class': 'zm-actions zm-st-secdel' }, [ E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': busy ? '' : null, 'click': function() {
@@ -65833,14 +66308,15 @@ return view.extend({
 			tabBar.innerHTML = '';
 			var tabsOn = !data.blocker && !!data.installed, one = !hasSecs();
 			tabBar.style.display = tabsOn ? '' : 'none';
-			tabBar.className = 'zm-tabsplit' + (one ? ' zm-tabs-one' : '');
+			tabBar.classList.toggle('zm-tabs-one', one);
 			(one ? [ null ] : [ false, true ]).forEach(function(common) {
 				tabBar.appendChild(E('div', { 'class': 'zm-actions zmw-tabs zm-tabgrp' }, STEER_TABS.filter(function(t) { return common === null || !!t.common === common; }).map(function(t) {
-					return E('button', { 'class': 'cbi-button' + (t.id === tab ? ' cbi-button-positive' : ''), 'click': function() {
+					return E('button', { 'type': 'button', 'aria-pressed': String(t.id === tab), 'data-pane': t.id, 'class': 'cbi-button' + (t.id === tab ? ' cbi-button-positive' : ''), 'click': function() {
 						var was = isCommon(tab);
 						tab = t.id;
 						try { localStorage.setItem('zm.steer.tab', tab); } catch (e) {}
 						renderTabs();
+						tabBar.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
 						if (was !== isCommon(tab)) renderSecs();
 						if (tab === 'conn' && subShow()) loadSub();
 						if (tab === 'dev' && !devList) loadDevs();
@@ -65879,7 +66355,794 @@ return view.extend({
 			renderWfix();
 			renderDevs();
 			placeWarp();
+			if (quick) quick.schedule();
 		}
+
+		// Unified navigation with inline access to the existing LuCI editors.
+		function steerWorkspace() {
+			var root=E('div',{'class':'sv-space'}), top=E('div',{'class':'sv sv-top'});
+			var page='services', wizard=0, queued=false;
+			var svc = Object.create(null), devices = Object.create(null), draftLink = '', pending = '', failure = '';
+			var server = { q: '', filter: 'all', sort: sortPing ? 'ms' : 'order', number: 0 };
+			var service = { q: '', filter: 'all', number: 0 };
+			var route = { q: '', src: '', ticket: 0 }, view = read('view') === 'table' ? 'table' : 'cards';
+			var navBar = null, status = E('div', { 'class':'sv-status', 'role':'status' }), timer;
+			function report(msg) {
+				clearTimeout(timer); status.textContent=msg;
+				timer=setTimeout(function() { status.textContent=''; },4000);
+			}
+			var stars = [], storageOK = true, dialog = null, lastTarget = null, invokingButton = null;
+			try { stars = JSON.parse(read('stars') || '[]'); } catch (e) {}
+			if (!Array.isArray(stars)) stars = [];
+			function read(k) { try { return localStorage.getItem('zm.steer.simple.' + k); } catch (e) { return null; } }
+			function write(k, v) { try { localStorage.setItem('zm.steer.simple.' + k, v); return true; } catch (e) { return false; } }
+			function available() { return data.installed && !data.blocker && !hasSecs() && isMain(); }
+			function active() { return available(); }
+			function locked() { return !!(busy || data.running || pending || picking || fmJob || testing); }
+			function changes() { return Object.keys(svc).length + Object.keys(devices).length; }
+			function dirty() { return changes() || draftLink; }
+			var paths = {
+				brand:'M4 17L10 11H15L20 6M4 7L9 12M14 6H20V12M15 17H20',
+				apps:'M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21Z',
+				server:'M4 3H20Q21 3 21 4V9Q21 10 20 10H4Q3 10 3 9V4Q3 3 4 3ZM4 14H20Q21 14 21 15V20Q21 21 20 21H4Q3 21 3 20V15Q3 14 4 14ZM7 6.5H8M7 17.5H8',
+				device:'M12 17H4Q2 17 2 15V5Q2 3 4 3H18Q20 3 20 5V7M9 17V21M6 21H12M15 10H22V21H15ZM18 18H19',
+				route:'M7 6H17A3 3 0 0 1 17 12H7A3 3 0 0 0 7 18H18M15 15L18 18L15 21M3 6A2 2 0 1 0 7 6A2 2 0 1 0 3 6',
+				settings:'M3 7H6M10 7H21M6 7A2 2 0 1 0 10 7A2 2 0 1 0 6 7M3 17H14M18 17H21M14 17A2 2 0 1 0 18 17A2 2 0 1 0 14 17',
+				star:'M12 2.8L15 8.9L21.7 9.9L16.8 14.6L18 21.3L12 18.1L6 21.3L7.2 14.6L2.3 9.9L9 8.9Z',
+				check:'M4 12L9 17L20 6', next:'M9 5L16 12L9 19', cancel:'M6 6L18 18M6 18L18 6',
+				pulse:'M2 12H6L10 4L14 20L18 12H22', search:'M18 10.5A7.5 7.5 0 1 1 3 10.5A7.5 7.5 0 1 1 18 10.5M16 16L21 21',
+				list:'M4 5H20M4 12H20M4 19H20', shield:'M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6ZM8 12L11 15L16 9',
+				magic:'M3 21L17 7L14 4L0 18ZM14 2V4M7 3V7M5 5H9M18 14V20M15 17H21M21 2V6M19 4H23',
+				globe:'M2 12H22M2 12A10 10 0 1 0 22 12A10 10 0 1 0 2 12M12 2C6 6 6 18 12 22C18 18 18 6 12 2',
+				help:'M2 12A10 10 0 1 0 22 12A10 10 0 1 0 2 12M9 9A3 3 0 1 1 13 12Q12 12 12 14M12 17H12.1'
+			};
+			function icon(k) {
+				var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns,'svg'), path = document.createElementNS(ns,'path');
+				svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('aria-hidden','true');
+				path.setAttribute('d',paths[k]); svg.appendChild(path); return svg;
+			}
+			function div(c, kids) { return E('div', { 'class': 'sv-' + c }, kids); }
+			function text(t, cls) { return E('span', { 'class': 'sv-' + (cls || 'text') }, [ String(t) ]); }
+			function btn(label, fn, cls, ico, id, on) {
+				var b = E('button', { 'class': 'sv-b ' + (cls || ''), 'type':'button', 'click':function(ev) {
+					// WebKit does not always focus a button when clicked.
+					invokingButton = ev.currentTarget;
+					try { return fn.call(this,ev); } finally { invokingButton = null; }
+				},
+					'data-quick':id, 'aria-pressed':on == null ? null : String(on) }, [ ico ? icon(ico) : null, label ? text(label) : null ]);
+				return b;
+			}
+			function mini(title, fn, ico, id, on) {
+				var b = btn('', fn, 'sv-icon', ico, id, on);
+				b.setAttribute('aria-label',title); b.title = title; return b;
+			}
+			function submit(label, fn, ico, key, off) {
+				var b = btn(label,fn,'sv-main',ico,key);
+				b.disabled = !!(locked() || off); return b;
+			}
+			function note(t, danger) { return div(danger ? 'warn' : 'note', [icon('help'), text(t)]); }
+			function heading(title, sub, actions) {
+				return div('heading', [div('copy', [E('h3',{},[title]), sub ? text(sub,'muted') : null]), actions || null]);
+			}
+			function card(kids) { return div('panel',kids); }
+			function head(title) { return E('strong',{},[String(title)]); }
+			function invalidate() { route.ticket++; route.result = null; route.loading = false; route.error = ''; }
+			function notice(t) { zm.toast(t, 'warning'); }
+			function finishSave(ok, action) {
+				if (action==='sub_fm' && fmJob) { fmFinish(ok); return; }
+				if (!ok && pending) failure = 'Не удалось сохранить. Выбор остался на экране. Проверьте связь и повторите.';
+				if (ok) {
+					invalidate();
+					if (action === 'lists') { svc = Object.create(null); if (wizard === 3) wizard = 4; }
+					if (action === 'devs_set') devices = Object.create(null);
+					if (action === 'sub_set') { draftLink = ''; if (wizard === 1) wizard = 2; }
+					if (action === 'sub_node' && wizard === 2) wizard = 3;
+				}
+				pending = ''; schedule();
+			}
+			function save(action, value) {
+				if (locked() || !active()) return;
+				pending = action; failure = ''; paint();
+				act(action, value, 'Применяем настройки', function(ok) { if (!ok) finishSave(false,action); });
+			}
+			function closeDialog() {
+				if (!dialog) return;
+				var d = dialog; dialog = null;
+				if (d.close) d.close(); if (d.parentNode) d.parentNode.removeChild(d);
+				if (lastTarget && !lastTarget.isConnected && lastTarget.dataset.quick) {
+					var key = lastTarget.dataset.quick;
+					lastTarget = Array.from(wrap.querySelectorAll('[data-quick]')).find(function(b){ return b.dataset.quick === key; });
+				}
+				if (lastTarget && lastTarget.isConnected) lastTarget.focus({ preventScroll:true });
+				lastTarget = null;
+			}
+			function review(title, items, next, accept) {
+				if (dialog || locked()) return;
+				lastTarget = invokingButton || document.activeElement;
+				var yes = submit(next, function() {
+					if (!dialog || locked()) return;
+					closeDialog(); accept();
+				}, 'check', 'confirm');
+				var cancel = btn('Отмена',closeDialog,'sv-outline',null,'cancel');
+				dialog = E('dialog', { 'class':'sv-dialog', 'aria-label':title, 'cancel':function(ev) { ev.preventDefault(); closeDialog(); } }, [
+					E('h3',{},[title]), div('summary',items.map(function(t) { return div('line',[text(t)]); })),
+					div('actions',[cancel,yes])
+				]);
+				wrap.appendChild(dialog);
+				if (dialog.showModal) dialog.showModal(); else dialog.setAttribute('open','');
+				cancel.focus();
+			}
+			function protect(fn) {
+				if (locked()) return;
+				if (!dirty()) return fn();
+				review('Оставить изменения без сохранения?', ['Черновик будет удалён. Сохранённые настройки останутся прежними.'], 'Без сохранения',function() {
+					svc = Object.create(null); devices = Object.create(null); draftLink = ''; fn();
+				});
+			}
+			// Preserve native editors and their input elements when polling refreshes the rest of the view.
+			var nativeBox = E('div', { 'class':'sv-native', id:'sv-native' },
+				[mainCard,secCard,tabBar,panes.conn,panes.svc,panes.dev,panes.byp,panes.set]);
+			var overviewBox=E('div',{'class':'sv'}), navHost=E('div',{'class':'sv sv-navigation'});
+			var tools=E('div',{'class':'sv sv-tools'}), content=E('div',{'class':'sv sv-content'});
+			var groups = {
+				services:['svc','Категории и свои списки'],
+				servers:['conn','Подключение и подписка'],
+				devices:['dev','Группы и ручное добавление'],
+				exclusions:['byp','Исключения'],
+				settings:['set','Система, DNS и журнал'],
+				route:['conn','Подробная диагностика']
+			};
+			var expanded=false, opened='', positions={}, paintedStep=0, dockWatcher=null;
+			// The shared save bar is outside the view. Its owner reserves the exact height on the main element.
+			function trackDock(enabled) {
+				if (dockWatcher && !enabled) { dockWatcher.disconnect(); dockWatcher=null; }
+				if (!enabled) { navHost.style.removeProperty('--sv-dock'); return; }
+				if (dockWatcher || typeof MutationObserver==='undefined') return;
+				var main=document.querySelector('.zmw-main') || document.body;
+				function update() {
+					if (!wrap.isConnected) { trackDock(false); return; }
+					var offset=document.querySelector('.zm-dock-on .zm-savebar') ? main.style.paddingBottom : '';
+					navHost.style.setProperty('--sv-dock',offset || '0px');
+					if (!offset && nativeBox.hidden) trackDock(false);
+				}
+				dockWatcher=new MutationObserver(update);
+				dockWatcher.observe(main,{attributes:true,attributeFilter:['style']});
+				update();
+			}
+			function ensureVisible(el) {
+				if (!el || !el.getClientRects().length) return;
+				var r=el.getBoundingClientRect(), end=window.innerHeight;
+				[navHost,content.querySelector('.sv-change')].forEach(function(bar) {
+					if (!bar || bar.contains(el) || getComputedStyle(bar).position!=='sticky') return;
+					end=Math.min(end,bar.getBoundingClientRect().top);
+				});
+				if (r.top<0 || r.bottom>end-6) el.scrollIntoView({block:'center',behavior:'instant'});
+			}
+			[overviewBox,navHost,status,tools,nativeBox,content].forEach(function(n){ root.appendChild(n); });
+			function focusSection(key) {
+				var el=root.querySelector('[data-quick="'+key+'"]');
+				if (el) { el.focus({preventScroll:true}); el.scrollIntoView({block:'start'}); }
+			}
+			function toggleDetails(force) {
+				if (locked() || page==='exclusions') return;
+				protect(function(){
+					expanded=force===true || !expanded;
+					paint();
+					focusSection('details-'+page);
+				});
+			}
+			function reveal(id) {
+				if (page===id && !wizard) { toggleDetails(true); return; }
+				go(id,0,function(){ if(id!=='exclusions') toggleDetails(true); });
+			}
+			function go(id, step, ready) {
+				if (page===id && !wizard && !step) {
+					if (ready) ready();
+					else top.scrollIntoView({block:'start'});
+					return;
+				}
+				protect(function() {
+					positions[page]=expanded;
+					page=id; wizard=step || 0; failure=''; invalidate();
+					expanded=!wizard && !!positions[id] && !(id==='route' && ready);
+					if ((id==='devices' || id==='route') && devList===null && !devLoading) loadDevs();
+					if ((id==='servers' || wizard) && (!subData || subErr) && subShow() && !subLoading) loadSub();
+					paint();
+					if (root.getBoundingClientRect().top<0) top.scrollIntoView({block:'start'});
+					if (ready) ready();
+				});
+			}
+			function schedule() {
+				if (queued) return;
+				queued=true;
+				requestAnimationFrame(function update() {
+					// Replacing a pressed button before pointerup would cancel the click.
+					if (wrap.isConnected && wrap.querySelector('button.sv-b:active')) {
+						requestAnimationFrame(update);
+						return;
+					}
+					queued=false;
+					if (wrap.isConnected) paint();
+				});
+			}
+			function paint() {
+				var on=active(), focus=document.activeElement, key=focus && focus.getAttribute('data-quick'), caret;
+				if (key && focus.tagName==='INPUT') caret=[focus.selectionStart,focus.selectionEnd];
+				wrap.classList.toggle('sv-unified',on);
+				top.style.display=on?'':'none';
+				[overviewBox,navHost,tools,content,status].forEach(function(x){ x.hidden=!on; });
+				if (!on) { trackDock(false); nativeBox.hidden=false; opened=''; return; }
+				top.textContent='';
+				top.appendChild(div('brand',[div('mark',[icon('brand')]),head('Steer'),statusBadge()]));
+				if (!wizard) top.appendChild(btn('Мастер',function(){go('services',1);},'sv-outline','magic','setup'));
+				if (!navBar) {
+					navBar=div('nav',[
+						['services','Сервисы','apps'],['servers','Серверы','server'],['devices','Устройства','device'],
+						['route','Маршрут','route'],['exclusions','Исключения','shield'],['settings','Настройки','settings']
+					].map(function(t) {
+						var b=btn(t[1],function(){ go(t[0]); },'',t[2],'tab-'+t[0],false);
+						b.setAttribute('aria-label',t[1]); return b;
+					}));
+					navBar.setAttribute('aria-label','Разделы Steer'); navBar.setAttribute('role','navigation');
+					navHost.appendChild(navBar);
+				}
+				Array.prototype.forEach.call(navBar.children,function(b){
+					b.setAttribute('aria-pressed',String(!wizard && b.getAttribute('data-quick')==='tab-'+page));
+				});
+				overviewBox.textContent=''; overviewBox.hidden=!!wizard;
+				if (!wizard) overviewBox.appendChild(overview());
+				tools.textContent='';
+				var group=groups[page], isOpen=!wizard && (expanded || page==='exclusions');
+				if (!wizard && page!=='exclusions') {
+					var more=btn(group[1],function(){ toggleDetails(); },'sv-disclosure','settings','details-'+page);
+					more.setAttribute('aria-expanded',String(isOpen)); more.setAttribute('aria-controls','sv-native');
+					more.appendChild(icon('next'));
+					tools.appendChild(more);
+				}
+				tools.hidden=!tools.childNodes.length;
+				nativeBox.hidden=!isOpen;
+				trackDock(isOpen || !!document.querySelector('.zm-dock-on .zm-savebar'));
+				nativeBox.dataset.area=page;
+				if (isOpen && (tab!==group[0] || opened!==page)) {
+					tab=group[0]; opened=page;
+					renderTabs();
+					if (page==='servers') renderSub();
+					if (tab==='conn' && subShow() && !subData && !subLoading) loadSub();
+					if (tab==='dev' && devList===null && !devLoading) loadDevs();
+				}
+				if (!isOpen) opened='';
+				content.textContent='';
+				if (failure) content.appendChild(note(failure,true));
+				if (pending) content.appendChild(note('Сохраняем изменения…'));
+				if (wizard) content.appendChild(setup());
+				else if (page!=='exclusions' && (!isOpen || page==='servers' && !hideMode && !linksOpen || page==='settings')) {
+					content.appendChild(({ services:servicesPane, servers:serversPane, devices:devicePane, route:routePane, settings:settingsPane })[page]());
+				}
+				content.hidden=!content.childNodes.length;
+				if (wizard) {
+					var step=content.querySelector('.sv-current');
+					step.setAttribute('aria-current','step');
+					step.setAttribute('tabindex','-1');
+					if (wizard!==paintedStep) {
+						step.focus({preventScroll:true});
+						top.scrollIntoView({block:'start',behavior:'instant'});
+						key=null;
+					}
+				}
+				paintedStep=wizard;
+				if (key && !dialog) {
+					var next=wrap.querySelector('[data-quick="'+key+'"]');
+					if (next) { next.focus({preventScroll:true}); if (caret && caret[0]!=null) next.setSelectionRange(caret[0],caret[1]);
+						if (/^(device-|service-)/.test(key)) ensureVisible(next);
+					}
+				}
+			}
+			// The server may disambiguate visible labels. Overrides always use the original fm_name.
+			var fmJob=null, testing=false;
+			function fmState(n,index) {
+				if (n.proto!=='vless') return null;
+				var key=n.fm_name, available=!!(index && key), mode=available && index.saved[key] || 'auto';
+				var reason=!available ? 'Для этого сервера ядро не передало параметры fm.' :
+					n.security!=='tls' && n.security!=='reality' ? 'Нужен VLESS с TLS или REALITY.' :
+					index.defs[key]!==n ? 'В подписке несколько серверов с одинаковым исходным именем. Укажите уникальные имена.' : '';
+				return {key:key, mode:mode, reason:reason, on:!reason && (mode==='auto' ? !!n.fm_default : mode==='on')};
+			}
+			function tlsButton(n, state) {
+				if (!state) return null;
+				var source=state.mode==='auto'?'Из подписки':'Вручную';
+				var caption=state.reason?'Недоступно':state.on?'Вкл.':'Выкл.';
+				var b=btn('Фрагментация TLS',function(){openTls(n,state,b);},'sv-tls','shield','fm-'+n.index);
+				b.appendChild(text(caption,'fm-value'));
+				b.appendChild(icon('next'));
+				b.dataset.source=state.reason?'unavailable':state.mode==='auto'?'subscription':'manual';
+				if (b.dataset.source==='manual') {
+					var manual=icon('settings'); manual.classList.add('sv-manual'); b.insertBefore(manual,b.lastChild);
+				}
+				b.dataset.fm=state.reason?'na':state.on?'on':'off';
+				b.setAttribute('aria-haspopup','dialog');
+				b.setAttribute('aria-label','Фрагментация TLS · '+n.name+' · '+caption+(state.reason?'':' · '+source));
+				b.title=state.reason || source;
+				b.disabled=locked() || probing || subLoading || subErr;
+				return b;
+			}
+			function fmFinish(ok) {
+				if (!fmJob) return;
+				if (!ok || !subShow()) { fmJob.end('Не удалось сохранить. Проверьте соединение и повторите.'); return; }
+				fmJob.verify=true;
+			}
+			function fmReadBack() {
+				if (!fmJob || !fmJob.verify || subPending || subLoading) return;
+				var job=fmJob, idx=fmIndex(subData && subData.list);
+				if (subErr || !idx || (job.value!=='auto' && !idx.defs[job.key]) || job.section!==secGen || (idx.saved[job.key] || 'auto')!==job.value) {
+					job.end('Не удалось подтвердить сохранение. Обновите список серверов и проверьте настройку.');
+					return;
+				}
+				job.end('');
+			}
+			function openTls(n, initial, target) {
+				if (dialog || locked() || probing || subErr || subLoading) return;
+				var section=secGen, key=initial.key, chosen=initial.mode, saved=chosen;
+				var unavailable=!!initial.reason, canReset=unavailable && saved!=='auto';
+				var label='Фрагментация TLS', result=div('fm-result',[]), options=[], box=div('fm-options',[]);
+				var modal=E('dialog',{'class':'sv-dialog sv-fm','aria-label':label,'cancel':function(e){e.preventDefault(); dismiss();}});
+				var back=btn('Закрыть',dismiss,'sv-outline',null,'fm-close');
+				var apply=submit('Сохранить',commit,'check','fm-save',true);
+				var check=btn('Проверить сервер',probe,'sv-outline','pulse','fm-test');
+				function visible(){return dialog===modal;}
+				function dismiss(){
+					if (!visible()) return;
+					closeDialog();
+					var field=wrap.querySelector('[data-quick="fm-'+n.index+'"]');
+					if (field && field.getClientRects().length) field.focus({preventScroll:true});
+					else if (active()) {
+						field=wrap.querySelector('[data-quick="server-search"]');
+						if (field) field.focus({preventScroll:true});
+					}
+				}
+				function message(msg,tone) {
+					result.textContent=msg; result.dataset.tone=tone || '';
+				}
+				function valid() {
+					if (section!==secGen || subErr || !subData || !subData.list) return false;
+					var current=subData.list, idx=fmIndex(current);
+					var found=current.nodes.filter(function(item){return item.index===n.index;})[0];
+					if (!idx || !found || found.fm_name!==key || found.name!==n.name || found.proto!=='vless' ||
+					    !!found.fm_default!==!!n.fm_default || found.security!==n.security) return false;
+					var next=fmState(found,idx);
+					return next.reason===initial.reason && next.mode===saved;
+				}
+				function update(){
+					var blocked=locked() || probing || subLoading || !!fmJob;
+					apply.disabled=blocked || chosen===saved || unavailable && (chosen!=='auto' || !canReset);
+					check.disabled=blocked || chosen!==saved;
+					options.forEach(function(r){r.disabled=blocked || unavailable && r.value!=='auto'; r.checked=r.value===chosen;});
+				}
+				function stale(){
+					if (valid()) return false;
+					message('Список или настройки изменились. Откройте карточку заново.','bad');
+					apply.disabled=check.disabled=true; return true;
+				}
+				function commit(){
+					if (!visible() || apply.disabled || locked() || probing || subLoading || stale()) return;
+					var value=chosen;
+					fmJob={key:key,section:section,value:value,end:function(error){
+						fmJob=null;
+						if (!error) { saved=value; canReset=false; invalidate(); }
+						if (visible()) {
+							message(error || (unavailable?'Сохранено. Правило сброшено.':'Сохранено. Можно проверить сервер.'),error?'bad':'ok');
+							update();
+						} else report(error || 'Фрагментация TLS сохранена');
+						schedule();
+					}};
+					message('Сохраняем и проверяем настройку…'); update();
+					act('sub_fm',value+':'+key,'Сохраняем фрагментацию TLS',function(ok){ if (!ok) fmFinish(false); });
+				}
+				function probe(){
+					if (!visible() || check.disabled || locked() || probing || subLoading || stale()) return;
+					testing=true; update(); message('Проверяем запрос через этот сервер…');
+					stA('sub_probe',String(n.index)).then(function(res){
+						if (!valid()) { stale(); return; }
+						var r=res && res.results && res.results[0];
+						if (!r || res.error) throw new Error();
+						var ms=r.ttfb_ms>0?r.ttfb_ms:r.handshake_ms;
+						lat[n.index]={ok:!!r.ok,ms:ms,why:r.why || ''};
+						message(r.ok?'Запрос прошёл'+(ms>0?' · '+ms+' мс':''):'Запрос через сервер не прошёл.',r.ok?'ok':'bad');
+					}).catch(function(){ message('Нет результата проверки. Повторите ещё раз.','bad'); })
+					.then(function(){testing=false; update(); schedule();});
+				}
+				dialog=modal; lastTarget=target;
+				result.setAttribute('role','status');
+				modal.appendChild(div('fm-meta',[icon('shield'),text('VLESS · '+String(n.security || '').toUpperCase())]));
+				modal.appendChild(E('h3',{},label));
+				modal.appendChild(div('fm-name',[head(n.name)]));
+				if (unavailable) modal.appendChild(note(initial.reason+(canReset?' Можно сбросить сохранённое правило.':''),true));
+				else modal.appendChild(text('Разбивает начало TLS-соединения на части. Может помочь, если порт открыт, а запрос через сервер не проходит.','muted'));
+				if (!unavailable || canReset) {
+					box.setAttribute('role','radiogroup'); box.setAttribute('aria-label','Режим fm');
+					[['auto','Из подписки',unavailable?'Сбросить правило':n.fm_default?'Включена':'Выключена'],
+					 ['on','Включить',''],['off','Отключить','']].forEach(function(item){
+						var r=E('input',{type:'radio',name:'sv-fm-mode',value:item[0],'data-quick':'fm-'+item[0]});
+						r.addEventListener('change',function(){
+							chosen=r.value;
+							message(chosen===saved?'':'Сохраните выбор перед проверкой.');
+							update();
+						});
+						options.push(r);
+						box.appendChild(E('label',{},[r,head(item[1]),item[2]?text(item[2],'muted'):null]));
+					});
+					modal.appendChild(box);
+					modal.appendChild(text('Ручной выбор сохранится после обновления подписки, пока имя сервера не изменится.','muted'));
+				}
+				modal.appendChild(result);
+				modal.appendChild(div('actions',[back,!unavailable?check:null,!unavailable||canReset?apply:null]));
+				wrap.appendChild(modal);
+				update();
+				if (modal.showModal) modal.showModal(); else modal.setAttribute('open','');
+				(options.filter(function(r){return r.checked && !r.disabled;})[0] || back).focus({preventScroll:true});
+			}
+			function outputName() { return data.exit === 'vpn' ? 'VPN' : data.exit === 'warp' ? warpName() : data.exit === 'iface' ? tunName('main') : data.exit === 'masque' ? 'MASQUE' : 'Нет подключения'; }
+			function overview() {
+				var main = data.main_vpn || {}, now = main.state || {};
+				var serverName = data.exit === 'vpn' ? (now.up && now.node || main.pinned || 'Автовыбор') : '';
+				var info = data.stopped ? 'Steer выключен' : data.failopen ? failText() : data.exit === 'vpn' && data.vpn_live === false ? 'Нет связи с VPN' : '';
+				var label = serverName || outputName(), n = currentCount(), exit = outputName();
+				var status = div('overview',[
+					div('spot',[div('orb',[icon('globe')]),div('copy',[text(serverName ? 'Сейчас · '+exit : 'Подключение','eyebrow'),head(label)])]),
+					div('metric',[text('Сохранено','eyebrow'),head(n+' '+plural(n,'сервис','сервиса','сервисов'))]),
+					div('metric',[text('При потере связи','eyebrow'),head(data.onfail === 'drop' ? 'Остановить трафик' : 'Пустить напрямую')]),
+					btn('Изменить',function() { reveal('servers'); },'sv-outline','settings','connection')
+				]);
+				var a = [status];
+				if (info || data.exit === 'none' || !n && !devAllCount()) a.push(note(info || (data.exit === 'none' ? 'Выберите подключение в мастере настройки.' : 'Включите сервисы ниже и сохраните выбор.'),!!info));
+				return div('overviewbox',a);
+			}
+			function currentCount() { return (data.services || []).filter(function(s) { return s.on; }).length; }
+			function search(state, name, key) {
+				var field = E('input',{ 'type':'search','aria-label':name,'placeholder':name,'data-quick':key,'autocomplete':'off','spellcheck':'false' });
+				field.value = state.q;
+				// Keep the input mounted while typing, including IME and the mobile keyboard.
+				function filterNow() {
+					state.q = field.value; state.number = 0;
+					var panel=field.closest('.sv-panel');
+					if (!panel) return;
+					var fresh=state===server ? serversPane() : servicesPane();
+					var first=panel.querySelector('.sv-filters'), next=fresh.querySelector('.sv-filters');
+					if (!first || !next) return;
+					while (first.nextSibling) panel.removeChild(first.nextSibling);
+					first.remove();
+					while (next) { var sibling=next.nextSibling; panel.appendChild(next); next=sibling; }
+				}
+				field.addEventListener('input',function(ev) { if (!ev.isComposing) filterNow(); });
+				field.addEventListener('compositionend',filterNow);
+				return div('search',[icon('search'),field]);
+			}
+			function filters(state, sets) {
+				return div('filters',sets.map(function(t) {
+					var b = btn(t[1],function() { state.filter = t[0]; state.number = 0; paint(); },'',t[3],'filter-'+t[0],state.filter===t[0]);
+					if (t[2] != null) b.appendChild(text(t[2],'count')); return b;
+				}));
+			}
+			function paged(state, rows, host, render, cls) {
+				var size = 24, pages = Math.ceil(rows.length/size);
+				state.number = Math.max(0,Math.min(state.number,pages-1));
+				if (!rows.length) {
+					host.appendChild(div('empty',[icon('search'), head('Здесь пока пусто'),
+						btn('Сбросить фильтры',function() { state.q=''; state.fm=''; state.filter='all'; state.number=0; paint(); },'sv-outline',null,'reset')]));
+					return;
+				}
+				host.appendChild(div(cls,rows.slice(state.number*size,(state.number+1)*size).map(render)));
+				if (pages < 2) return;
+				function move(delta) { state.number+=delta; paint(); root.querySelector('.sv-panel').scrollIntoView({block:'start'}); }
+				var prev=btn('Назад',function() { move(-1); },'sv-outline',null,'prev'), next=btn('Далее',function() { move(1); },'sv-outline',null,'next');
+				prev.disabled=!state.number; next.disabled=state.number===pages-1;
+				host.appendChild(div('pager',[prev,text((state.number+1)+' / '+pages),next]));
+			}
+			var targets = {youtube:'youtube.com',telegram:'telegram.org',discord:'discord.com',instagram:'instagram.com',
+				spotify:'spotify.com',netflix:'netflix.com',twitch:'twitch.tv',whatsapp:'whatsapp.com',facebook:'facebook.com',
+				x:'x.com',twitter:'x.com',github:'github.com',reddit:'reddit.com',linkedin:'linkedin.com',tiktok:'tiktok.com',
+				pinterest:'pinterest.com',chatgpt:'chatgpt.com',vimeo:'vimeo.com',zoom:'zoom.us'};
+			function destination(s) {
+				var id = String(s.id).replace(/^c_itdoginfo_/,'');
+				return Object.prototype.hasOwnProperty.call(targets,id) ? targets[id] : '';
+			}
+			function changeBar(lines, saveFn) {
+				var cancel = btn('Отменить',function() { svc=Object.create(null); devices=Object.create(null); failure=''; paint(); },'sv-outline',null,'discard');
+				cancel.disabled=locked();
+				return div('change',[head('Изменения · '+lines.length),cancel,submit('Проверить и сохранить',function() {
+					review('Что изменится',lines.concat([data.stopped ? 'Steer выключен. Правила начнут действовать после включения.' : 'Настройки будут применены на роутере.']), 'Сохранить', saveFn);
+				},'check','review')]);
+			}
+			function servicesPane() {
+				var all = data.services || [], items = all.filter(function(s) { return s.id !== 'custom'; });
+				function enabled(s) { return s.id in svc ? svc[s.id] : !!s.on; }
+				var selected = items.filter(enabled), diff = items.filter(function(s) { return enabled(s)!==!!s.on; });
+				var q = folded(service.q), shown = items.filter(function(s) {
+					return (service.filter === 'all' || (service.filter === 'on' ? enabled(s) : enabled(s)!==!!s.on)) &&
+						(!q || folded([s.name,s.group,s.desc,destination(s)].join(' ')).indexOf(q)>=0);
+				});
+				var panel = card([heading('Сервисы',data.exit==='none' ? 'Выберите сервисы и настройте подключение.' : 'Переключатель меняет правило. Нажмите на сервис со стрелкой, чтобы увидеть маршрут.',search(service,'Найти сервис','service-search')),
+					filters(service,[['all','Все',items.length],['on','Выбрано',selected.length],['edit','Изменено',diff.length]])]);
+				if (devAllCount() || (data.devices || []).length || (exclData && (+exclData.domains || +exclData.subnets))) panel.appendChild(note('Устройства и исключения могут менять маршрут. Уточните его на вкладке «Маршрут».'));
+				if (selected.some(function(s) { return s.id==='russia_inside'; })) panel.appendChild(note('Включён набор «Всё сразу». Выключение отдельного сервиса не исключит его из набора.'));
+				paged(service,shown,panel,function(s,i) {
+					var logo = zm.svcIco(s.name,s.id), on=enabled(s), id=items.indexOf(s), domain=destination(s);
+					var symbol=div('logo',[text(logo.ico)]); symbol.style.backgroundColor=logo.color;
+					var desc = on!==!!s.on ? (on ? 'Будет включён' : 'Будет выключен') : s.group || (s.cat ? 'Категория' : '');
+					var label = !domain ? div('name sv-static',[symbol,div('copy',[head(s.name),desc ? text(desc,'small') : null])]) : E('button', { 'class':'sv-name', 'type':'button', 'title':'Проверить маршрут · '+(domain || s.name),
+						'data-quick':'check-'+id,'aria-label':'Маршрут · '+s.name,'click':function() {
+							go('route',0,function(){ route.q=domain; route.src=''; invalidate(); if (domain) checkRoute(); else paint(); });
+						} },[symbol,div('copy',[head(s.name),desc ? text(desc,'small') : null]),icon('route')]);
+					var sw=E('button',{'type':'button','class':'sv-switch','role':'switch','aria-checked':String(on),'aria-label':s.name,
+						'data-quick':'service-'+id,'disabled':locked() ? '' : null,'click':function() {
+							if (locked()) return;
+							if (on===!!s.on) svc[s.id]=!on; else delete svc[s.id]; failure=''; paint();
+						}},[text('','dot')]);
+					return div('tile'+(on ? ' sv-on' : '')+(on!==!!s.on ? ' sv-edited' : ''),[label,sw]);
+				},'tiles');
+				if (diff.length) {
+					panel.appendChild(changeBar(diff.map(function(s) { return (enabled(s)?'Включить · ':'Выключить · ')+s.name; }),function() {
+						save('lists',all.filter(enabled).map(function(s) { return s.id; }).join(','));
+					}));
+				} else if (wizard) panel.appendChild(div('end',[submit('Завершить',function() { wizard=4; paint(); },'check','complete',!currentCount())]));
+				else panel.appendChild(div('end',[btn('Свой список',function() { reveal('services'); },'sv-link','next','custom')]));
+				return panel;
+			}
+			function starId(n) {
+				// Browser-local marker, independent of subscription order. Never store the subscription URL.
+				var v=JSON.stringify([secCur,n.proto,n.name]), h=2166136261;
+				for (var i=0;i<v.length;i++) h=Math.imul(h^v.charCodeAt(i),16777619);
+				return (h>>>0).toString(36);
+			}
+			function selectServer(n) {
+				if (locked() || probing || subErr) return;
+				var name=n ? n.name : '', old=subData.node || (subData.group ? 'Группа '+subData.group : 'Авто');
+				if (n ? subData.node===name : !subData.node && !subData.group) { if (wizard) { wizard=3; paint(); } return; }
+				var lines=['Сейчас · '+old,'Выбор · '+(name || 'Автоматически')];
+				if (subData.group) lines.push('Режим группы будет отключён.');
+				if (n) lines.push('Steer проверит сервер перед переключением. При сбое применятся ваши правила автовыбора.');
+				review('Изменить выбор сервера?',lines,'Продолжить',function() {
+					if (probing || subErr) return;
+					if (n) { pickNode(n); paint(); } else save('sub_node','');
+				});
+			}
+			function serversPane() {
+				if (!subShow() || !data.has_sub) return card([heading('Подключение', 'Сейчас · '+outputName()),
+					note('Для выбора сервера нужен VPN с подпиской или своими серверами.'),
+					btn('Настроить подключение',function() { if (data.has_sub) reveal('servers'); else go('services',1); },'sv-main','magic','connect')]);
+				if (subErr || !subData) return card([heading('Серверы VPN',subErr ? 'Не удалось прочитать подписку. Проверьте соединение с роутером.' : 'Загружаем серверы…'),
+					subErr ? btn('Повторить',loadSub,'sv-outline','pulse','retry') : null]);
+				var fmMap=fmIndex(subData.list);
+				var hidden=subHidden(), fast=subData.lat_mode==='fast', nodes=subNodesAll().filter(function(n){ return !hidden[n.index]; });
+				var records=nodes.map(function(n,pos) {
+					var l=nodeLat(n), status=resultState(l,fast), star=starId(n);
+					return { fm:fmState(n,fmMap), n:n, pos:pos, l:l, status:status, starred:stars.indexOf(star)>=0, key:star, ms:status==='ok' && l.ms>0 ? l.ms : Infinity };
+				});
+				var stats={ok:0,error:0,pending:0,stars:0};
+				records.forEach(function(r) { stats[r.status]++; if (r.starred) stats.stars++; });
+				var q=folded(server.q), shown=records.filter(function(r) {
+					var n=r.n;
+					return (server.filter==='all' || server.filter===r.status || server.filter==='stars' && r.starred) &&
+						(!server.fm || r.fm && !r.fm.reason && (server.fm==='manual' ? r.fm.mode!=='auto' : r.fm.on===(server.fm==='on'))) &&
+						(!q || folded([n.name,n.proto,n.type,n.security].join(' ')).indexOf(q)>=0);
+				});
+				if (server.sort==='ms') shown.sort(function(a,b) { return a.ms-b.ms || a.pos-b.pos; });
+				if (server.sort==='name') shown.sort(function(a,b) { return String(a.n.name).localeCompare(String(b.n.name),'ru',{numeric:true}); });
+				var sort=E('select',{'aria-label':'Порядок серверов','data-quick':'sort','change':function() { server.sort=sort.value; sortPing=server.sort==='ms';
+					try { localStorage.setItem('zm.steer.sort', sortPing?'ping':'list'); } catch(e) {} server.number=0; paint(); }},
+					[['order','По подписке'],['ms','Сначала быстрые'],['name','По названию']].map(function(a) { return E('option',{value:a[0]},[a[1]]); }));
+				sort.value=server.sort;
+				function layout(v) { view=v; write('view',v); paint(); }
+				var layoutBtns=div('segment',[mini('Карточки',function(){layout('cards');},'apps','cards',view==='cards'),mini('Таблица',function(){layout('table');},'list','table',view==='table')]);
+				var now=subData.node || (subData.group ? 'Группа '+subData.group : 'Автовыбор');
+				var tlsFilter=E('select',{'aria-label':'Фрагментация TLS','data-quick':'tls-filter','change':function(){
+					server.fm=tlsFilter.value; server.number=0; paint();
+				}},[['','TLS fm · все'],['on','fm включена'],['off','fm выключена'],['manual','Вручную']].map(function(a){return E('option',{value:a[0]},[a[1]]);}));
+				tlsFilter.value=server.fm || '';
+				var filterBtn=btn('Фильтры'+(server.fm || server.filter!=='all' || server.sort!=='order'?' •':''),function(){
+					server.drawer=!server.drawer; paint();
+				},'sv-outline sv-filter-btn','settings','filters');
+				filterBtn.setAttribute('aria-expanded',String(!!server.drawer));
+				var panel=card([heading('Серверы VPN','Выбор · '+now,div('actions',[
+					btn('Авто',function() { selectServer(null); },'sv-outline',null,'auto',!subData.node && !subData.group),
+					submit(probing ? 'Проверяем '+probeDone+' / '+probeTotal : 'Проверить все ('+nodes.length+')',probeAll,'pulse','probe',probing || !nodes.length)
+				])),div('toolbar',[search(server,'Поиск','server-search'),filterBtn,sort,tlsFilter,layoutBtns]),
+					filters(server,[['all','Все',records.length],['stars','Избранное',stats.stars,'star'],['ok',fast ? 'Порт открыт':'Прошли',stats.ok],['error','С ошибкой',stats.error],['pending','Без результата',stats.pending]])]);
+				panel.classList.add('sv-servers');
+				panel.classList.toggle('sv-expanded',!!server.drawer);
+				if (!server.drawer && (server.fm || server.filter!=='all')) {
+					var caption=[server.fm ? tlsFilter.options[tlsFilter.selectedIndex].text : '', ({stars:'Избранное',ok:'Прошли',error:'С ошибкой',pending:'Без результата'})[server.filter]].filter(Boolean).join(' · ');
+					panel.appendChild(div('reset',[btn(caption,function(){server.fm='';server.filter='all';server.number=0;paint();},'sv-link','cancel','clear-filter')]));
+				}
+				if (fast) panel.appendChild(note('Проверяется только порт. Для проверки VPN выберите «Через узел» в разделе «Подключение и подписка».'));
+				if (subData.group) panel.appendChild(note('Показаны все нескрытые серверы. Ручной выбор отменит режим группы.'));
+				if (subData.home || subData.fell) panel.appendChild(note('Сервер '+(subData.home || subData.fell)+' не ответил. Steer изменил маршрут. Проверьте подключение в разделе «Подключение и подписка».',true));
+				if (!storageOK) panel.appendChild(note('Хранилище браузера недоступно. Избранное сохранится только до закрытия страницы.'));
+				if (!records.length) panel.appendChild(note(subNodesAll().length ? 'Все серверы скрыты. Настройте видимость в настройках.' : 'В подписке нет серверов. Проверьте источник.'));
+				else {
+					if (view==='table' && shown.length) panel.appendChild(div('columns',[text('Сервер'),text('Протокол'),text('Проверка')]));
+					paged(server,shown,panel,function(r) {
+						var n=r.n, l=r.l, here=subData.vpn && subData.vpn.up && subData.vpn.node===n.name;
+						var latency=r.status==='ok' ? (l.ms>0 ? l.ms+' мс' : '<1 мс') : l && (l.busy || l.pend) ? 'Проверяем…' : r.status==='error' ? (l.inUse ? 'Сбой теста' : l.blocked ? 'Сбой запроса' : 'Нет ответа') : l && l.tcpOnly ? 'Только TCP' : l && l.incomplete ? 'Нет результата' : 'Нет замера';
+						var star=mini('Избранное · '+n.name,function() {
+							if (r.starred) stars=stars.filter(function(s) { return s!==r.key; }); else stars.push(r.key);
+							storageOK=write('stars',JSON.stringify(stars)); paint();
+						},'star','fav-'+r.pos,r.starred);
+						star.classList.add('sv-fav');
+						var select=E('button',{ 'class':'sv-choice', 'type':'button', 'data-quick':'node-'+r.pos,
+							'aria-label':'Выбрать · '+n.name, 'aria-pressed':String(subData.node===n.name),
+							'disabled':locked() || probing || !n.name ? '' : null,'click':function() { selectServer(n); } },[
+							div('copy',[head(n.name),here ? text('В работе','live') : subData.node===n.name ? text('Закреплён','muted') : null]),
+							text([String(n.proto || '').toUpperCase(), n.type].filter(Boolean).join(' · '),'proto'),text(latency,'latency sv-'+r.status)
+						]);
+						var extra=null;
+						if (r.status==='error' || l && l.tcpOnly) extra=mini('Причина · '+n.name,function() {
+							var reason=l.inUse ? 'Сервер используется, но разовая проверка не удалась.' : l.blocked ? 'Порт доступен, но запрос через VPN не прошёл. Причина пока неизвестна.' : l.tcpOnly ? 'Удалось проверить только доступность порта.' : 'Не удалось соединиться с сервером.';
+							review(n.name,[reason,'Повторите полную проверку. Если остальные серверы отвечают, выберите другой. Настройки подключения и журнал доступны в настройках.'],'Понятно',function(){});
+						},'help','why-'+r.pos);
+						var tls=tlsButton(n,r.fm);
+						return div('node'+(subData.node===n.name ? ' sv-selected':''),[div('node-top',[star,select,extra]),tls]);
+					},view==='table' ? 'table':'nodes');
+				}
+				panel.appendChild(text('Звёздочка сохраняет сервер в избранном. Значок ползунков рядом с TLS означает ручную настройку.','muted'));
+				if (wizard) panel.insertBefore(submit('Оставить текущий выбор',function() { wizard=3; paint(); },'next','keep',!records.length || probing),panel.children[1]);
+				return panel;
+			}
+			function devicePane() {
+				var panel=card([heading('Устройства','Режим определяет, какой трафик устройства идёт через Steer.',
+					btn('Обновить',loadDevs,'sv-outline','pulse','reload-devices'))]);
+				var modes={'':'Как у всех',all:'Весь трафик',only:'Только сервисы',byp:'Всегда напрямую'};
+				var saved=devSaved(), rows=Object.create(null), diff=[];
+				(devList || []).forEach(function(d){
+					var key=String(d.mac || '').toLowerCase();
+					if (!key) return;
+					if (d.ip && saved[d.ip] && !saved[key]) key=d.ip;
+					rows[key]={name:d.name || d.ip || key,ip:d.ip || ''};
+				});
+				Object.keys(saved).concat(Object.keys(devices)).forEach(function(k) {
+					if (!rows[k]) rows[k]={name:(saved[k] || devices[k]).name || k,ip:''};
+				});
+				panel.appendChild(note('«Только сервисы» применяет список сервисов лишь к отмеченным устройствам. Для остальных действует прямой доступ, если вы не задали другое правило.'));
+				if (devLoading) panel.appendChild(text('Ищем устройства…'));
+				else if (!Object.keys(rows).length) panel.appendChild(note('Устройств пока нет. В группах устройств можно добавить адрес вручную.'));
+				Object.keys(rows).forEach(function(key,i){
+					var d=rows[key], prev=(saved[key] || {}).mode || '', mode=devices[key] ? devices[key].mode : prev;
+					if (prev!==mode) diff.push(d.name+' · '+modes[prev]+' → '+modes[mode]);
+					var select=E('select',{'aria-label':'Режим · '+d.name, 'data-quick':'device-'+i, 'disabled':locked() ? '' : null, 'change':function() {
+						if (select.value===prev) delete devices[key]; else devices[key]={mode:select.value,name:d.name};
+						paint();
+						ensureVisible(content.querySelector('[data-quick="device-'+i+'"]'));
+					}},Object.keys(modes).map(function(k){ return E('option',{value:k},[modes[k]]); }));
+					select.value=mode;
+					panel.appendChild(div('device',[icon('device'),div('copy',[head(d.name),text(d.ip && key!==d.ip ? d.ip+' · '+key : key,'muted')]),select]));
+				});
+				if (diff.length) panel.appendChild(changeBar(diff,function() {
+					var final=devSaved();
+					Object.keys(devices).forEach(function(k) { if (devices[k].mode) final[k]=devices[k]; else delete final[k]; });
+					save('devs_set',Object.keys(final).map(function(k) {
+						return final[k].mode+'|'+k+'|'+String(final[k].name || '').replace(/[|\r\n\t"]/g,' ').slice(0,48);
+					}).join('\n'));
+				}));
+				else panel.appendChild(btn('Добавить адрес вручную',function(){ reveal('devices'); },'sv-link','next','more-dev'));
+				return panel;
+			}
+			function checkRoute() {
+				var host=route.q.trim(), key=++route.ticket;
+				route.result=null; route.error='';
+				if (!host || host.length>253 || !/^[a-zа-яё0-9._:-]+$/i.test(host)) {
+					route.error='Введите домен или IP без пути и параметров.'; paint(); ensureVisible(content.querySelector('.sv-verdict')); return;
+				}
+				route.loading=true; paint();
+				zm.steerAction('explain',host+(route.src ? '|'+route.src : '')).then(function(r) {
+					if (key!==route.ticket) return;
+					if (!r || r.error || !r.verdict) throw new Error();
+					route.result=r; route.loading=false; paint(); ensureVisible(content.querySelector('.sv-verdict'));
+				}).catch(function() {
+					if (key!==route.ticket) return;
+					route.error='Не удалось проверить маршрут. Проверьте адрес и связь с роутером, затем повторите.'; route.loading=false; paint(); ensureVisible(content.querySelector('.sv-verdict'));
+				});
+			}
+			function routePane() {
+				var panel=card([heading('Куда пойдёт запрос','Проверка правил Steer для конкретного адреса. Доступность сайта проверяется отдельно.')]);
+				var box=E('input',{'type':'text','data-quick':'domain','autocomplete':'off','spellcheck':'false','aria-label':'Домен или IP','placeholder':'Домен или IP'});
+				box.value=route.q;
+				var src=E('select',{'data-quick':'source','aria-label':'Источник запроса'},[E('option',{value:''},'Общие правила')]);
+				(devList || []).forEach(function(d) { if (IP4_RE.test(d.ip)) src.appendChild(E('option',{value:d.ip},[d.name || d.ip])); });
+				if (route.src && !Array.prototype.some.call(src.options,function(o){ return o.value===route.src; })) {
+					src.appendChild(E('option',{value:route.src},[route.src]));
+				}
+				src.value=route.src;
+				var result=div('verdict',[]); result.setAttribute('role','status');
+				var test=submit(route.loading ? 'Проверяем…' : 'Проверить',checkRoute,'route','explain',route.loading);
+				function clear() { invalidate(); result.textContent=''; test.disabled=locked(); test.lastChild.textContent='Проверить'; }
+				box.addEventListener('keydown',function(ev) { if (ev.key==='Enter' && !ev.isComposing && !test.disabled) { ev.preventDefault(); checkRoute(); } });
+				box.addEventListener('input',function() { route.q=box.value; clear(); });
+				src.addEventListener('change',function() { route.src=src.value; clear(); });
+				panel.appendChild(div('toolbar',[box,src,test]));
+				if (route.error) result.appendChild(note(route.error,true));
+				if (route.result) {
+					var res=route.result, v=routeVerdict(res);
+					result.appendChild(div('path',[text(res.target || route.q),icon('next'),head(v.label),res.node ? icon('next') : null,res.node ? text(res.node) : null]));
+					result.appendChild(head(v.title));
+					if (v.note) result.appendChild(note(v.note,v.tone==='bad'));
+					if (res.probe) result.appendChild(text('Проверен поддомен '+res.probe,'muted'));
+					if (data.failopen || data.vpn_live===false && res.verdict==='vpn') result.appendChild(note('Обнаружена проблема с подключением. Маршрут по правилам не гарантирует доставку запроса.',true));
+				}
+				panel.appendChild(result);
+				panel.appendChild(heading('Проверить сервис','Для проверки используется основной домен. Поддомены могут идти иначе.'));
+				panel.appendChild(div('chips',(data.services || []).filter(destination).map(function(s,i) {
+					return btn(s.name,function() { route.q=destination(s); checkRoute(); },'sv-outline',null,'domain-'+i);
+				})));
+				return panel;
+			}
+			function diagnostics() {
+				var working=diagBusy || chkBusy;
+				var box=div('diagnostic',[div('heading',[div('copy',[head('Диагностика'),text('Подключение, служба, DNS и правила','muted')]),
+					submit(working ? 'Проверяем…' : 'Проверить',function(){ runDiag(true); },'pulse','diagnose',working || probing)])]);
+				if (working || !diagRes && !chkRes) return box;
+				var summary=chkTally(), items=[];
+				chkGroups().forEach(function(g) {
+					g.items.forEach(function(r) { if (r[0]==='fail' || r[0]==='warn') items.push(r); });
+				});
+				if (!chkRes || !diagRes || diagRes.error || !(summary.ok+summary.warn+summary.fail))
+					box.appendChild(note('Ответ неполный. Проверьте соединение и повторите диагностику.',true));
+				box.appendChild(text('Успешно · '+summary.ok+'    Ошибки · '+summary.fail+'    Предупреждения · '+summary.warn,'muted'));
+				items.forEach(function(r) {
+					box.appendChild(div('warn',[icon('help'),div('copy',[E('strong',{},[].concat(r[1] || 'Проверка')),
+						text(r[2] || '','small'), text(r[3] || r[4] || 'Проверьте подробности в настройках.','small')])]));
+				});
+				return box;
+			}
+			function settingsPane() {
+				var panel=card([heading('Настройки','Основные действия с подключением и правилами.')]);
+				panel.appendChild(diagnostics());
+				var drop=data.onfail==='drop';
+				panel.appendChild(div('setting',[div('copy',[head('Если соединение прервётся'),text(drop ? 'Остановить трафик выбранных сервисов' : 'Разрешить прямой доступ через провайдера','muted')]),
+					submit('Изменить',function(){
+						review('Если туннель недоступен',[drop ? 'Выбранные сервисы смогут открываться напрямую через провайдера.' : 'Трафик выбранных сервисов остановится до восстановления подключения.'],'Применить',function(){ save('onfail',drop ? 'direct':'drop'); });
+					},'shield','onfail')]));
+				[['servers','Подключение','Подписка, WARP, туннели и MASQUE'],['exclusions','Исключения','Адреса, которые открываются напрямую'],
+				 ['services','Списки и категории','Свой список, источники и обновления']].forEach(function(s){
+					panel.appendChild(div('setting',[div('copy',[head(s[1]),text(s[2],'muted')]),
+						btn('Открыть',function(){reveal(s[0]);},'sv-link','next','more-'+s[0])]));
+				});
+				panel.appendChild(div('setting',[head('Steer '+(data.version || '')),submit(data.stopped ? 'Включить' : 'Выключить',function() {
+					review(data.stopped ? 'Включить Steer?' : 'Выключить Steer?', [data.stopped ? 'Сохранённые настройки будут применены.' : 'Трафик пойдёт напрямую. Настройки сохранятся.'],'Подтвердить',function(){ save(data.stopped?'start':'stop',''); });
+				},'pulse','power')]));
+				return panel;
+			}
+			function setup() {
+				var el=div('wizard',[div('heading',[head('Быстрая настройка'),btn('Закрыть',function(){ go('services'); },'sv-link','cancel','exit-setup')]),
+					div('steps',['Источник','Сервер','Сервисы','Готово'].map(function(t,i) {
+						return div('step'+(i+1===wizard ? ' sv-current' : i<wizard-1 ? ' sv-past' : ''),[text(i+1),text(t)]);
+					}))]);
+				if (wizard===1) {
+					var intro=card([heading('Как подключиться?','Настройки применяются по шагам. Закрытие мастера не отменяет уже подтверждённые действия.')]);
+					if (data.has_sub && subShow()) {
+						intro.appendChild(div('setting',[div('copy',[head('VPN · текущая подписка'),text('Сохранить источник и перейти к выбору сервера','muted')]),
+							submit('Продолжить',function(){ wizard=2; if (!subData) loadSub(); paint(); },'next','use-existing')]));
+					} else if (!data.has_sub && (!data.exit || data.exit==='none' || data.exit==='vpn')) {
+						var input=E('input',{'type':'password','aria-label':'Ссылка на подписку','data-quick':'link','autocomplete':'off','placeholder':'Ссылка на подписку'});
+						input.value=draftLink; input.addEventListener('input',function() { draftLink=input.value; });
+						intro.appendChild(div('toolbar',[input,submit('Добавить',function(){
+							var v=draftLink.trim();
+							if (!/^https?:\/\/\S+$/i.test(v)) return notice('Введите ссылку на подписку.');
+							review('Добавить подписку VPN?', ['Steer получит список серверов и применит подключение.'],'Добавить',function(){save('sub_set',v);});
+						},'next','add-sub')]));
+					}
+					if (data.exit && data.exit!=='none' && data.exit!=='vpn') intro.appendChild(btn('Использовать '+outputName(),function(){wizard=3; paint();},'sv-main','check','use-current'));
+					intro.appendChild(div('setting',[div('copy',[head('Другие варианты'),text('WARP, MASQUE, готовый туннель или свои серверы','muted')]),btn('Открыть',function(){reveal('servers');},'sv-outline','next','advanced')]));
+					el.appendChild(intro);
+				} else if (wizard===2) el.appendChild(serversPane());
+				else if (wizard===3) el.appendChild(servicesPane());
+				else el.appendChild(card([heading('Настройки сохранены','Сервисов в конфигурации · '+currentCount()),
+					data.stopped ? note('Steer выключен. Для запуска откройте «Настройки».',true) : note('Проверьте маршрут нужного сайта или вернитесь к списку сервисов.'),
+					div('actions',[btn('К сервисам',function(){go('services');},'sv-outline',null,'done'),btn('Проверить маршрут',function(){go('route');},'sv-main','route','verify')])]));
+				return el;
+			}
+			return { readBack:fmReadBack, expanded:function(){return expanded && page==='servers' && !wizard;},
+				cardButton:function(n,idx){return tlsButton(n,fmState(n,idx));}, available:available, report:report, save:save, top:top, root:root, active:active, paint:paint, schedule:schedule, finish:finishSave };
+		}
+		var quick = steerWorkspace();
 
 		if (tab === 'dev' && !data.blocker && data.installed) loadDevs();
 		[ connCard, warpCard, wfixCard, subCard, checkCard, routeCard ].forEach(function(n) { panes.conn.appendChild(n); });
@@ -65895,7 +67158,11 @@ return view.extend({
 			if (!data.blocker) {
 				steps.push(loadCustom);
 				steps.push(loadExcl);
-				if (subShow()) steps.push(loadSub);
+				if (subShow()) steps.push(function() {
+					// Opening the server list can finish this request before the startup sequence reaches it.
+					if (!subLoading && (!subData || subErr)) return loadSub();
+					return null;
+				});
 			}
 			var i = 0;
 			(function next() {
@@ -65918,8 +67185,14 @@ return view.extend({
 				flowEl.appendChild(E('div', { 'class': 'zm-refresh-banner zm-show' }, [ E('span', {}, lines) ]));
 			}).catch(function() {});
 		}
-		[ zm.rebootSlot(), mainCard, hostsWarn, flowEl, logEl, dnsCard, secCard, tabBar, panes.conn, panes.svc, panes.dev, panes.byp, panes.set ].forEach(function(n) { wrap.appendChild(n); });
+		routeCard.classList.add('sv-raw-route'); checkCard.classList.add('sv-raw-check');
+		panes.conn.classList.add('sv-connections');
+		[zm.rebootSlot(),quick.top,hostsWarn,flowEl,logEl,dnsCard,quick.root].forEach(function(n){ wrap.appendChild(n); });
+
+		// The initial reads run later, in sequence. Never offer an empty editor before they finish.
+		customLoading = exclLoading = !data.blocker;
 		renderAll();
+		quick.paint();
 		startSequence();
 
 		if (data.running) { lastAction = data.phase === 'remove' ? 'remove' : [ 'install', 'pkgs', 'awg', 'keys', 'tunnel' ].indexOf(data.phase) >= 0 ? 'install' : 'apply'; follow(); }
@@ -73996,6 +75269,83 @@ html.zm-theme-dark .zm-node:not(.zm-active) { background: #22272e; border-color:
 .zm-sec-grip:hover { opacity: .9; background: rgba(127,127,127,.18); }
 .zm-node.zm-dragging { opacity: .45; }
 @media (hover: none) { .zm-sec-grip { opacity: .7; } }
+/* Steer only. Container width also accounts for the standalone sidebar. */
+.zm-wrap.zm-steer-ux { container: steer / inline-size; min-width: 0; overflow-wrap: anywhere; gap: 12px; }
+#zmw-view .zm-wrap.zm-steer-ux { gap: 12px; }
+.zm-steer-ux .zm-st-mobile-version { display: none; }
+.zm-steer-ux .zm-st-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.zm-steer-ux .zm-st-head h3 { margin: 0 !important; }
+.zm-steer-ux .zm-st-version { font-size: 13px; color: var(--muted, inherit); }
+:is(#zmw-view, body) .zm-steer-ux .zm-st-head .zm-st-manage { margin-left: auto; }
+.zm-steer-ux .zm-st-manage::after { content: ' ▾'; }
+.zm-steer-ux .zm-st-manage[aria-expanded=true]::after { content: ' ▴'; }
+.zm-steer-ux .zm-st-overview .zm-row { margin: 6px 0; }
+.zm-steer-ux .zm-st-overview .zm-row .zm-label { min-width: 9em; }
+.zm-steer-ux .zm-st-overview .zm-row > span { min-width: 0; }
+.zm-steer-ux .zm-st-overview .zm-badge { white-space: normal; }
+.zm-steer-ux .zm-st-actions { border-top: 1px solid var(--border-2, #8885); padding-top: 14px; }
+:is(#zmw-view, body) .zm-steer-ux .zm-st-actions .cbi-button-remove { margin-left: auto; }
+.zm-steer-ux .zm-st-tools { display: flex; gap: 0 16px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+.zm-steer-ux .zm-st-field { display: flex; position: relative; flex: 1 1 220px; min-width: 0; align-items: center; }
+.zm-steer-ux .zm-st-field .zm-find-ico { position: absolute; left: 13px; pointer-events: none; }
+.zm-steer-ux .zm-st-field input.zm-st-search { box-sizing: border-box; flex: 1; width: 100%; max-width: none; height: 44px; margin: 0; min-width: 0; padding: 0 10px 0 38px; font-size: 14px; border: 1px solid var(--border-2,#8887); border-radius: 12px; background: var(--input-bg, transparent); color: inherit; }
+.zm-steer-ux .zm-st-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 13px; background: var(--surface-2,#8881); }
+.zm-steer-ux .zm-st-filters button, .zm-steer-ux .zm-st-reset {
+	appearance: none; min-height: 38px; margin: 0; padding: 4px 12px; border: 1px solid transparent; border-radius: 10px; font: inherit; font-size: 13px; font-weight: 600;
+	color: inherit; background: none; box-shadow: none; text-shadow: none; cursor: pointer;
+}
+.zm-steer-ux .zm-st-filters button:hover, .zm-steer-ux .zm-st-reset:hover { background: var(--surface-3,#8882); }
+.zm-steer-ux .zm-st-filters button[aria-pressed=true] { border-color: var(--a1,#7562da); background: var(--grad-soft,#7666ee20); }
+.zm-steer-ux .zm-st-filters span { font-variant-numeric: tabular-nums; margin-left: 6px; }
+.zm-steer-ux .zm-st-result { display: flex; align-items: center; gap: 5px; font-size: 13px; flex-basis: 100%; }
+.zm-steer-ux .zm-st-reset { text-decoration: underline; }
+.zm-steer-ux details > summary { cursor: pointer; min-height: 42px; box-sizing: border-box; padding: 10px 0; line-height: 1.5; font-weight: 600; }
+.zm-steer-ux .zm-st-help ul { margin: 0 0 10px; padding-left: 20px; line-height: 1.6; }
+.zm-steer-ux .zm-st-more { padding: 0 8px; }
+.zm-steer-ux .zm-st-auto { border-bottom: 1px solid var(--border-2,#8885); margin-bottom: 14px; }
+.zm-steer-ux :is(button,input,summary,[tabindex]):focus-visible { outline: 3px solid var(--a2,#438be6) !important; outline-offset: 2px; }
+.zm-steer-ux .zm-tabgrp .cbi-button:focus-visible { outline-offset: -3px; outline-color: currentColor !important; }
+.zm-steer-ux .zm-st-devices .zm-node-foot > span:first-child { white-space: normal; overflow-wrap: anywhere; }
+.zm-steer-ux .zm-node-foot .zm-lat { white-space: normal; min-width: 0; flex-shrink: 1; text-align: right; }
+.zm-steer-ux .zm-node .zm-node-name { overflow-wrap: anywhere; }
+@container steer (max-width: 760px) {
+	.zm-steer-ux .zm-tabsplit, #zmw-view .zm-steer-ux .zm-tabsplit { gap: 4px; }
+	.zm-wrap.zm-steer-ux .zm-tabsplit > .zm-tabgrp, #zmw-view .zm-steer-ux .zm-tabsplit > .zm-tabgrp {
+		width: 100%; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 4px; overflow: visible;
+	}
+	.zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button, #zmw-view .zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button {
+		grid-column: span 2; min-width: 0; min-height: 44px; padding: 6px 2px; font-size: 13px; white-space: normal; line-height: 1.2;
+	}
+	.zm-steer-ux .zm-tabsplit .zm-tabgrp > :is([data-pane=byp],[data-pane=set]).cbi-button,
+	#zmw-view .zm-steer-ux .zm-tabsplit .zm-tabgrp > :is([data-pane=byp],[data-pane=set]).cbi-button { grid-column: span 3; }
+	#zmw-view .zm-steer-ux .zm-actions .cbi-button, .zm-steer-ux .zm-seg .zm-seg-item { min-height: 44px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; }
+	.zm-steer-ux .zm-st-field, .zm-steer-ux .zm-st-filters { flex-basis: 100%; }
+	.zm-steer-ux .zm-st-field input.zm-st-search { font-size: 16px; }
+	.zm-steer-ux .zm-st-filters { margin-top: 10px; }
+	.zm-steer-ux .zm-st-filters button { flex: 1 1 auto; min-height: 44px; padding: 4px; }
+	:is(#zmw-view, body) .zm-steer-ux .zm-st-actions .cbi-button-remove { margin-left: 0; }
+	.zm-steer-ux .zm-st-version { order: 2; }
+	.zm-steer-ux .zm-st-head .zm-st-manage { order: 1; }
+	.zm-steer-ux .zm-st-overview .zm-row .zm-label { min-width: 0; }
+	.zm-steer-ux .zm-st-head .cbi-button, .zm-steer-ux .zm-find-open { min-height: 44px; }
+}
+@container steer (max-width: 480px) {
+	.zm-steer-ux .zm-nodes.zm-st-devices { grid-template-columns: minmax(0,1fr); }
+	.zm-steer-ux .zm-node .zm-node-foot { flex-wrap: wrap; row-gap: 2px; }
+}
+@container steer (max-width: 420px) {
+	.zm-steer-ux .zm-st-version { display: none; }
+	.zm-steer-ux .zm-st-mobile-version { display: block; flex-basis: 100%; font-size: 13px; }
+	#zmw-view .zm-steer-ux .zm-st-head button.zm-st-manage { min-height: 44px; padding: 6px 8px; font-size: 12px; }
+	.zm-steer-ux .zm-find-head { gap: 6px; }
+	.zm-steer-ux .zm-find-head .zm-find-open { font-size: 12px; padding: 4px 8px; }
+	.zm-steer-ux .zm-st-field input.zm-st-search::placeholder { font-size: 14px; }
+	.zm-steer-ux .zm-st-filters button { font-size: 12px; }
+	.zm-steer-ux .zm-st-filters span { display: block; margin: 2px 0 0; }
+
+	.zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button, #zmw-view .zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button { font-size: 12px; }
+}
+
 .zm-tabsplit { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 40px; margin: 4px 0 0; }
 .zm-tabsplit > .zm-tabgrp { margin: 0; }
 .zm-tabsplit.zm-tabs-one > .zm-tabgrp { flex: 1 1 100%; width: 100%; max-width: 100%; display: flex; }
@@ -75674,6 +77024,467 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-swrow.zm-swrow-off .zm-switch:hover, .zm-pg-row.zm-pg-row-lock .zm-switch:hover { outline-color: transparent; }
 .zm-zc-boot-tx { line-height: 1.4; }
 .zm-fo-sw > div:last-child { min-width: 0; }
+/* Steer · unified workspace. Keep other views and global components untouched. */
+
+.zm-steer-ux :is(.sv,.sv-dialog) {
+	--s-fg: var(--text,#19243a); --s-muted: var(--muted,#53617a); --s-box: var(--surface-solid,#fff);
+	--s-fill: var(--surface-2,#f4f6fb); --s-edge: var(--border-2,#dbe0e9); --s-line: var(--border,#e5e9f2);
+	--s-accent: #5550ce; --s-ok: #00765c; --s-bad: #b63229; --s-tint: #f0efff;
+	color: var(--s-fg); font: 14px/1.45 var(--font,system-ui,sans-serif); overflow-wrap:anywhere; min-width:0;
+}
+html.zm-theme-dark .zm-steer-ux :is(.sv,.sv-dialog) {
+	--s-accent:#b2b1ff; --s-ok:#54e2bc; --s-bad:#ff928e; --s-tint:#232544;
+	--s-muted:color-mix(in srgb,var(--muted,#94a0b6) 72%,var(--s-fg) 28%);
+}
+.zm-steer-ux :is(.sv,.sv-dialog) * { box-sizing:border-box; }
+.zm-steer-ux .sv { display:flex; flex-direction:column; gap:18px; }
+.zm-steer-ux :is(.sv,.sv-dialog) svg { width:19px; height:19px; stroke:currentColor; stroke-width:1.75; stroke-linejoin:round; stroke-linecap:round; fill:none; flex:none; }
+.zm-steer-ux :is(.sv,.sv-dialog) button {
+	display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:9px 14px; cursor:pointer;
+	border-radius:11px; background:none; border:1px solid transparent; box-shadow:none; color:inherit; font:inherit;
+	font-weight:550; margin:0; text-transform:none; white-space:normal; text-shadow:none; min-width:0; min-height:40px;
+}
+.zm-steer-ux :is(.sv,.sv-dialog) button:disabled { opacity:.58; cursor:default; }
+.zm-steer-ux :is(.sv,.sv-dialog) button:enabled:hover { background:var(--s-fill); }
+.zm-steer-ux :is(.sv,.sv-dialog) :is(input,select) {
+	border:1px solid var(--s-edge); background:var(--s-box); color:var(--s-fg); min-height:44px;
+	border-radius:11px; font:inherit; margin:0; padding:10px 12px; max-width:100%; min-width:0; box-shadow:none;
+}
+.zm-steer-ux .sv input { width:100%; flex:1; }
+.zm-steer-ux .sv input::placeholder { color:var(--s-muted); opacity:1; }
+.zm-steer-ux :is(.sv,.sv-dialog) :is(select,button,input):focus-visible { outline:3px solid var(--s-accent)!important; outline-offset:2px; }
+.zm-steer-ux :is(.sv,.sv-dialog) button.sv-main { background:#5752ce; color:white; box-shadow:0 2px 6px #4742c022; }
+.zm-steer-ux :is(.sv,.sv-dialog) button.sv-main:enabled:hover { background:#443ec3; }
+.zm-steer-ux :is(.sv,.sv-dialog) .sv-outline { border-color:var(--s-edge); }
+.zm-steer-ux .sv button.sv-link { color:var(--s-accent); padding-inline:5px; }
+.zm-steer-ux .sv button.sv-icon { padding:7px; color:var(--s-muted); width:40px; flex:none; }
+.zm-steer-ux .sv :is(.sv-copy,.sv-metric) { display:flex; flex-direction:column; min-width:0; gap:3px; align-items:flex-start; text-align:left; }
+.zm-steer-ux :is(.sv,.sv-dialog) strong { font-weight:650; color:inherit; }
+.zm-steer-ux .sv :is(.sv-muted,.sv-eyebrow,.sv-small,.sv-proto,.sv-count) { color:var(--s-muted); font-weight:450; font-size:13px; }
+.zm-steer-ux .sv :is(.sv-small,.sv-proto,.sv-count) { font-size:12px; }
+.zm-steer-ux .sv-top, .zm-steer-ux :is(.sv,.sv-dialog) :is(.sv-brand,.sv-spot,.sv-heading,.sv-toolbar,.sv-end,.sv-actions,.sv-chip,.sv-chips,.sv-change,.sv-line,.sv-steps,.sv-step,.sv-pager,.sv-device,.sv-setting,.sv-path) {
+	display:flex; flex-direction:row; gap:12px; flex-wrap:wrap; align-items:center; min-width:0;
+}
+.zm-steer-ux .sv-top { padding:12px 0 2px; }
+.zm-steer-ux .sv-top, .zm-steer-ux .sv :is(.sv-heading,.sv-setting,.sv-end) { justify-content:space-between; }
+.zm-steer-ux .sv .sv-brand strong { font-size:25px; letter-spacing:-.7px; }
+.zm-steer-ux .sv .sv-brand .zm-badge { white-space:normal; }
+.zm-steer-ux .sv .sv-mark { display:grid; place-items:center; border-radius:12px; height:39px; width:39px; color:#fff; background:linear-gradient(145deg,#8776fa,#493fc6); }
+.zm-steer-ux .sv .sv-mark svg { width:26px; height:26px; stroke-width:2.4; }
+.zm-steer-ux .sv .sv-segment { display:inline-flex; gap:3px; padding:3px; border-radius:13px; background:var(--s-fill); border:1px solid var(--s-edge); }
+.zm-steer-ux .sv .sv-segment button { border-radius:10px; min-height:34px; padding:5px 13px; font-size:13px; color:var(--s-muted); }
+.zm-steer-ux .sv .sv-segment button.sv-icon { padding:5px; width:40px; }
+.zm-steer-ux .sv .sv-segment button[aria-pressed=true] { background:var(--s-box); box-shadow:0 1px 5px #03071924; color:var(--s-fg); }
+.zm-steer-ux .sv :is(.sv-overview,.sv-panel) { background:var(--s-box); border:1px solid var(--s-line); border-radius:20px; box-shadow:0 4px 20px #11194607; }
+.zm-steer-ux .sv .sv-overview {
+	display:grid; grid-template-columns:1.3fr .85fr 1.15fr auto; gap:24px; align-items:center; padding:24px 28px;
+	background:linear-gradient(105deg,rgba(119,103,251,.135),transparent 58%),var(--s-box);
+}
+.zm-steer-ux .sv .sv-overview strong { font-size:16px; }
+.zm-steer-ux .sv .sv-spot { flex-wrap:nowrap; }
+.zm-steer-ux .sv .sv-spot strong { font-size:20px; line-height:1.25; }
+.zm-steer-ux .sv .sv-orb { width:54px; aspect-ratio:1; border-radius:18px; display:grid; place-items:center; background:#7771fc21; color:var(--s-accent); flex:none; }
+.zm-steer-ux .sv .sv-orb svg { width:32px; height:32px; stroke-width:1.45; }
+.zm-steer-ux .sv .sv-metric { border-left:1px solid var(--s-edge); padding-left:24px; }
+.zm-steer-ux .sv .sv-nav { display:flex; gap:12px; border-bottom:1px solid var(--s-edge); }
+.zm-steer-ux .sv .sv-nav button { padding:13px 15px; color:var(--s-muted); font-size:15px; position:relative; }
+.zm-steer-ux .sv .sv-nav button[aria-pressed=true] { color:var(--s-accent); }
+.zm-steer-ux .sv .sv-nav button[aria-pressed=true]::after { position:absolute; content:''; bottom:-2px; left:4px; right:4px; height:3px; border-radius:3px; background:currentColor; }
+.zm-steer-ux .sv .sv-panel { padding:26px; min-width:0; scroll-margin-top:85px; }
+.zm-steer-ux .sv .sv-panel > * + * { margin-top:18px; }
+.zm-steer-ux :is(.sv,.sv-dialog) h3 { margin:0; padding:0; font-size:22px; font-weight:675; letter-spacing:-.45px; line-height:1.35; color:inherit; }
+.zm-steer-ux .sv .sv-heading > .sv-copy { flex:1 1 270px; }
+.zm-steer-ux .sv .sv-search { flex:0 1 330px; display:flex; position:relative; align-items:center; min-width:0; }
+.zm-steer-ux .sv .sv-search svg { position:absolute; left:13px; color:var(--s-muted); pointer-events:none; }
+.zm-steer-ux .sv .sv-search input { padding-left:42px; }
+.zm-steer-ux .sv .sv-toolbar :is(.sv-search,input) { flex:1 1 210px; }
+.zm-steer-ux .sv .sv-filters { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
+.zm-steer-ux .sv .sv-filters button { min-height:36px; border-radius:20px; padding:7px 13px; color:var(--s-muted); font-size:13px; }
+.zm-steer-ux .sv .sv-filters button[aria-pressed=true] { color:var(--s-accent); background:var(--s-tint); }
+.zm-steer-ux .sv .sv-filters button[aria-pressed=true] .sv-count { color:inherit; }
+.zm-steer-ux .sv .sv-count { font-variant-numeric:tabular-nums; }
+.zm-steer-ux .sv :is(.sv-tiles,.sv-nodes) { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(224px,100%),1fr)); gap:12px; }
+.zm-steer-ux .sv :is(.sv-tile,.sv-node) { display:flex; align-items:center; min-width:0; border-radius:14px; border:1px solid var(--s-edge); background:var(--s-box); }
+.zm-steer-ux .sv :is(.sv-on,.sv-selected) { border-color:#8780f188; background:linear-gradient(110deg,#746df415,#8274ff09); }
+.zm-steer-ux .sv .sv-edited { box-shadow:inset 3px 0 0 var(--s-accent); }
+.zm-steer-ux .sv .sv-edited .sv-small { color:var(--s-accent); }
+.zm-steer-ux .sv button.sv-name { justify-content:flex-start; padding:14px 4px 14px 14px; flex:1; text-align:left; gap:11px; }
+.zm-steer-ux .sv .sv-name svg { opacity:0; flex:none; width:16px; color:var(--s-accent); }
+.zm-steer-ux .sv .sv-name:is(:hover,:focus-visible) svg { opacity:1; }
+.zm-steer-ux .sv .sv-logo { height:36px; width:36px; flex:none; font-size:13px; font-weight:750; display:grid; place-items:center; color:white; box-shadow:inset 0 0 0 1px #38385215; border-radius:11px; }
+.zm-steer-ux .sv button.sv-switch { padding:8px; min-width:58px; min-height:48px; margin-right:4px; }
+.zm-steer-ux .sv .sv-dot { display:flex; padding:3px; width:40px; height:23px; border-radius:20px; background:#858fa86b; }
+.zm-steer-ux .sv .sv-dot::before { content:''; width:17px; height:17px; background:white; border-radius:100%; box-shadow:0 1px 3px #0003; }
+.zm-steer-ux .sv button.sv-switch[aria-checked=true] .sv-dot { background:#6b60ea; justify-content:flex-end; }
+.zm-steer-ux .sv :is(.sv-note,.sv-warn) { padding:14px; display:flex; gap:10px; font-size:14px; color:var(--s-fg); border-radius:12px; background:var(--s-fill); }
+.zm-steer-ux .sv .sv-overviewbox .sv-warn, .zm-steer-ux .sv .sv-overviewbox .sv-note { margin-top:8px; }
+.zm-steer-ux .sv .sv-warn { background:#ef835b14; color:var(--s-bad); }
+.zm-steer-ux .sv .sv-change { position:sticky; bottom:14px; z-index:4; background:var(--s-box); padding:12px; border:1px solid var(--s-accent); border-radius:16px; box-shadow:0 14px 30px #03041d33; }
+.zm-steer-ux .sv .sv-change strong { margin-right:auto; }
+.zm-steer-ux .sv .sv-empty { text-align:center; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:14px; padding:28px 8px; color:var(--s-muted); }
+.zm-steer-ux .sv .sv-pager { justify-content:center; }
+.zm-steer-ux .sv .sv-node { align-items:center; padding:5px; }
+.zm-steer-ux .sv button.sv-choice { flex:1; padding:9px 3px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:5px 8px; }
+.zm-steer-ux .sv .sv-nodes .sv-choice .sv-copy { width:100%; }
+.zm-steer-ux .sv .sv-node .sv-copy { display:flex; flex-direction:row; align-items:center; gap:6px; flex-wrap:wrap; }
+.zm-steer-ux .sv .sv-latency { color:var(--s-muted); text-align:right; font-size:12px; font-variant-numeric:tabular-nums; }
+.zm-steer-ux .sv .sv-node .sv-error { color:var(--s-bad); }
+.zm-steer-ux .sv .sv-node :is(.sv-live,.sv-ok) { color:var(--s-ok); }
+.zm-steer-ux .sv .sv-node .sv-live { font-size:12px; }
+.zm-steer-ux .sv button.sv-fav[aria-pressed=true] svg { color:#dc981a; fill:#ffc052; }
+.zm-steer-ux .sv .sv-device, .zm-steer-ux .sv .sv-setting { border-top:1px solid var(--s-line); padding-top:16px; }
+.zm-steer-ux .sv .sv-setting .sv-copy, .zm-steer-ux .sv .sv-device .sv-copy { flex:1 1 200px; }
+.zm-steer-ux .sv .sv-path { background:var(--s-tint); padding:18px; border-radius:12px; font-size:16px; }
+.zm-steer-ux .sv .sv-verdict > * { display:flex; margin-top:12px; }
+.zm-steer-ux .sv .sv-verdict:empty { display:none; }
+.zm-steer-ux .sv .sv-steps { margin:16px 0; gap:6px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); }
+.zm-steer-ux .sv .sv-step { padding:12px 4px; border-top:3px solid var(--s-edge); gap:8px; color:var(--s-muted); }
+.zm-steer-ux .sv .sv-step.sv-current { border-color:var(--s-accent); color:var(--s-accent); font-weight:650; }
+.zm-steer-ux .sv .sv-step.sv-past { border-color:var(--s-ok); color:var(--s-ok); }
+.zm-steer-ux dialog.sv-dialog { width:min(440px,92vw); margin:auto; padding:22px; border-radius:20px; border:1px solid var(--s-edge); background:var(--s-box); box-shadow:0 20px 70px #080f2944; }
+.zm-steer-ux .sv-dialog::backdrop { background:#080d1b99; }
+.zm-steer-ux .sv-dialog .sv-actions { justify-content:flex-end; }
+.zm-steer-ux .sv-summary { margin:18px 0; max-height:50vh; overflow:auto; }
+.zm-steer-ux .sv-line { padding:10px 0; border-top:1px solid var(--s-line); }
+@container steer (max-width: 910px) {
+	.zm-steer-ux .sv .sv-overview { grid-template-columns:1fr 1fr; gap:14px; padding:18px; }
+	.zm-steer-ux .sv .sv-overview > button { grid-area:1/2; justify-self:end; }
+	.zm-steer-ux .sv .sv-metric { padding:0; border:none; }
+	.zm-steer-ux .sv .sv-metric strong { font-size:14px; }
+	.zm-steer-ux .sv .sv-nav { gap:3px; justify-content:space-between; }
+	.zm-steer-ux .sv .sv-nav button { font-size:13px; padding:12px 6px; }
+}
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv { gap:12px; }
+	.zm-steer-ux .sv-top { padding:8px 0; gap:6px; }
+	.zm-steer-ux .sv .sv-brand { gap:6px; }
+	.zm-steer-ux .sv .sv-brand strong { font-size:20px; }
+	.zm-steer-ux .sv .sv-mark { width:32px; height:32px; border-radius:10px; }
+	.zm-steer-ux .sv .sv-mark svg { width:21px; height:21px; }
+	.zm-steer-ux .sv .sv-segment button { min-height:40px; padding:4px 8px; font-size:12px; }
+	.zm-steer-ux .sv :is(button,input,select) { min-height:44px; }
+	.zm-steer-ux .sv :is(input,select) { font-size:16px; }
+	.zm-steer-ux .sv .sv-overview { padding:16px; gap:14px 5px; grid-template-columns:minmax(0,1fr) auto; border-radius:16px; }
+	.zm-steer-ux .sv .sv-overview > button { font-size:12px; padding:7px; gap:5px; }
+	.zm-steer-ux .sv .sv-orb { width:38px; border-radius:13px; }
+	.zm-steer-ux .sv .sv-orb svg { width:24px; height:24px; }
+	.zm-steer-ux .sv .sv-spot { gap:8px; }
+	.zm-steer-ux .sv .sv-spot strong { font-size:16px; }
+	.zm-steer-ux .sv :is(.sv-eyebrow,.sv-metric strong) { font-size:12px; }
+	.zm-steer-ux .sv .sv-nav {
+		order:20; position:sticky; z-index:5; bottom:0; margin-top:auto; padding:5px 2px max(5px,env(safe-area-inset-bottom));
+		border-radius:17px 17px 0 0; background:var(--s-box); border:1px solid var(--s-edge); box-shadow:0 -4px 16px #0e142b12;
+		display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:0;
+	}
+	.zm-steer-ux .sv .sv-nav button { display:flex; flex-direction:column; font-size:clamp(10px,2.85cqw,12px); padding:6px 0; gap:4px; letter-spacing:-.25px; }
+	.zm-steer-ux .sv .sv-nav button[aria-pressed=true] { background:var(--s-tint); }
+	.zm-steer-ux .sv .sv-nav button[aria-pressed=true]::after { display:none; }
+	.zm-steer-ux .sv .sv-panel { padding:16px; border-radius:16px; }
+	.zm-steer-ux .sv .sv-panel > * + * { margin-top:13px; }
+	.zm-steer-ux .sv h3 { font-size:19px; }
+	.zm-steer-ux .sv .sv-heading > .sv-search { flex-basis:100%; }
+	.zm-steer-ux .sv :is(.sv-tiles,.sv-nodes) { gap:7px; }
+	.zm-steer-ux .sv .sv-name svg { opacity:.68; }
+	.zm-steer-ux .sv button.sv-name { padding:10px; }
+	.zm-steer-ux .sv .sv-filters { gap:4px; }
+	.zm-steer-ux .sv .sv-filters button { min-height:44px; font-size:12px; padding:5px 8px; gap:5px; }
+	.zm-steer-ux .sv .sv-change { padding:8px; gap:4px; bottom:calc(68px + env(safe-area-inset-bottom)); }
+	.zm-steer-ux .sv .sv-change strong { width:100%; font-size:13px; }
+	.zm-steer-ux .sv .sv-change button { padding:5px 6px; font-size:12px; flex:1 1 auto; }
+	.zm-steer-ux .sv .sv-columns { display:none; }
+	.zm-steer-ux .sv .sv-table .sv-proto { grid-column:1; }
+	.zm-steer-ux .sv .sv-table .sv-latency { grid-column:2; grid-row:1/3; }
+	.zm-steer-ux .sv .sv-device select { width:100%; }
+	.zm-steer-ux .sv .sv-step { font-size:12px; flex-direction:column; gap:3px; text-align:center; }
+	.zm-steer-ux .sv :is(.sv-actions,.sv-toolbar) { gap:6px; }
+	.zm-steer-ux .sv .sv-actions button { padding:6px 8px; font-size:13px; }
+	.zm-steer-ux .sv .sv-toolbar > input { flex-basis:100%; }
+}
+@container steer (max-width: 370px) {
+	.zm-steer-ux .sv .sv-overview { padding:12px; }
+	.zm-steer-ux .sv .sv-orb { display:none; }
+	.zm-steer-ux .sv .sv-step { font-size:10px; }
+	.zm-steer-ux .sv .sv-filters { gap:2px; }
+	.zm-steer-ux .sv .sv-filters button { padding:4px; }
+	.zm-steer-ux .sv .sv-nav button { font-size:10px; }
+}
+.zm-steer-ux .sv-status { font-weight:550; color:var(--s-accent); margin-block:2px; }
+.zm-steer-ux .sv-status:empty { display:none; }
+.zm-steer-ux .sv .sv-steps { align-items:start; }
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv .sv-segment button { min-height:44px; }
+	.zm-steer-ux .sv .sv-choice { scroll-margin-block:90px; }
+	.zm-steer-ux .sv .sv-panel button { scroll-margin-block:100px; }
+	.zm-steer-ux .sv .sv-nav button { font-size:clamp(10.5px,3cqw,12px); letter-spacing:-.4px; }
+	.zm-steer-ux .sv .sv-nav button:nth-child(3), .zm-steer-ux .sv .sv-nav button:last-child { font-size:clamp(10px,2.95cqw,12px); }
+}
+.zm-steer-ux .sv .sv-diagnostic { padding:14px; border-radius:14px; background:var(--s-fill); }
+.zm-steer-ux .sv .sv-diagnostic .sv-heading strong { font-size:16px; }
+.zm-steer-ux .sv .sv-diagnostic .sv-warn { margin-top:12px; }
+.zm-steer-ux .sv .sv-diagnostic .sv-small { font-size:13px; color:var(--s-fg); }
+.zm-steer-ux .sv .sv-diagnostic .sv-small:empty { display:none; }
+.zm-steer-ux .sv .sv-diagnostic > .sv-muted { display:block; margin-top:10px; }
+.zm-steer-ux .sv .sv-diagnostic svg { align-self:center; }
+.zm-steer-ux .sv .sv-brand .zm-badge { max-width:100%; }
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv button.sv-icon, .zm-steer-ux .sv .sv-segment button.sv-icon { width:44px; min-height:44px; }
+	.zm-steer-ux .sv .sv-steps { grid-template-columns:1.15fr 1fr 1.15fr 1fr; }
+	.zm-steer-ux .sv .sv-overview { grid-template-columns: minmax(0,1fr) minmax(0,.9fr); }
+	.zm-steer-ux .sv .sv-eyebrow { font-size:11.5px; }
+}
+@container steer (max-width: 370px) {
+	.zm-steer-ux .sv .sv-overview { grid-template-columns:minmax(0,1fr) 116px; }
+	.zm-steer-ux .sv .sv-toolbar select { flex:1 1 124px; padding-left:6px; padding-right:16px; font-size:13px; }
+	.zm-steer-ux .sv .sv-toolbar > input { flex-basis:100%; }
+}
+
+.zm-steer-ux .sv-space, .zm-steer-ux .sv-native { min-width:0; }
+.zm-steer-ux.sv-unified .sv-space { display:flex; flex-direction:column; gap:14px; }
+.zm-steer-ux .sv-space > [hidden], .zm-steer-ux.sv-unified .sv-native > .zm-tabsplit,
+.zm-steer-ux.sv-unified .sv-native:not([data-area=settings]) > .zm-st-overview,
+.zm-steer-ux.sv-unified .sv-native .zm-st-head .zm-badge { display:none !important; }
+.zm-steer-ux.sv-unified .sv-native > :last-child { margin-bottom:0; }
+.zm-steer-ux.sv-unified .sv-native .zm-card { margin-bottom:14px; }
+.zm-steer-ux .sv-status { position:sticky; top:8px; z-index:6; align-self:center; padding:9px 16px; color:var(--text,#fff); background:var(--surface-solid,#20293d); border-radius:14px; box-shadow:0 6px 26px #050a1922; }
+.zm-steer-ux .sv .sv-disclosure { text-align:left; justify-content:flex-start; min-height:46px; gap:10px; background:var(--s-box); border-color:var(--s-line); border-radius:13px; font-size:14px; }
+.zm-steer-ux .sv .sv-disclosure svg { color:var(--s-accent); }
+.zm-steer-ux .sv .sv-disclosure svg:last-child { margin-left:auto; transform:rotate(90deg); }
+.zm-steer-ux .sv .sv-disclosure[aria-expanded=true] { border-color:var(--s-accent); background:var(--s-tint); }
+.zm-steer-ux .sv .sv-disclosure[aria-expanded=true] svg:last-child { transform:rotate(-90deg); }
+.zm-steer-ux .sv .sv-disclosure, .zm-steer-ux .sv-top { scroll-margin-block:82px; }
+.zm-steer-ux .sv .sv-nodes { grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); }
+.zm-steer-ux .sv .sv-node { display:flex; flex-direction:column; align-items:stretch; padding:6px; min-width:0; gap:3px; }
+.zm-steer-ux .sv .sv-selected { border-color:#8e87f5; }
+.zm-steer-ux .sv .sv-node-top { display:flex; align-items:center; flex:1; min-width:0; }
+.zm-steer-ux .sv .sv-node-top .sv-choice { text-align:left; min-width:0; align-self:stretch; }
+.zm-steer-ux .sv .sv-node-top .sv-copy { overflow-wrap:anywhere; }
+.zm-steer-ux .sv .sv-node .sv-live { padding:2px 6px; background:#0ca88719; border-radius:6px; }
+.zm-steer-ux .sv button.sv-tls { justify-content:flex-start; width:100%; min-height:39px; color:var(--s-muted); background:var(--s-fill); font-size:12px; padding:6px 10px; gap:6px; }
+.zm-steer-ux .sv .sv-tls svg { width:16px; height:16px; }
+.zm-steer-ux .sv .sv-tls .sv-fm-value { margin-left:auto; color:var(--s-fg); font-weight:650; }
+.zm-steer-ux .sv .sv-tls[data-fm=on] { background:#0aa98014; }
+.zm-steer-ux .sv .sv-tls[data-fm=on] :is(svg:first-child,.sv-fm-value) { color:var(--s-ok); }
+.zm-steer-ux .sv .sv-tls[aria-haspopup]:enabled:hover { background:var(--s-tint); color:var(--s-accent); }
+/* Header and data share column widths, even without TLS or error actions. */
+.zm-steer-ux .sv .sv-servers {
+	--sv-gutter:40px;
+	--sv-cell-inset:4px;
+	--sv-tls-column:235px;
+	--sv-row-gap:7px;
+	--sv-fields:minmax(0,1.6fr) minmax(0,1fr) minmax(0,1fr);
+}
+.zm-steer-ux .sv .sv-columns, .zm-steer-ux .sv .sv-table .sv-choice {
+	display:grid; grid-template-columns:var(--sv-fields); column-gap:8px; text-align:left;
+}
+.zm-steer-ux .sv .sv-columns {
+	--sv-edge-inset:calc(var(--sv-gutter) + var(--sv-cell-inset));
+	padding:10px calc(var(--sv-edge-inset) + var(--sv-tls-column) + var(--sv-row-gap)) 10px var(--sv-edge-inset);
+	color:var(--s-muted); background:var(--s-fill); font-size:12px; border-radius:10px; margin-bottom:-16px;
+}
+.zm-steer-ux .sv .sv-columns > :last-child { text-align:right; }
+.zm-steer-ux .sv .sv-table .sv-node {
+	display:grid; grid-template-columns:minmax(0,1fr) var(--sv-tls-column); align-items:center;
+	gap:var(--sv-row-gap); padding:5px 0; border-radius:0; border-width:0 0 1px; min-height:54px;
+}
+.zm-steer-ux .sv .sv-table .sv-node-top {
+	display:grid; grid-template-columns:var(--sv-gutter) minmax(0,1fr) var(--sv-gutter);
+}
+.zm-steer-ux .sv .sv-table .sv-choice {
+	border-inline:0; padding-inline:var(--sv-cell-inset); width:100%;
+}
+.zm-steer-ux .sv .sv-table .sv-node-top .sv-icon { width:var(--sv-gutter); }
+.zm-steer-ux .sv-native-node { display:flex; flex-direction:column; gap:5px; min-width:0; }
+.zm-steer-ux .sv-native-node .zm-node { flex:1; }
+.zm-steer-ux dialog.sv-fm { width:min(475px,calc(100vw - 24px)); max-width:100%; padding:24px; max-height:93vh; max-height:93dvh; overflow:auto; overscroll-behavior:contain; }
+.zm-steer-ux .sv-fm .sv-fm-meta { display:flex; align-items:center; gap:7px; color:var(--s-accent); font-weight:650; font-size:12px; margin-bottom:9px; }
+.zm-steer-ux .sv-fm .sv-fm-name { margin:5px 0 11px; font-size:16px; }
+.zm-steer-ux .sv-fm .sv-fm-options { display:grid; gap:7px; margin:17px 0 12px; }
+.zm-steer-ux .sv-fm .sv-fm-options label { display:flex; gap:10px; align-items:center; cursor:pointer; padding:12px; margin:0; min-height:48px; border:1px solid var(--s-edge); border-radius:12px; color:inherit; }
+.zm-steer-ux .sv-fm .sv-fm-options label:has(:checked) { background:var(--s-tint); border-color:var(--s-accent); }
+.zm-steer-ux .sv-fm .sv-fm-options label .sv-muted { margin-left:auto; font-size:12px; text-align:right; }
+.zm-steer-ux .sv-fm .sv-fm-options input[type=radio] { appearance:auto; flex:none; margin:0; padding:0; width:18px; height:18px; min-height:18px; accent-color:var(--s-accent); }
+.zm-steer-ux .sv-fm .sv-fm-result { margin:12px 0; font-weight:600; }
+.zm-steer-ux .sv-fm [data-tone=ok] { color:var(--s-ok); }
+.zm-steer-ux .sv-fm [data-tone=bad] { color:var(--s-bad); }
+.zm-steer-ux .sv-fm .sv-actions { gap:7px; margin-top:17px; }
+.zm-steer-ux .sv-fm .sv-actions button { padding:8px 11px; min-height:44px; }
+@container steer (max-width: 1030px) {
+	.zm-steer-ux .sv .sv-nav { gap:3px; justify-content:space-between; }
+	.zm-steer-ux .sv .sv-nav button { font-size:13px; padding:12px 6px; }
+}
+@container steer (max-width: 820px) {
+	.zm-steer-ux .sv .sv-nav button { flex-direction:column; gap:5px; font-size:12px; padding:9px 4px; }
+	.zm-steer-ux .sv .sv-table .sv-node { grid-template-columns:minmax(0,1fr); align-items:stretch; }
+	.zm-steer-ux .sv .sv-columns { display:none; }
+}
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv .sv-servers { --sv-gutter:44px; --sv-fields:minmax(0,1.4fr) minmax(0,1fr); }
+	.zm-steer-ux.sv-unified .sv-space { gap:11px; }
+	.zm-steer-ux .sv-navigation { position:sticky; bottom:0; z-index:8; order:15; margin-top:auto; }
+	.zm-steer-ux .sv .sv-nav { position:static; grid-template-columns:repeat(6,minmax(0,1fr)); gap:0; }
+	.zm-steer-ux .sv .sv-nav button:nth-child(n) { font-size:clamp(10px,2.52cqw,12px); letter-spacing:-.3px; padding:7px 0; }
+	.zm-steer-ux .sv .sv-toolbar select { flex:1 1 124px; font-size:13px; padding-left:8px; }
+	.zm-steer-ux .sv .sv-toolbar .sv-search { flex-basis:100%; }
+	.zm-steer-ux .sv .sv-node button.sv-tls { font-size:13px; min-height:44px; }
+	.zm-steer-ux .sv .sv-node button.sv-choice { min-height:54px; }
+	.zm-steer-ux .sv-native { padding-bottom:12px; }
+	.zm-steer-ux .sv-native :is(button,input,textarea,select) { scroll-margin-block:84px; }
+	.zm-steer-ux .sv .sv-top button { min-height:44px; }
+	.zm-steer-ux dialog.sv-fm { padding:19px; }
+	.zm-steer-ux .sv-fm .sv-actions { display:grid; grid-template-columns:1fr 1fr; }
+	.zm-steer-ux .sv-fm [data-quick=fm-test] { grid-column:1/-1; grid-row:1; }
+	.zm-steer-ux .sv-top button.sv-outline { padding:6px 9px; font-size:13px; }
+}
+@container steer (max-width: 420px) {
+	.zm-steer-ux .sv .sv-nav { display:flex; gap:0; justify-content:space-between; }
+	.zm-steer-ux .sv .sv-nav button:nth-child(n) { flex:1 0 auto; font-size:clamp(9px,2.65cqw,11px); letter-spacing:-.45px; }
+	.zm-steer-ux .sv .sv-toolbar .sv-segment { margin-left:auto; }
+}
+.zm-steer-ux.sv-unified [data-area=servers] .sv-connections > :is(.sv-raw-route,.sv-raw-check),
+.zm-steer-ux.sv-unified [data-area=route] .sv-connections > :not(.sv-raw-route,.sv-raw-check) { display:none !important; }
+.zm-steer-ux .sv button.sv-filter-btn { display:none; }
+.zm-steer-ux dialog.sv-dialog[open] { position:fixed; inset:0; margin:auto; height:fit-content; }
+.zm-steer-ux .sv-fm .sv-muted { font-weight:400; color:var(--s-muted); font-size:13px; }
+.zm-steer-ux .sv-fm .sv-fm-options label strong { white-space:nowrap; }
+.zm-steer-ux .sv-fm .sv-fm-options label:has(:disabled) { cursor:default; opacity:.72; }
+.zm-steer-ux .sv-fm .sv-fm-options input[type=radio] { background:none!important; border:0!important; box-shadow:none!important; }
+.zm-steer-ux .sv .sv-servers > .sv-muted:last-child { display:block; font-size:12px; }
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv button.sv-filter-btn { display:inline-flex; font-size:13px; padding:6px 9px; gap:5px; }
+	.zm-steer-ux .sv button.sv-filter-btn[aria-expanded=true] { color:var(--s-accent); background:var(--s-tint); }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:7px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar .sv-search { min-width:0; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar input { padding-left:34px; font-size:16px; }
+	.zm-steer-ux .sv .sv-servers:not(.sv-expanded) :is(.sv-toolbar select,.sv-toolbar .sv-segment,.sv-filters) { display:none; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar .sv-segment { grid-area:2/2; justify-self:end; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar [data-quick=tls-filter] { grid-column:1/-1; }
+	.zm-steer-ux .sv .sv-servers .sv-heading { gap:8px; }
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-copy { flex-basis:100%; flex-direction:row; align-items:center; justify-content:space-between; }
+	.zm-steer-ux .sv .sv-servers .sv-heading h3 { font-size:18px; }
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-copy .sv-muted { text-align:right; font-size:12px; max-width:48%; }
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-actions { width:100%; }
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-main { flex:1; padding-inline:4px; }
+	.zm-steer-ux .sv .sv-overview { padding:11px 13px; gap:9px; grid-template-columns:minmax(0,1fr) auto; }
+	.zm-steer-ux .sv .sv-overview .sv-metric { flex-direction:column; gap:0; padding:0; }
+	.zm-steer-ux .sv .sv-overview > button { padding:6px 9px; }
+	.zm-steer-ux .sv .sv-overview .sv-metric strong { font-size:12px; }
+	.zm-steer-ux .sv-top { padding:0; flex-wrap:nowrap; }
+	.zm-steer-ux .sv-top .sv-brand { gap:7px; flex-wrap:nowrap; }
+	.zm-steer-ux .sv-top .sv-brand .zm-badge { font-size:11px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar .sv-search svg { left:9px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar select { width:100%; }
+}
+@container steer (max-width: 370px) {
+	.zm-steer-ux .sv-top button.sv-outline svg { display:none; }
+	.zm-steer-ux .sv-top button.sv-outline { font-size:12px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar .sv-search input::placeholder { font-size:13px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar [data-quick=filters] svg { display:none; }
+	.zm-steer-ux .sv-fm .sv-fm-options label { padding:10px 8px; gap:7px; }
+}
+
+.zm-steer-ux .zm-sec-grip { right:10px; }
+
+#zmw-view .zm-wrap.zm-steer-ux > dialog.sv-dialog[open] { margin:auto !important; }
+.zm-steer-ux .sv .sv-tls svg.sv-manual { color:var(--s-accent); width:14px; height:14px; }
+.zm-steer-ux .sv .sv-node .sv-tls { gap:5px; }
+.zm-steer-ux .sv .sv-tls[data-fm=na] { flex-wrap:wrap; }
+.zm-steer-ux .sv .sv-nav button { scroll-margin-block:86px; }
+.zm-steer-ux .sv .sv-nav button[aria-pressed=true]:focus-visible { outline-offset:-2px; }
+.zm-steer-ux .sv .sv-servers .sv-node .sv-choice { justify-content:space-between; }
+.zm-steer-ux .sv-fm .sv-fm-options label { user-select:none; }
+.zm-steer-ux .sv-fm .sv-fm-options label:focus-within { outline:2px solid var(--s-accent); outline-offset:1px; }
+.zm-steer-ux .sv-fm .sv-fm-result:not(:empty) { padding:9px 10px; border-radius:11px; background:var(--s-fill); }
+.zm-steer-ux .sv .sv-servers .sv-reset { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+.zm-steer-ux .sv .sv-servers .sv-reset button { font-size:12px; min-height:32px; border-radius:14px; background:var(--s-tint); }
+@container steer (min-width:691px) {
+	.zm-steer-ux .sv .sv-servers .sv-reset {display:none;}
+}
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv .sv-servers .sv-reset button {min-height:44px;}
+}
+
+@container steer (max-width: 690px) {
+	.zm-wrap.zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button, #zmw-view .zm-steer-ux .zm-tabsplit .zm-tabgrp > .cbi-button { min-height:45px !important; }
+}
+/* Editing and navigation must remain reachable together. */
+.zm-steer-ux .sv-top .sv-brand strong,
+.zm-steer-ux .sv-top button.sv-outline { flex:none; white-space:nowrap; }
+.zm-steer-ux .sv .sv-brand .zm-badge { min-width:0; flex-shrink:1; overflow-wrap:normal; }
+.zm-steer-ux .sv .sv-static { display:flex; align-items:center; flex:1; min-width:0; gap:11px; padding:14px 4px 14px 14px; }
+.zm-steer-ux .sv .sv-name svg { opacity:.76; }
+.zm-steer-ux .sv .sv-tiles { grid-template-columns:repeat(auto-fill,minmax(min(256px,100%),1fr)); }
+.zm-steer-ux .sv .sv-tiles .sv-copy { flex:1; }
+.zm-steer-ux .sv .sv-tiles .sv-copy > * { max-width:100%; overflow-wrap:anywhere; }
+.zm-steer-ux .sv .sv-step { align-self:stretch; align-content:start; }
+.zm-steer-ux .sv .sv-verdict { scroll-margin-block:96px; }
+.zm-steer-ux .sv .sv-path > * { min-width:0; }
+.zm-steer-ux .sv .sv-device select { min-width:0; max-width:100%; }
+.zm-steer-ux .sv .sv-setting > .sv-b { min-width:125px; }
+.zm-steer-ux .sv .sv-setting > .sv-link { justify-content:flex-start; }
+.zm-steer-ux .sv .sv-change .sv-b, .zm-steer-ux .sv-dialog button { min-height:44px; }
+.zm-steer-ux .sv-dialog { max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px); overflow:auto; overscroll-behavior:contain; }
+.zm-steer-ux .sv-dialog .sv-actions { flex-wrap:wrap; }
+.zm-steer-ux .sv-dialog .sv-summary { max-height:min(50vh,320px); }
+.zm-steer-ux .sv-native .zm-st-more:not([open]) > button { display:none !important; }
+.zm-steer-ux .sv-native .zm-st-more > summary { min-height:44px; line-height:44px; cursor:pointer; }
+.zm-steer-ux .sv-native .zm-st-more[open] { max-width:100%; }
+.zm-steer-ux .sv-native .zm-st-more[open] button { max-width:100%; white-space:normal; }
+@container steer (max-width: 690px) {
+	.zm-steer-ux .sv-navigation { bottom:var(--sv-dock,0px); }
+	.zm-steer-ux .sv .sv-static { padding:10px; }
+	.zm-steer-ux .sv .sv-nav button:nth-child(n) { min-width:44px; }
+	.zm-steer-ux .sv .sv-change { display:grid; grid-template-columns:auto minmax(0,1fr); bottom:calc(74px + env(safe-area-inset-bottom)); gap:5px; }
+	.zm-steer-ux .sv .sv-change strong { grid-column:1/-1; }
+	.zm-steer-ux .sv .sv-change .sv-b { min-height:44px; padding:5px 7px; }
+	.zm-steer-ux .sv .sv-setting { gap:8px; }
+	.zm-steer-ux .sv .sv-setting .sv-copy { flex:1 1 152px; }
+	.zm-steer-ux .sv .sv-setting > .sv-b { min-width:100px; padding-inline:8px; font-size:13px; }
+	.zm-steer-ux .sv .sv-device { display:grid; grid-template-columns:20px minmax(0,1fr); gap:8px 12px; }
+	.zm-steer-ux .sv .sv-device select { grid-column:1/-1; scroll-margin-block:92px; }
+	.zm-steer-ux .sv .sv-diagnostic .sv-heading > .sv-copy { flex-basis:145px; }
+	.zm-steer-ux .sv .sv-diagnostic .sv-heading > button { font-size:13px; padding-inline:9px; }
+	.zm-steer-ux .sv-native .zm-actions input[aria-label="MAC или IP устройства"] { flex-basis:100% !important; min-width:0 !important; }
+	.zm-steer-ux .sv-dialog:not(.sv-fm) .sv-actions { gap:8px; }
+	.zm-steer-ux .sv-dialog:not(.sv-fm) .sv-actions button { min-height:44px; padding:8px 10px; }
+	.zm-steer-ux .sv .sv-steps { grid-template-columns:repeat(4,minmax(0,1fr)); }
+	.zm-steer-ux .sv .sv-step { font-size:clamp(11px,3.3cqw,13px); padding:9px 0; gap:4px; white-space:nowrap; }
+	.zm-steer-ux .sv .sv-step > :first-child { font-size:13px; }
+	.zm-steer-ux .sv .sv-actions button { min-height:44px; }
+}
+@container steer (max-width: 370px) {
+	.zm-steer-ux .sv .sv-brand .zm-badge { padding:4px 8px; line-height:1.25; }
+	.zm-steer-ux .sv .sv-change .sv-main svg { display:none; }
+	.zm-steer-ux .sv .sv-change .sv-b { padding-inline:4px; }
+	.zm-steer-ux .sv .sv-servers .sv-toolbar select { font-size:12px; }
+	.zm-steer-ux .sv .sv-setting .sv-copy { flex-basis:100%; }
+	.zm-steer-ux .sv .sv-setting > button { width:100%; }
+	.zm-steer-ux .sv .sv-setting > button.sv-link { background:var(--s-fill); justify-content:center; }
+	.zm-steer-ux .sv-dialog:not(.sv-fm) { padding:16px; }
+	.zm-steer-ux .sv .sv-steps { gap:3px; }
+}
+
+.zm-steer-ux .sv .sv-toolbar [data-quick=source] { flex:1 1 173px; min-width:min(100%,165px); }
+@container steer (max-width: 370px) {
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-main svg { display:none; }
+	.zm-steer-ux .sv .sv-servers .sv-heading .sv-main { font-size:12px; }
+}
+
+/* Keep the navigation geometry in sync with its container, including reduced motion. */
+.zm-steer-ux .sv .sv-nav,
+.zm-steer-ux .sv .sv-nav * { transition-property:color,background-color,border-color; }
+.zmw-view:has(.zm-steer-ux.sv-unified) { transition-property:background-color,color; }
+/* Let the sticky tab bar reach the viewport edge even when a section is empty. */
+@media (max-width: 760px) {
+	body.zmw-body:has(.zmw-view .zm-steer-ux.sv-unified),
+	.zmw-shell:has(.zmw-view .zm-steer-ux.sv-unified) { min-height:100dvh; }
+	/* Reserve the same space on short and long tabs without overriding modal scroll locks. */
+	body.zmw-body:has(.zmw-view .zm-steer-ux.sv-unified):not(.zmw-locked,.zmw-drawer-open) { overflow-y:scroll; }
+	.zmw-view:has(.zm-steer-ux.sv-unified) { display:flex; flex-direction:column; padding-bottom:0; }
+	.zmw-view:has(.zm-steer-ux.sv-unified) + .zmw-foot:empty { display:none; }
+	.zmw-view .zm-steer-ux.sv-unified,
+	.zmw-view .zm-steer-ux.sv-unified .sv-space { flex:1 0 auto; }
+}
+
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/style.css'
 

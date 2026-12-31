@@ -86,9 +86,9 @@ window.connection = function(busy) {
                     if label == "Туннель":
                         self.page.get_by_role("button", name="Use demo").click()
                     self.assertEqual(self.page.locator("[aria-checked=true]").inner_text(), label)
-                    self.assertEqual(self.page.locator("summary").is_visible(), label == "VPN")
+                    self.assertEqual(self.page.locator("summary").filter(has_text="Фрагментация TLS").is_visible(), label == "VPN")
                     if label == "VPN":
-                        self.page.locator("summary").click()
+                        self.page.locator("summary").filter(has_text="Фрагментация TLS").click()
                         self.assertEqual(self.page.get_by_label("Режим fm").input_value(), "on")
                 expected = ["warp", "vpn", "iface:tunDemo", "vpn", "masque", "vpn"]
                 self.assertEqual(self.page.evaluate("calls"), [["sub_exit", v] for v in expected])
@@ -99,7 +99,7 @@ window.connection = function(busy) {
         self.page.get_by_role("radio", name="MASQUE").press("Enter")
         self.assertEqual(self.page.evaluate("calls"), [])
         self.assertEqual(self.page.locator("[aria-checked=true]").inner_text(), "VPN")
-        self.page.locator("summary").click()
+        self.page.locator("summary").filter(has_text="Фрагментация TLS").click()
         self.assertTrue(self.page.get_by_label("Режим fm").is_disabled())
 
     def mount(self, rules=None, locked=False, section="main", support=True):
@@ -118,7 +118,7 @@ window.connection = function(busy) {
             self.payload["fm"] = rules or {}
         self.page.evaluate("args => mount(...args)", [self.payload, section, locked])
         if support:
-            self.page.locator("summary").click()
+            self.page.locator("summary").filter(has_text="Фрагментация TLS").click()
             self.node = self.page.get_by_label("Узел VLESS")
             self.mode = self.page.get_by_label("Режим fm")
             self.apply = self.page.get_by_role("button", name="Применить fm")
