@@ -1636,6 +1636,7 @@ _st_sub_via_clear() { _zmL steer2 && _st_sub_via_clear "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 steer_sub_status() { _zmL steer2 && steer_sub_status "$@"; }
+steer_sub_scan() { _zmL steer2 && steer_sub_scan "$@"; }
 steer_sub_tcp() { _zmL steer2 && steer_sub_tcp "$@"; }
 _st_bind() { _zmL steer2 && _st_bind "$@"; }
 _st_sec_ok() { _zmL steer2 && _st_sec_ok "$@"; }
@@ -7283,6 +7284,7 @@ _stl_ver_ok() {
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() {
 	local o v=""
+	[ -z "$_ST_SCAN_VERSION" ] || { printf '%s\n' "$_ST_SCAN_VERSION"; return 0; }
 	if [ -S "$STL_SOCK" ]; then
 		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
 		o="$(_stl_ctl_unwrap "$o")"
@@ -9787,12 +9789,12 @@ steer_action() {
 			w="${mode#?}"; w="${w%%\~*}"; mode="${mode#?$w?}"
 			_st_sec_ok "$w" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
 			case "$action" in
-				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
+				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|sub_scan|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
 				*) echo '{"error":"это действие общее для всех секций"}'; return 1 ;;
 			esac
-			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
+			( _st_bind "$w" "$action"; steer_action "$action" "$mode" ); return $? ;;
 	esac
-	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
+	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron|sub_status|sub_probe|sub_tcp|sub_scan) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
 	case "$action" in
 		install|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_lat|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -9938,6 +9940,7 @@ steer_action() {
 			;;
 		sub_probe) steer_sub_probe "$mode" ;;
 		sub_tcp) steer_sub_tcp "$mode" ;;
+		sub_scan) steer_sub_scan "$mode" ;;
 		lat_mode)
 			case "$mode" in
 				real) mkdir -p "$ST_DIR"; echo real > "$ST_LAT_MODE" ;;
@@ -44867,6 +44870,182 @@ _st_nodes_json() {
 		END { printf "],\"usable\":%d,\"skipped\":%d,\"skipped_reasons\":%s,\"fail\":%s,\"nomod\":%s}", NR, sk + 0, (rs == "" ? "[]" : rs), (fl == "" ? "[]" : fl), (nm == "" ? "[]" : nm) }' "$1"
 }
 
+# Одно поколение списка, параметров и модулей. В ответ не попадают
+# содержимое подписки и отпечатки её ключей. При отсутствии sha256sum
+# остаётся совместимый поузловой режим.
+_st_scan_rev() {
+	local h
+	command -v cmp >/dev/null && command -v sha256sum >/dev/null || return 1
+	[ -s "$ST_SUB" ] && [ -s "$ST_SUB_NODES" ] || return 1
+	h="$( {
+		LC_ALL=C ls -ind "$ST_SUB" "$STL_SPEC" "$STL_STATE_J" "$ST_NOPQ_ON" "$ST_VDIR/sub.insecure" \
+			"$STL_PLUG/vless/plugin.json" "$STL_PLUG/proxy/plugin.json" "$STL_PLUG/hysteria2/plugin.json" 2>/dev/null
+		sha256sum "$ST_SUB_NODES" "$ST_VDIR/sub.fm" "$ST_SUB_HIDE" "$ST_SUB_EXCL" 2>/dev/null
+	} | sha256sum 2>/dev/null)"
+	[ -n "$h" ] && printf '%s' "${h%% *}"
+}
+
+_st_scan_limit() {
+	# Консервативный предел при неизвестном запасе памяти.
+	awk '/^MemAvailable:/ { kb=$2 }
+	     /^processor[ \t]*:/ { cpu++ }
+	     END { print (cpu < 2 || kb < 32768 ? 1 : kb < 65536 ? 2 : 3) }' /proc/meminfo /proc/cpuinfo 2>/dev/null || echo 1
+}
+
+# Один запуск ядра для нескольких локальных индексов одного модуля.
+# Общий таймаут пропорционален размеру пакета. Индивидуальный остаётся 8 с.
+_st_scan_probe() {
+	local p="$1" ids="$2" n="$3" arg=--node
+	[ "$n" -gt 1 ] && arg=--nodes
+	if [ "$p" = vless ] && [ -s "$job/fm" ]; then
+		set -- fm_probe --spec "$job/fm"
+	else
+		set -- "$job/sub.txt" $insecure
+	fi
+	_stl_t "$((17*n))" steer "$p-probe" "$@" "$arg" "$ids" --timeout 8 2>/dev/null | tr '\n' ' '
+}
+
+_st_scan_batch() {
+	local num="$1" p="$2" gids="$3" ids="$4" n="$5" reply start i
+	start="$(date +%s)"
+	reply="$(_st_scan_probe "$p" "$ids" "$n")"
+	case "$reply" in
+		'{'*'"results":['*'}'*) ;;
+		*)	# Старый бинарник с новой схемой или прерванная запись.
+			: > "$job/slow"
+			reply='{"singles":['
+			for i in $(printf '%s' "$ids" | tr ',' ' '); do
+				local one=""
+				if [ "$n" -gt 1 ] && [ ! -f "$job/stop" ]; then one="$(_st_scan_probe "$p" "$i" 1)"; fi
+				case "$one" in '{'*'"results":['*'}'*) ;; *) one=null ;; esac
+				reply="$reply$one,"
+			done
+			reply="${reply%,}]}";;
+	esac
+	[ "$(( $(date +%s) - start ))" -lt "$((4*n))" ] || : > "$job/slow"
+	printf '{"ids":[%s],"local":[%s],"data":%s}\n' "$gids" "$ids" "$reply" > "$job/tmp.$num" &&
+		mv "$job/tmp.$num" "$job/part.$num"
+}
+
+_st_scan_valid() {
+	[ ! -f "$job/stop" ] && [ "$(_st_lat_mode)" = real ] && [ "$rev" = "$(_st_scan_rev)" ] && cmp -s "$ST_SUB" "$job/sub.txt" &&
+		[ -z "$(_st_over_dev)" ] && [ "$(( $(date +%s) - $(cat "$job/lease") ))" -lt 90 ]
+}
+
+_st_scan_work() (
+	local job="$1" rev="$2" t fm insecure="" flag="" p avail="" batch="" lim used=0 num=0 gid ids n recovery=0
+	umask 077
+	trap 'rm -f "$job/sub.txt" "$job/fm" "$job/plan" "$job/hide"; rmdir "$ST_RUN/ping.lock" 2>/dev/null
+		[ ! -d "$job" ] || [ -f "$job/done" ] || : > "$job/stale"
+		for n in 1 2 4 8 15 30 30 30; do [ -d "$job" ] || exit 0; sleep "$n"; done
+		rm -rf "$job"' EXIT
+	# Все обращения к stl_has и _st_nodes внутри этого процесса видят одну версию.
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
+	[ -n "$_ST_SCAN_VERSION" ] && _st_vpn_ok && t="$(_st_nodes)" || exit 1
+	# Временная копия доступна только процессу проверки. Она удаляется
+	# сразу после завершения измерений, до ожидания подтверждения от панели.
+	cp "$ST_SUB" "$job/sub.txt" && _st_scan_valid || exit 1
+	[ ! -f "$ST_NOPQ_ON" ] || export STEER_NOPQ=1
+	if _stl_insec "$ST_SUB"; then insecure=--insecure; flag=',"insecure":true'; fi
+	fm="$(_stl_fm_fields "$ST_VDIR")"
+	if [ -n "$fm" ]; then
+		printf '{"version":2,"outputs":{"fm_probe":{"kind":"tunnel","protocol":"vless","subscription":"%s"%s,%s}}}\n' \
+			"$(esc "$job/sub.txt")" "$flag" "$fm" > "$job/fm" || exit 1
+	fi
+	for p in vless proxy hysteria2; do
+		stl_has "$p" || continue
+		avail="$avail $p "
+		grep -q -e '--nodes ' "$STL_PLUG/$p/plugin.json" 2>/dev/null && batch="$batch $p "
+	done
+	cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" > "$job/hide" || exit 1
+	awk -F'\t' -v have="$avail" -v batch="$batch" '
+		FILENAME == ARGV[1] { hidden[$1]=1; next }
+		$1 in hidden { next }
+		{
+			p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy")
+			if ($1 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || seen[$1]++ || !index(have," " p " ")) exit 1
+			if (last != p || n >= (index(batch," " p " ") ? 3 : 1)) {
+				if (n) print last,g,l,n
+				last=p; g=l=""; n=0
+			}
+			g=g (n?",":"") $1; l=l (n?",":"") $4; n++
+		}
+		END { if (n) print last,g,l,n }' "$job/hide" "$t" > "$job/plan" || exit 1
+	while read -r p gid ids n; do
+		if [ "$used" = 0 ]; then
+			_st_scan_valid || exit 1
+			lim="$(_st_scan_limit)"
+			case "$lim" in 2|3) ;; *) lim=1 ;; esac
+			# После задержки пробуем один узел, затем два. Новая задержка
+			# начинает восстановление заново. Предел по памяти действует всегда.
+			if [ -f "$job/slow" ]; then rm -f "$job/slow"; recovery=2; fi
+			case "$recovery" in
+				2) lim=1; recovery=1 ;;
+				1) [ "$lim" -le 2 ] || lim=2; recovery=0 ;;
+			esac
+			touch "$ST_RUN/ping.lock"
+		fi
+		num=$((num+1))
+		_st_scan_batch "$num" "$p" "$gid" "$ids" "$n" </dev/null &
+		used=$((used+1))
+		if [ "$used" -ge "$lim" ]; then wait; used=0; fi
+	done < "$job/plan"
+	wait
+	_st_scan_valid && printf '%s\n' "$num" > "$job/done.tmp" && mv "$job/done.tmp" "$job/done"
+)
+
+steer_sub_scan() (
+	local mode="$1" base="$ST_RUN/scan.${ST_SEC:-main}." job token rev pos sep="" n=0
+	umask 077
+	case "$mode" in
+		start:*)
+			rev="${mode#*:}"
+			[ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+			[ -z "$(_st_over_dev)" ] && [ "$(_st_lat_mode)" = real ] || { echo '{"legacy":true}'; exit; }
+			mkdir -p "$ST_RUN" && mkdir "$ST_RUN/ping.lock" 2>/dev/null || { echo '{"busy":true}'; exit; }
+			job="$(mktemp -d "$base"XXXXXXXX)" || { rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit; }
+			if ! { printf '%s\n' "$rev" > "$job/rev" && date +%s > "$job/lease"; }; then
+				rm -rf "$job"; rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit
+			fi
+			( exec </dev/null >/dev/null 2>&1; _st_scan_work "$job" "$rev" ) &
+			printf '{"token":"%s"}\n' "${job##*.}"
+			exit ;;
+		*:*:*:*) echo '{"error":"mode"}'; exit ;;
+		read:*:*|slow:*:*|stop:*:*|ack:*:*) ;;
+		*) echo '{"error":"mode"}'; exit ;;
+	esac
+	token="${mode#*:}"; pos="${token##*:}"; token="${token%%:*}"
+	case "$token" in *[!A-Za-z0-9]*|'') echo '{"error":"id"}'; exit ;; esac
+	case "$pos" in *[!0-9]*|''|0?*) echo '{"error":"cursor"}'; exit ;; esac
+	[ "${#token}" = 8 ] && [ "${#pos}" -le 6 ] || { echo '{"error":"id"}'; exit; }
+	job="$base$token"
+	[ -d "$job" ] || { echo '{"stale":true}'; exit; }
+	case "$mode" in
+		stop:*) : > "$job/stop"; echo '{}'; exit ;;
+		ack:*)
+			if [ -s "$job/done" ] && [ "$(_st_lat_mode)" = real ] && [ -s "$job/rev" ] && [ "$(cat "$job/rev")" = "$(_st_scan_rev)" ] && [ "$pos" = "$(cat "$job/done")" ]; then
+				rm -rf "$job"; echo '{"ok":true}'
+			else echo '{"stale":true}'; fi
+			exit ;;
+		slow:*) : > "$job/slow" ;;
+	esac
+	rev="$(cat "$job/rev")"
+	[ ! -f "$job/stale" ] && [ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+	date +%s > "$job/lease.tmp" && mv "$job/lease.tmp" "$job/lease"
+	printf '{"parts":['
+	while [ "$n" -lt 6 ] && [ -s "$job/part.$((pos+1))" ]; do
+		pos=$((pos+1)); n=$((n+1))
+		printf '%s' "$sep"; cat "$job/part.$pos"; sep=,
+	done
+	printf '],"cursor":%s' "$pos"
+	if [ -s "$job/done" ]; then
+		if [ "$pos" = "$(cat "$job/done")" ]; then printf ',"done":true'
+		elif [ ! -s "$job/part.$((pos+1))" ]; then printf ',"stale":true'; fi
+	fi
+	echo '}'
+)
+
 steer_sub_status() {
 	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
 	_st_vpn_ok && ext=true
@@ -44901,8 +45080,8 @@ steer_sub_status() {
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
 	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
-	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
-		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
+	printf '{"scan_rev":"%s","ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
+		"$(_st_scan_rev)" "$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
 		"$(esc "$up")" "$(esc "$down")" "$(esc "$total")" "$(esc "$expire")" "${mt:-0}" "$list" "$vpn" "$hidden" "$(esc "$(cat "$ST_SUB_EXCL" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_HIDE")" \
 		"$(esc "$(cat "$ST_SUB_NOAUTO_MK" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_NOAUTO")" "$(esc "$(head -n1 "$ST_SUB_FELL" 2>/dev/null)")" \
 		"$(_st_pick)" "$(_st_pick_iv)" "$(_st_pick_tol)" "$(date -r "$ST_SUB_PING" +%s 2>/dev/null || echo 0)" \
@@ -44958,45 +45137,51 @@ _st_tcp_one() {
 	rm -f "$out.a" "$out.b"
 }
 
-steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
+steer_sub_tcp() (
+	local t dir i hp retry="" out="" sep="" ms ov
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
+	case "$1" in ''|*[!0-9,]*) echo '{"error":"неверный список узлов"}'; return 1 ;; esac
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
-	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	ids="$(printf '%s' "$1" | tr ',' ' ')"
-	printf '%s\n' $ids > "$dir/ids"
-	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
-	for i in $ids; do
-		case "$i" in ''|*[!0-9]*) continue ;; esac
-		pr=""; f=""
-		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
-		p="$(_stl_mod_of "$pr")"
-		hp=""
-		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
-		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
-		echo "$hp" > "$dir/$i.k"
+	umask 077
+	mkdir -p "$ST_RUN"
+	dir="$(mktemp -d "$ST_RUN/tcp.XXXXXXXX")" || { echo '{"error":"temp"}'; return 1; }
+	trap 'rm -rf "$dir"' EXIT
+	# Один проход по таблицам вместо отдельного процесса для каждого порта.
+	# У разных модулей могут совпадать локальные индексы.
+	awk -F'\t' -v ids="$1" -v hp="$ST_SUB_NODES.hp" '
+		BEGIN {
+			n=split(ids,a,",")
+			while ((getline < hp)>0) addr[$1,$2]=$3 " " $4
+			close(hp)
+		}
+		{ p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy"); target[$1]=addr[p,$4] }
+		END {
+			for (k=1;k<=n;k++) {
+				i=a[k]
+				if (i ~ /^(0|[1-9][0-9]*)$/ && !sent[i]++) print i,(target[i]!="" ? target[i] : "udp")
+			}
+		}' "$t" > "$dir/table" || { echo '{"error":"nodes"}'; return 1; }
+	while read -r i hp; do
+		[ "$hp" != udp ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
-		list="$list $i"
-	done
+	done < "$dir/table"
 	wait
-	for i in $list; do
-		[ "$(cat "$dir/$i.k")" != udp ] && [ ! -s "$dir/$i" ] || continue
-		hp="$(cat "$dir/$i.k")"
+	while read -r i hp; do
+		[ "$hp" != udp ] && [ ! -s "$dir/$i" ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 6 "$dir/$i" "$ov" &
 		retry=1
-	done
+	done < "$dir/table"
 	[ -n "$retry" ] && wait
-	for i in $list; do
-		if [ "$(cat "$dir/$i.k")" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
-		elif ms="$(cat "$dir/$i" 2>/dev/null)" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
+	while read -r i hp; do
+		if [ "$hp" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
+		elif [ -s "$dir/$i" ] && read -r ms < "$dir/$i" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
 		else out="$out$sep\"$i\":{\"ok\":false}"; fi
 		sep=","
-	done
-	rm -rf "$dir"
+	done < "$dir/table"
 	printf '{"results":{%s}}\n' "$out"
-}
+)
 
 _st_pick() { set -- $(head -n1 "$ST_SUB_PICK" 2>/dev/null); [ "$1" = ping ] && echo ping || echo order; }
 
@@ -45026,7 +45211,7 @@ _st_bind() {
 	ST_SUB_PICK="$d/sub.pick"; ST_LAT_MODE="$d/lat.mode"; ST_SUB_PING="$d/sub.ping"; ST_SUB_ORDER="$d/sub.order"
 	ST_SUB_GRP="$d/sub.group"; ST_SUB_GRPS="$d/sub.autogrp"
 	ST_SUB_VIA="$d/sub.via"; ST_SUB_VIA_ERR="$d/sub.via.err"
-	rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
+	[ "${2:-}" = sub_scan ] || rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
 	STL_VPN_DEVS="$STL_VPN_DEV ${STL_VPN_PFX}_vless ${STL_VPN_PFX}_hy2 ${STL_VPN_PFX}_trojan ${STL_VPN_PFX}_ss ${STL_VPN_PFX}_socks ${STL_VPN_PFX}_http ${STL_VPN_PFX}_vmess"
 }
 
@@ -45291,6 +45476,8 @@ _st_ping_cron() {
 }
 
 _st_ping_measure() {
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
 	local t dir hid i proto pidx fidx name rest p hp k n=0 hy=0 f ms j tab kd ov ci
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || return 1
 	_zm_has curl || return 1
@@ -45453,7 +45640,10 @@ _st_heads() {
 
 _st_ping_line() { awk -F'\t' -v w="$1" '$1 == w { print $2; exit }' "$ST_SUB_PING" 2>/dev/null; }
 
-_st_ping_refresh() {
+_st_ping_refresh() (
+	mkdir -p "$ST_RUN"
+	mkdir "$ST_RUN/ping.lock" 2>/dev/null || { _rb_warn "Уже идёт проверка серверов"; return 1; }
+	trap 'rmdir "$ST_RUN/ping.lock" 2>/dev/null' EXIT
 	local cur="" total ok best ms blk fast fms
 	_rb_say "Замеряем пинг узлов подписки"
 	_st_owns "steer-spec" && stl_running && stl_state vpn >/dev/null 2>&1 && [ "$STL_UP" = true ] && cur="$(_st_active_key)"
@@ -45473,7 +45663,7 @@ _st_ping_refresh() {
 	elif [ "$ok" -gt 0 ]; then echo "   ✓ Отвечают $ok из $total"
 	else _rb_warn "Ни один узел не ответил на пинг — ядро steer переберёт их само по порядку"; fi
 	return 0
-}
+)
 
 _st_ping_ready() {
 	[ "$(_st_pick)" = ping ] && [ -s "$ST_SUB" ] && [ ! -s "$ST_SUB_NODE" ] && _st_use_vpn && _st_installed &&
@@ -61725,7 +61915,7 @@ var PHASE_TEXT = {
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
 var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
-var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
+var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, sub_scan: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
 	if (!(ms > 0)) return 'zm-lat-none';
@@ -64416,10 +64606,11 @@ return view.extend({
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
+					var oldRev = subData && subData.scan_rev;
 					var oldFm = JSON.stringify(subData && subData.list && subData.list.fm);
 					subData = res;
 					var now = res.list && res.list.nodes ? res.list.nodes.map(function(n) { return n.name; }).join('|') : null;
-					if (old !== now || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
+					if (old !== now || oldRev !== res.scan_rev || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
 				}
 				renderSub();
 				if (quick) quick.readBack();
@@ -64534,7 +64725,7 @@ return view.extend({
 
 		function nodeLat(n) {
 			var l = nodeLat0(n), v = subData && subData.vpn;
-			if (l && !l.ok && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
+			if (l && !l.ok && !l.incomplete && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
 				return { ok: true, inUse: true, ms: l.tcp > 0 ? l.tcp : 0, why: l.why || '' };
 			return l;
 		}
@@ -64619,7 +64810,7 @@ return view.extend({
 		function pickNode(n) {
 			if (busy || picking || subData.node === n.name) return;
 			var l = nodeLat(n);
-			if (l && !l.busy && !l.pend && !l.ok && !l.router) { askDead(n, l); return; }
+			if (l && !l.busy && !l.pend && !l.incomplete && !l.ok && !l.router) { askDead(n, l); return; }
 			picking = true;
 			var bt = zm.busyToast('Проверяем узел «' + n.name + '»', 'запрос через узел — обычно до 10 секунд'), g = secGen;
 			var go = function() { subAct('sub_node', n.name, 'Выбираем узел ' + n.name); };
@@ -64666,7 +64857,7 @@ return view.extend({
 		var autoPick = mkNoAuto();
 
 		function resultState(l, fast) {
-			if (!l || l.busy || l.pend) return 'pending';
+			if (!l || l.busy || l.pend || l.incomplete) return 'pending';
 			if (!l.ok || l.inUse) return 'error';
 			return l.tcpOnly && !fast ? 'pending' : 'ok';
 		}
@@ -64713,7 +64904,97 @@ return view.extend({
 				});
 			}
 			function nextCore() { return core.length ? one(core.shift()).then(nextCore) : Promise.resolve(); }
-			Promise.all([ nextChunk(), nextChunk() ]).then(function() { return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]); }).then(function() {
+			// Старые ядра и секции с подложкой сохраняют свой путь проверки.
+			function legacy() {
+				return Promise.all([ nextChunk(), nextChunk() ]).then(function() {
+					return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]);
+				});
+			}
+			var prefix = isMain() ? '' : '~' + secCur + '~';
+			var rev = subData && subData.scan_rev, token, cursor = 0, retries = 0, idle = 0;
+			var expected = {}, seen = {}, failed = [], diagnostics = {};
+			nodes.forEach(function(n) { expected[n.index] = n; });
+			function current() {
+				return g === secGen && subData && subData.scan_rev === rev && subData.lat_mode !== 'fast';
+			}
+			function request(action) {
+				return stA('sub_scan', action + ':' + token + ':' + cursor);
+			}
+			function consume(part) {
+				var d = part.data, rows = d && d.results;
+				if (!Array.isArray(part.ids) || !part.ids.length || !Array.isArray(part.local) ||
+					part.ids.length !== part.local.length || !d) throw Error();
+				if (Array.isArray(d.singles)) rows = d.singles.map(function(x) {
+					return x && x.results && x.results.length === 1 ? x.results[0] : null;
+				});
+				if (!Array.isArray(rows) || rows.length !== part.ids.length) throw Error();
+				rows.forEach(function(r, k) {
+					var i = part.ids[k];
+					if (!Number.isInteger(i) || !expected[i] || seen[i] || !Number.isInteger(part.local[k])) throw Error();
+					seen[i] = true;
+					if (r && (r.index !== part.local[k] || typeof r.ok !== 'boolean')) throw Error();
+					if (r && r.ok) {
+						lat[i] = { ok: true, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why };
+						probeDone++;
+					} else {
+						diagnostics[i] = r;
+						failed.push(i);
+					}
+				});
+			}
+			// Открытый порт лишь уточняет причину сбоя. Он не подтверждает работу VPN.
+			function diagnose() {
+				if (!current()) throw Error();
+				if (!failed.length) return request('ack').then(function(x) { if (!x || !x.ok || !current()) throw Error(); });
+				var part = failed.splice(0, 8);
+				return stA('sub_tcp', part.join(',')).then(function(reply) {
+					if (!current()) throw Error();
+					part.forEach(function(i) {
+						var port = reply && reply.results && reply.results[i], r = diagnostics[i];
+						if (port && port.ok && port.ms > 0) lat[i] = r ?
+							{ ok: false, blocked: true, tcp: port.ms, why: r.why || '' } :
+							{ ok: true, tcpOnly: true, ms: port.ms, why: 'только TCP' };
+						else if (!r) lat[i] = { incomplete: true, why: 'Нет результата проверки' };
+						else lat[i] = { ok: false, why: port && port.ok === false ? 'нет TCP-соединения с сервером' : r.why };
+						probeDone++;
+					});
+					subFlush();
+					return diagnose();
+				});
+			}
+			function poll() {
+				if (!current() || idle > 500) throw Error();
+				return request(retries ? 'slow' : 'read').then(function(x) {
+					if (!current() || !x || !Array.isArray(x.parts) || x.stale ||
+						x.cursor !== cursor + x.parts.length) throw Error();
+					retries = 0;
+					idle = x.parts.length ? 0 : idle + 1;
+					x.parts.forEach(consume);
+					cursor = x.cursor;
+					if (x.parts.length) subFlush();
+					if (x.done) {
+						if (Object.keys(seen).length !== ids.length) throw Error();
+						return diagnose();
+					}
+					return new Promise(function(resolve) { setTimeout(resolve, x.parts.length === 6 ? 0 : 240); }).then(poll);
+				}, function(err) {
+					if (!current() || ++retries > 2) throw err;
+					return new Promise(function(resolve) { setTimeout(resolve, 400 * retries); }).then(poll);
+				});
+			}
+			function run() {
+				if (!realMode || !rev) return legacy();
+				return stA('sub_scan', 'start:' + rev).then(function(x) {
+					if (!x) throw Error();
+					if (/^[a-zA-Z0-9]{8}$/.test(x.token || '')) token = x.token;
+					if (!current()) throw Error();
+					if (x.legacy) return legacy();
+					if (x.busy) throw Error('busy');
+					if (!token) throw Error();
+					return poll();
+				});
+			}
+			run().then(function() {
 				if (g !== secGen) return;
 				probing = false;
 				var totals = { ok: 0, error: 0, pending: 0 };
@@ -64722,6 +65003,15 @@ return view.extend({
 					(totals.error ? ' · с ошибкой ' + totals.error : '') +
 					(totals.pending ? ' · без результата ' + totals.pending : ''), totals.ok ? 'info' : 'warning', 4500);
 				renderSub();
+			}).catch(function(err) {
+				if (token) qcall(function() { return zm.steerAction('sub_scan', prefix + 'stop:' + token + ':' + cursor); }).catch(function() {});
+				if (g !== secGen) return;
+				probing = false;
+				lat = {};
+				renderSub();
+				(quick && quick.active() ? quick.report : zm.toast)(err && err.message === 'busy' ? 'Проверка уже идёт' :
+					'Проверка прервана. Обновляем список серверов.', 'warning', 4500);
+				loadSub();
 			});
 		}
 
@@ -65020,6 +65310,7 @@ return view.extend({
 				var l = latOf(n), txt = '', cls = 'zm-lat-none', dead = false, ttl = l && l.why ? l.why : '';
 				if (l && l.busy) txt = '…';
 				else if (l && l.pend) { txt = l.ms + ' мс…'; ttl = 'TCP ' + l.ms + ' мс — проверяем запросом через узел'; }
+				else if (l && l.incomplete) txt = 'нет результата';
 				else if (l && l.inUse) { txt = 'сбой теста'; cls = 'zm-lat-mid';
 					ttl = 'Сервер используется, но разовая проверка не прошла' + (l.why ? ': ' + l.why : ''); }
 				else if (l && l.blocked) { txt = 'запрос не прошёл'; cls = 'zm-lat-blk'; dead = true;
@@ -66671,7 +66962,7 @@ return view.extend({
 					if (view==='table' && shown.length) panel.appendChild(div('columns',[text('Сервер'),text('Протокол'),text('Проверка')]));
 					paged(server,shown,panel,function(r) {
 						var n=r.n, l=r.l, here=subData.vpn && subData.vpn.up && subData.vpn.node===n.name;
-						var latency=r.status==='ok' ? (l.ms>0 ? l.ms+' мс' : '<1 мс') : l && (l.busy || l.pend) ? 'Проверяем…' : r.status==='error' ? (l.inUse ? 'Сбой теста' : l.blocked ? 'Сбой запроса' : 'Нет ответа') : l && l.tcpOnly ? 'Только TCP' : 'Нет замера';
+						var latency=r.status==='ok' ? (l.ms>0 ? l.ms+' мс' : '<1 мс') : l && (l.busy || l.pend) ? 'Проверяем…' : r.status==='error' ? (l.inUse ? 'Сбой теста' : l.blocked ? 'Сбой запроса' : 'Нет ответа') : l && l.tcpOnly ? 'Только TCP' : l && l.incomplete ? 'Нет результата' : 'Нет замера';
 						var star=mini('Избранное · '+n.name,function() {
 							if (r.starred) stars=stars.filter(function(s) { return s!==r.key; }); else stars.push(r.key);
 							storageOK=write('stars',JSON.stringify(stars)); paint();
