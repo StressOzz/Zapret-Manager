@@ -1,6 +1,6 @@
 #!/bin/sh
 read -r _ _ ZM_NEW_VER <<'ZM_VERSION_EOF'
-# Version: 5.157
+# Version: 5.160
 ZM_VERSION_EOF
 set -e
 
@@ -1297,6 +1297,10 @@ zapret2_action() { _zmL zapret && zapret2_action "$@"; }
 z2_conf_get() { _zmL zapret && z2_conf_get "$@"; }
 z2_conf_set() { _zmL zapret && z2_conf_set "$@"; }
 z2_conf_restore() { _zmL zapret && z2_conf_restore "$@"; }
+z2_lists_status() { _zmL zapret && z2_lists_status "$@"; }
+z2_list_get() { _zmL zapret && z2_list_get "$@"; }
+z2_list_set() { _zmL zapret && z2_list_set "$@"; }
+z2_list_restore() { _zmE zapret fs2 && z2_list_restore "$@"; }
 z2_strat_get() { _zmL zapret && z2_strat_get "$@"; }
 z2_blob_get() { _zmL zapret && z2_blob_get "$@"; }
 z2_blob_check() { _zmL zapret && z2_blob_check "$@"; }
@@ -1636,6 +1640,7 @@ _st_sub_via_clear() { _zmL steer2 && _st_sub_via_clear "$@"; }
 _st_sub_auto_set() { _zmL steer2 && _st_sub_auto_set "$@"; }
 do_steer_engine() { _zmL steer2 && do_steer_engine "$@"; }
 steer_sub_status() { _zmL steer2 && steer_sub_status "$@"; }
+steer_sub_scan() { _zmL steer2 && steer_sub_scan "$@"; }
 steer_sub_tcp() { _zmL steer2 && steer_sub_tcp "$@"; }
 _st_bind() { _zmL steer2 && _st_bind "$@"; }
 _st_sec_ok() { _zmL steer2 && _st_sec_ok "$@"; }
@@ -7283,6 +7288,7 @@ _stl_ver_ok() {
 stl_present() { local p; p="$(command -v steer 2>/dev/null)" && [ -x "$p" ]; }
 stl_version() {
 	local o v=""
+	[ -z "$_ST_SCAN_VERSION" ] || { printf '%s\n' "$_ST_SCAN_VERSION"; return 0; }
 	if [ -S "$STL_SOCK" ]; then
 		o="$(_stl_t 10 steer ctl --socket "$STL_SOCK" version 2>/dev/null)"
 		o="$(_stl_ctl_unwrap "$o")"
@@ -7782,6 +7788,31 @@ stl_sub_mods() {
 
 _stl_insec() { [ -f "${1%/*}/sub.insecure" ]; }
 _stl_insec_arg() { _stl_insec "$1" && echo --insecure; }
+
+# Есть ли в подписке узлы, которые просят не проверять сертификат.
+# Смотрим сам текст: ссылки (insecure=1), JSON (Xray/sing-box), Clash YAML и
+# vmess:// — у него JSON запакован в base64, в тексте его не видно.
+_st_sub_insec_have() {
+	local f="$1"
+	[ -s "$f" ] || return 1
+	grep -qiE '(^|[?&])(insecure|allowInsecure|allow_insecure)=(1|true)(&|#|$)' "$f" && return 0
+	grep -qiE '"(allowInsecure|allow_insecure|insecure|skip-cert-verify)"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+	grep -qiE '^[[:space:]-]*skip-cert-verify[[:space:]]*:[[:space:]]*true' "$f" && return 0
+	grep -q '^vmess://' "$f" || return 1
+	LC_ALL=C awk '
+		BEGIN { A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (i = 1; i <= 64; i++) B[substr(A, i, 1)] = i - 1 }
+		/^vmess:\/\// {
+			s = $0; sub(/^vmess:\/\//, "", s); sub(/#.*/, "", s)
+			gsub(/[ \t\r\n=]/, "", s); gsub(/-/, "+", s); gsub(/_/, "/", s)
+			o = ""; n = length(s)
+			for (i = 1; i + 3 <= n; i += 4) {
+				v = B[substr(s, i, 1)] * 262144 + B[substr(s, i + 1, 1)] * 4096 + B[substr(s, i + 2, 1)] * 64 + B[substr(s, i + 3, 1)]
+				o = o sprintf("%c%c%c", int(v / 65536), int(v / 256) % 256, v % 256)
+			}
+			if (tolower(o) ~ /"(allowinsecure|allow_insecure|insecure|skip-cert-verify)"[ \t]*:[ \t]*true/) { print "1"; exit }
+		}' "$f" | grep -q . && return 0
+	return 1
+}
 
 # Версии ядра и плагина могут различаться. Проверяем схему установленного VLESS.
 _stl_fm_supported() {
@@ -9787,12 +9818,12 @@ steer_action() {
 			w="${mode#?}"; w="${w%%\~*}"; mode="${mode#?$w?}"
 			_st_sec_ok "$w" || { echo '{"error":"нет такой секции — обновите страницу"}'; return 1; }
 			case "$action" in
-				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
+				lists|devs_set|list_set|list_get|list_reset|svc_find|svc_dom|sub_status|sub_probe|sub_tcp|sub_scan|lat_mode|node_pol|wd_set|sub_home|sub_links_get|sub_set|sub_links|sub_update|sub_remove|sub_node|sub_group|sub_filter|sub_hide|sub_noauto|sub_fm|sub_pick|sub_ping|sub_insecure|sub_happ) ;;
 				*) echo '{"error":"это действие общее для всех секций"}'; return 1 ;;
 			esac
-			( _st_bind "$w"; steer_action "$action" "$mode" ); return $? ;;
+			( _st_bind "$w" "$action"; steer_action "$action" "$mode" ); return $? ;;
 	esac
-	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
+	case "$action" in diag|wfix_tick|explain|lists_bg|lists_cron|sub_status|sub_probe|sub_tcp|sub_scan) ;; *) rm -f "$ST_VPN_PROBE" ;; esac
 	case "$action" in
 		install|apply|start|stop|remove|warp_restart|warp_endpoint|warp_recreate|lists|engine|warp_setup|warp_fix|warp_fixkeys|warp_own|warp_mode|warp_iface|ext_pick|warp_pick|warp_lat|warp_remove|onfail|dnsmode|realip|cttl|torrent|quic|lan_set)
 			_st_running && { echo '{"error":"дождитесь окончания текущей операции"}'; return 1; }
@@ -9938,6 +9969,7 @@ steer_action() {
 			;;
 		sub_probe) steer_sub_probe "$mode" ;;
 		sub_tcp) steer_sub_tcp "$mode" ;;
+		sub_scan) steer_sub_scan "$mode" ;;
 		lat_mode)
 			case "$mode" in
 				real) mkdir -p "$ST_DIR"; echo real > "$ST_LAT_MODE" ;;
@@ -11428,6 +11460,10 @@ case "$cmd" in
 	z2_conf_get)                                    z2_conf_get ;;
 	z2_conf_set)                                    z2_conf_set "$1" ;;
 	z2_conf_restore)                                z2_conf_restore ;;
+	z2_lists_status)                                z2_lists_status ;;
+	z2_list_get)                                    z2_list_get "$1" ;;
+	z2_list_set)                                    z2_list_set "$1" "$2" ;;
+	z2_list_restore)                                z2_list_restore "$1" ;;
 	z2_strat_get)                                    z2_strat_get ;;
 	z2_blob_get)                                    z2_blob_get ;;
 	z2_blob_check)                                    z2_blob_check ;;
@@ -27390,7 +27426,7 @@ zapret_list_op() {
 	case "$op" in
 		add)
 			tmp="$f.zmadd"
-			awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
+			awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
 			add="$(wc -l < "$tmp" | tr -d ' ')"
 			dup=$((asked - add))
 			if [ "$add" -gt 0 ]; then
@@ -27402,7 +27438,7 @@ zapret_list_op() {
 			printf '{"ok":true,"added":%s,"dup":%s,"bad":%s,"info":%s}\n' "$add" "$dup" "$bad" "$(_zl_info "$id")" ;;
 		del)
 			tmp="$f.zmdel"
-			awk 'FNR == NR { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
+			awk 'FILENAME == ARGV[1] { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
 			rmn=$(( $(wc -l < "$f") - $(wc -l < "$tmp") ))
 			if [ "$rmn" -gt 0 ]; then cat "$tmp" > "$f"; chmod 644 "$f"; fi
 			rm -f "$tmp" "$q"
@@ -27410,7 +27446,7 @@ zapret_list_op() {
 			printf '{"ok":true,"removed":%s,"asked":%s,"bad":%s,"info":%s}\n' "$rmn" "$asked" "$bad" "$(_zl_info "$id")" ;;
 		find)
 			printf '{"ok":true,"found":['
-			head -n 200 "$q" | awk 'FNR == NR { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
+			head -n 200 "$q" | awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
 				{ q = $0; via = ""; s = q
 				  while (s != "") { if (s in have) { via = s; break } i = index(s, "."); if (!i) break; s = substr(s, i + 1) }
 				  printf "%s{\"q\":\"%s\",\"via\":\"%s\"}", (k++ ? "," : ""), q, via }' "$f" -
@@ -27499,6 +27535,214 @@ zapret_list_restore() {
 	_zx_hdr_sync "$f"
 	zapret_restart
 	zapret_list_get exclude
+}
+
+# --- списки Zapret2 (hostlist) ----------------------------------------------
+# Списки подключаются стратегиями как config list '<секция>' с option path.
+# Панель правит файл и перезапускает Zapret2. Пометка #nochange в файле
+# запрещает панели его менять.
+
+Z2L_EDIT_MAX=262144
+
+_z2l_sec() {
+	case "$1" in
+		user)         echo list_hosts_user ;;
+		user_exclude) echo list_hosts_user_exclude ;;
+		youtube)      echo list_hosts_youtube ;;
+		discord)      echo list_hosts_discord ;;
+		google)       echo list_hosts_google ;;
+		*) return 1 ;;
+	esac
+}
+
+_z2l_def() {
+	case "$1" in
+		user)         echo zapret_hosts_user.txt ;;
+		user_exclude) echo zapret_hosts_user_exclude.txt ;;
+		youtube)      echo zapret_hosts_youtube.txt ;;
+		discord)      echo zapret_hosts_discord.txt ;;
+		google)       echo zapret-hosts-google.txt ;;
+	esac
+}
+
+_z2l_path() {
+	local sec p
+	sec="$(_z2l_sec "$1")" || return 1
+	p="$(awk -v S="$sec" '
+		/^config list[ \t]/ { n = $0; sub(/^config list[ \t]+/, "", n); gsub(/["\047]/, "", n); sub(/[ \t\r]+$/, "", n); inl = (n == S); next }
+		/^config / { inl = 0 }
+		inl && /^[ \t]*option[ \t]+path[ \t]/ { v = $0; sub(/^[ \t]*option[ \t]+path[ \t]+/, "", v); gsub(/["\047]/, "", v); sub(/[ \t\r]+$/, "", v); print v; exit }
+	' "$Z2_CONF" 2>/dev/null)"
+	[ -n "$p" ] || p="/opt/zapret2/ipset/$(_z2l_def "$1")"
+	printf '%s\n' "$p"
+}
+
+_z2l_used() {
+	local sec="$1"
+	awk -v S="$sec" '
+		/^[ \t]*list[ \t]+hostlist(_exclude)?[ \t]/ {
+			v = $0; sub(/^[ \t]*list[ \t]+hostlist(_exclude)?[ \t]+/, "", v)
+			gsub(/["\047]/, "", v); sub(/[ \t\r]+$/, "", v)
+			if (v == S) { f = 1; exit }
+		}
+		END { exit(f ? 0 : 1) }' "$Z2_CONF" 2>/dev/null
+}
+
+_z2l_info() {
+	local f sec
+	sec="$(_z2l_sec "$1")" || return 1
+	f="$(_z2l_path "$1")"
+	printf '{"id":"%s","sec":"%s","path":"%s","used":%s,"exists":%s,"count":%s,"size":%s,"mtime":%s,"nochange":%s}' \
+		"$1" "$sec" "$f" \
+		"$([ -f "$Z2_CONF" ] && _z2l_used "$sec" && echo true || echo false)" \
+		"$([ -f "$f" ] && echo true || echo false)" "$(_zl_count "$f")" \
+		"$([ -f "$f" ] && wc -c < "$f" | tr -d ' ' || echo 0)" \
+		"$([ -f "$f" ] && date -r "$f" +%s 2>/dev/null || echo 0)" \
+		"$(_nochange_in "$f" && echo true || echo false)"
+}
+
+# Перезапуск Zapret2 после правки списка — только если он был запущен.
+_z2l_apply() {
+	[ -x /etc/init.d/zapret2 ] || return 0
+	if pidof nfqws2 >/dev/null 2>&1 || [ -n "$(_z2_pids)" ]; then _z2c_apply >/dev/null 2>&1; fi
+	return 0
+}
+
+z2_lists_status() {
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	printf '{"lists":[%s,%s,%s,%s,%s]}\n' \
+		"$(_z2l_info user)" "$(_z2l_info user_exclude)" "$(_z2l_info youtube)" \
+		"$(_z2l_info discord)" "$(_z2l_info google)"
+}
+
+z2_list_get() {
+	local f
+	f="$(_z2l_path "$1")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	if [ -f "$f" ] && [ "$(wc -c < "$f" | tr -d ' ')" -gt "$Z2L_EDIT_MAX" ]; then
+		printf '{"id":"%s","big":true,"content":"","info":%s}\n' "$1" "$(_z2l_info "$1")"
+		return 0
+	fi
+	printf '{"id":"%s","content":"%s","info":%s}\n' "$1" "$(_zl_json_text "$f")" "$(_z2l_info "$1")"
+}
+
+z2_list_op() {
+	local id="$1" op="$2" f q bad add dup rmn asked tmp
+	f="$(_z2l_path "$id")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	if [ "$op" = clear ]; then
+		[ -f "$f" ] || { printf '{"ok":true,"removed":0,"info":%s}\n' "$(_z2l_info "$id")"; return 0; }
+		rmn="$(_zl_count "$f")"
+		grep -E '^[[:space:]]*#' "$f" > "$f.zmclr"; cat "$f.zmclr" > "$f"; rm -f "$f.zmclr"; chmod 644 "$f"
+		[ "$rmn" -gt 0 ] && _z2l_apply
+		printf '{"ok":true,"removed":%s,"info":%s}\n' "$rmn" "$(_z2l_info "$id")"
+		return 0
+	fi
+	q="$JOBS_DIR/zlop.$$"
+	printf '%s\n' "$3" | _zl_tokens > "$q.all"
+	_zl_dom_ok good < "$q.all" > "$q"
+	bad="$(_zl_dom_ok bad < "$q.all")"
+	rm -f "$q.all"
+	[ -s "$q" ] || { rm -f "$q"; echo '{"error":"не нашлось ни одного домена — пишите по одному в строке, например example.com"}'; return 1; }
+	asked="$(wc -l < "$q" | tr -d ' ')"
+	[ "$asked" -le 5000 ] || { rm -f "$q"; echo '{"error":"за один раз — не больше 5000 доменов"}'; return 1; }
+	mkdir -p "$(dirname "$f")"
+	[ -f "$f" ] || : > "$f"
+	case "$op" in
+		add)
+			tmp="$f.zmadd"
+			awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "") have[l] = 1; next } !($0 in have) { print }' "$f" "$q" > "$tmp"
+			add="$(wc -l < "$tmp" | tr -d ' ')"
+			dup=$((asked - add))
+			if [ "$add" -gt 0 ]; then
+				[ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ] && echo >> "$f"
+				cat "$tmp" >> "$f"; chmod 644 "$f"
+			fi
+			rm -f "$tmp" "$q"
+			[ "$add" -gt 0 ] && _z2l_apply
+			printf '{"ok":true,"added":%s,"dup":%s,"bad":%s,"info":%s}\n' "$add" "$dup" "$bad" "$(_z2l_info "$id")" ;;
+		del)
+			tmp="$f.zmdel"
+			awk 'FILENAME == ARGV[1] { d[$0] = 1; next } { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l in d) next; print }' "$q" "$f" > "$tmp"
+			rmn=$(( $(wc -l < "$f") - $(wc -l < "$tmp") ))
+			if [ "$rmn" -gt 0 ]; then cat "$tmp" > "$f"; chmod 644 "$f"; fi
+			rm -f "$tmp" "$q"
+			[ "$rmn" -gt 0 ] && _z2l_apply
+			printf '{"ok":true,"removed":%s,"asked":%s,"bad":%s,"info":%s}\n' "$rmn" "$asked" "$bad" "$(_z2l_info "$id")" ;;
+		find)
+			printf '{"ok":true,"found":['
+			head -n 200 "$q" | awk 'FILENAME == ARGV[1] { l = tolower($0); gsub(/^[ \t]+|[ \t\r]+$/, "", l); if (l != "" && l !~ /^#/) have[l] = 1; next }
+				{ q = $0; via = ""; s = q
+				  while (s != "") { if (s in have) { via = s; break } i = index(s, "."); if (!i) break; s = substr(s, i + 1) }
+				  printf "%s{\"q\":\"%s\",\"via\":\"%s\"}", (k++ ? "," : ""), q, via }' "$f" -
+			rm -f "$q"
+			printf '],"info":%s}\n' "$(_z2l_info "$id")" ;;
+		*) rm -f "$q"; echo '{"error":"неизвестное действие"}'; return 1 ;;
+	esac
+}
+
+z2_list_set() {
+	local f tmp
+	case "$1" in *:add|*:del|*:find|*:clear) z2_list_op "${1%%:*}" "${1#*:}" "$2"; return ;; esac
+	f="$(_z2l_path "$1")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	mkdir -p "$(dirname "$f")"
+	tmp="$f.zmtmp"
+	printf '%s\n' "$2" | tr -d '\r' | sed "1s/^$(printf '\357\273\277')//" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | awk 'NF { for (i = 0; i < e; i++) print ""; e = 0; print; next } { e++ }' > "$tmp" || { rm -f "$tmp"; echo '{"error":"не удалось записать файл"}'; return 1; }
+	mv -f "$tmp" "$f"
+	chmod 644 "$f"
+	_z2l_apply
+	printf '{"ok":true,"info":%s}\n' "$(_z2l_info "$1")"
+}
+
+z2_list_nochange_set() {
+	local t="${1%%:*}" st="${1#*:}" f tmp
+	case "$st" in on|off) ;; *) echo '{"error":"неизвестное значение"}'; return 1 ;; esac
+	f="$(_z2l_path "$t")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	tmp="$f.zmnc"
+	mkdir -p "$(dirname "$f")"
+	if [ "$st" = on ]; then
+		_nochange_in "$f" || { { echo "#nochange"; [ -f "$f" ] && cat "$f"; :; } > "$tmp" && mv -f "$tmp" "$f"; chmod 644 "$f"; }
+	elif [ -f "$f" ]; then
+		_nochange_strip < "$f" > "$tmp" && mv -f "$tmp" "$f"; chmod 644 "$f"
+	fi
+	rm -f "$tmp"
+	printf '{"ok":true,"info":%s}\n' "$(_z2l_info "$t")"
+}
+
+z2_list_restore() {
+	case "$1" in
+		nochange=*) z2_list_nochange_set "${1#nochange=}"; return ;;
+	esac
+	local role="$1" f src tmp
+	f="$(_z2l_path "$role")" || { echo '{"error":"неизвестный список"}'; return 1; }
+	[ -f "$Z2_CONF" ] || { echo '{"error":"Zapret2 не установлен — нет /etc/config/zapret2"}'; return 1; }
+	_nochange_in "$f" && { echo '{"error":"включено «Не изменять список» (#nochange) — панель его не меняет. Выключите этот переключатель, чтобы восстановить исходный"}'; return 1; }
+	local url=""
+	case "$role" in
+		user)         src=list-general.txt ;;
+		user_exclude) src=list-exclude.txt ;;
+		youtube)      src=list-google.txt ;;
+		# В Flowseal нет lists/list-discord.txt (404): берём готовый список Discord
+		# из нашего репозитория — тем же файлом, что ставит установщик Zapret2.
+		discord)      url="${GH_RAW}/StressOzz/Zapret-Manager/refs/heads/main/files/Zapret2/zapret_hosts_discord.txt" ;;
+		*) echo '{"error":"для этого списка исходного файла нет"}'; return 1 ;;
+	esac
+	if [ -z "$url" ]; then
+		[ -n "$FS2_ALISTS" ] || { echo '{"error":"список исходных файлов недоступен — переустановите панель"}'; return 1; }
+		url="$FS2_ALISTS/$src"
+	fi
+	mkdir -p "$(dirname "$f")"
+	tmp="$f.zmdl"
+	rm -f "$tmp"
+	if ! _zm_fetch "$url" "$tmp" 45 || ! _zm_dl_sane "$tmp"; then
+		rm -f "$tmp"
+		echo '{"error":"не удалось скачать исходный список — текущий файл не тронут"}'
+		return 1
+	fi
+	mv -f "$tmp" "$f"; chmod 644 "$f"
+	_z2l_apply
+	printf '{"ok":true,"content":"%s","info":%s}\n' "$(_zl_json_text "$f")" "$(_z2l_info "$role")"
 }
 
 nfqws_opt_get() {
@@ -44178,6 +44422,20 @@ _st_sub_fetch() {
 	_st_sub_node_gone
 }
 
+_st_sub_keep_guard() {
+	local tsv total hid
+	[ -s "$ST_SUB" ] || return 0
+	{ [ -s "$ST_SUB_HIDE" ] || [ -s "$ST_SUB_EXCL" ]; } || return 0
+	tsv="$(_st_nodes_kv)"
+	total="$(printf '%s\n' "$tsv" | grep -c .)"
+	[ "$total" -gt 0 ] || return 0
+	hid="$(printf '%s\n' "$tsv" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" | grep -c .)"
+	[ "$hid" -ge "$total" ] || return 0
+	rm -f "$ST_SUB_HIDE" "$ST_SUB_EXCL" "$ST_SUB_HOME" "$ST_SUB_FELL"
+	_rb_warn "в новой подписке под сохранённые скрытые узлы и исключения попадают все серверы — скрытие снято, узлы доступны"
+	return 0
+}
+
 _st_sub_node_gone() {
 	local node t
 	node="$(cat "$ST_SUB_NODE" 2>/dev/null)"
@@ -44203,7 +44461,7 @@ _st_sub_apply() {
 }
 
 do_steer_sub_set() {
-	local f="$ST_VDIR/sub.pending" in old keep=""
+	local f="$ST_VDIR/sub.pending" in old
 	rm -f "$ST_STOP_FLAG"
 	old="$(head -n1 "$ST_SUB_URL" 2>/dev/null)"
 	_st_phase sub
@@ -44215,7 +44473,6 @@ do_steer_sub_set() {
 		url)
 			_rb_say "Скачиваем подписку"
 			_st_sub_fetch "$(printf '%s' "$in" | tr -d ' \r\n\t')" || return 1
-			[ -n "$old" ] && [ "$old" = "$(head -n1 "$ST_SUB_URL" 2>/dev/null)" ] && keep=1
 			if [ -z "$old" ] && [ ! -f "$ST_SUB_AUTO_OFF" ] && [ "$(_st_sub_auto_get)" = off ]; then
 				_st_sub_auto_set 3 >/dev/null && _rb_say "Подписка будет обновляться каждые 3 часа — изменить можно в «Обновлять подписку»"
 			fi
@@ -44228,17 +44485,14 @@ do_steer_sub_set() {
 			_st_sub_commit
 			rm -f "$ST_SUB_URL" "$ST_SUB_TITLE" "$ST_SUB_INFO"
 			_st_autogrp_sync quiet
-			[ -z "$old" ] && keep=1
-			rm -f "$ST_VDIR/sub.fm"
 			_rb_say "Ссылки сохранены"
 			;;
 	esac
-	if [ -n "$keep" ]; then
-		_st_sub_node_gone
-		[ -s "$ST_SUB_NODE" ] || [ -n "$(_st_grp_cur)" ] && _rb_say "Выбор сохранён: $(_st_node_label)"
-	else
-		rm -f "$ST_SUB_NODE" "$ST_SUB_HOME" "$ST_SUB_GRP" "$ST_VDIR/sub.fm"
-	fi
+	_st_sub_node_gone
+	_st_hidden_drop
+	_st_sub_keep_guard
+	[ -s "$ST_SUB_NODE" ] || [ -n "$(_st_grp_cur)" ] && _rb_say "Выбор сохранён: $(_st_node_label)"
+	_rb_say "Настройки сохранены и применены к подписке"
 	echo vpn > "$ST_EXIT"
 	_rb_say "Выбранные сервисы теперь идут через подписку"
 	_rb_say "Перезапускаем VPN-туннель с новым списком серверов"
@@ -44867,10 +45121,214 @@ _st_nodes_json() {
 		END { printf "],\"usable\":%d,\"skipped\":%d,\"skipped_reasons\":%s,\"fail\":%s,\"nomod\":%s}", NR, sk + 0, (rs == "" ? "[]" : rs), (fl == "" ? "[]" : fl), (nm == "" ? "[]" : nm) }' "$1"
 }
 
+# Захват каталога-замка $1. Замок без хозяина (перезагрузка роутера, убитый рабочий процесс)
+# считаем забытым через 20 минут — как в steer_ping_tick.
+_st_lock_take() {
+	mkdir -p "${1%/*}" 2>/dev/null
+	mkdir "$1" 2>/dev/null && return 0
+	[ -n "$(find "$1" -maxdepth 0 -mmin +20 2>/dev/null)" ] && rmdir "$1" 2>/dev/null
+	mkdir "$1" 2>/dev/null
+}
+
+# Одно поколение списка, параметров и модулей. В ответ не попадают
+# содержимое подписки и отпечатки её ключей. При отсутствии sha256sum
+# остаётся совместимый поузловой режим.
+_st_scan_rev() {
+	local h
+	command -v cmp >/dev/null && command -v sha256sum >/dev/null || return 1
+	[ -s "$ST_SUB" ] && [ -s "$ST_SUB_NODES" ] || return 1
+	h="$( {
+		LC_ALL=C ls -ind "$ST_SUB" "$STL_SPEC" "$STL_STATE_J" "$ST_NOPQ_ON" "$ST_VDIR/sub.insecure" \
+			"$STL_PLUG/vless/plugin.json" "$STL_PLUG/proxy/plugin.json" "$STL_PLUG/hysteria2/plugin.json" 2>/dev/null
+		sha256sum "$ST_SUB_NODES" "$ST_VDIR/sub.fm" "$ST_SUB_HIDE" "$ST_SUB_EXCL" 2>/dev/null
+	} | sha256sum 2>/dev/null)"
+	[ -n "$h" ] && printf '%s' "${h%% *}"
+}
+
+_st_scan_limit() {
+	# Консервативный предел при неизвестном запасе памяти.
+	awk '/^MemAvailable:/ { kb=$2 }
+	     /^processor[ \t]*:/ { cpu++ }
+	     END { print (cpu < 2 || kb < 32768 ? 1 : kb < 65536 ? 2 : 3) }' /proc/meminfo /proc/cpuinfo 2>/dev/null || echo 1
+}
+
+# Один запуск ядра для нескольких локальных индексов одного модуля.
+# Общий таймаут пропорционален размеру пакета. Индивидуальный остаётся 8 с.
+_st_scan_probe() {
+	local p="$1" ids="$2" n="$3" arg=--node i sep=""
+	[ "$n" -gt 1 ] && arg=--nodes
+	# Модуль выключен или не установлен — узлы этого типа не обрывают всю проверку.
+	if ! stl_has "$p"; then
+		printf '{"results":['
+		for i in $(printf '%s' "$ids" | tr ',' ' '); do
+			printf '%s{"index":%s,"ok":false,"why":"модуль ядра steer для этого протокола не установлен"}' "$sep" "$i"
+			sep=,
+		done
+		printf ']}\n'
+		return 0
+	fi
+	if [ "$p" = vless ] && [ -s "$job/fm" ]; then
+		set -- fm_probe --spec "$job/fm"
+	else
+		set -- "$job/sub.txt" $insecure
+	fi
+	_stl_t "$((17*n))" steer "$p-probe" "$@" "$arg" "$ids" --timeout 8 2>/dev/null | tr '\n' ' '
+}
+
+_st_scan_batch() {
+	local num="$1" p="$2" gids="$3" ids="$4" n="$5" reply start i
+	start="$(date +%s)"
+	reply="$(_st_scan_probe "$p" "$ids" "$n")"
+	case "$reply" in
+		'{'*'"results":['*'}'*) ;;
+		*)	# Старый бинарник с новой схемой или прерванная запись.
+			: > "$job/slow"
+			reply='{"singles":['
+			for i in $(printf '%s' "$ids" | tr ',' ' '); do
+				local one=""
+				if [ "$n" -gt 1 ] && [ ! -f "$job/stop" ]; then one="$(_st_scan_probe "$p" "$i" 1)"; fi
+				case "$one" in '{'*'"results":['*'}'*) ;; *) one=null ;; esac
+				reply="$reply$one,"
+			done
+			reply="${reply%,}]}";;
+	esac
+	[ "$(( $(date +%s) - start ))" -lt "$((4*n))" ] || : > "$job/slow"
+	printf '{"ids":[%s],"local":[%s],"data":%s}\n' "$gids" "$ids" "$reply" > "$job/tmp.$num" &&
+		mv "$job/tmp.$num" "$job/part.$num"
+}
+
+_st_scan_valid() {
+	local lease
+	[ ! -f "$job/stop" ] && [ "$(_st_lat_mode)" = real ] && [ "$rev" = "$(_st_scan_rev)" ] && cmp -s "$ST_SUB" "$job/sub.txt" &&
+		[ -z "$(_st_over_dev)" ] || return 1
+	lease="$(cat "$job/lease" 2>/dev/null)"
+	case "$lease" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$(( $(date +%s) - lease ))" -lt 90 ]
+}
+
+_st_scan_work() (
+	local job="$1" rev="$2" t fm insecure="" flag="" p batch="" lim used=0 num=0 gid ids n recovery=0
+	umask 077
+	trap 'rm -f "$job/sub.txt" "$job/fm" "$job/plan" "$job/hide"; rmdir "$ST_RUN/ping.lock" 2>/dev/null
+		[ ! -d "$job" ] || [ -f "$job/done" ] || : > "$job/stale"
+		for n in 1 2 4 8 15 30 30 30; do [ -d "$job" ] || exit 0; sleep "$n"; done
+		rm -rf "$job"' EXIT
+	# Все обращения к stl_has и _st_nodes внутри этого процесса видят одну версию.
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
+	[ -n "$_ST_SCAN_VERSION" ] && _st_vpn_ok && t="$(_st_nodes)" || exit 1
+	# Временная копия доступна только процессу проверки. Она удаляется
+	# сразу после завершения измерений, до ожидания подтверждения от панели.
+	cp "$ST_SUB" "$job/sub.txt" && _st_scan_valid || exit 1
+	[ ! -f "$ST_NOPQ_ON" ] || export STEER_NOPQ=1
+	if _stl_insec "$ST_SUB"; then insecure=--insecure; flag=',"insecure":true'; fi
+	fm="$(_stl_fm_fields "$ST_VDIR")"
+	if [ -n "$fm" ]; then
+		printf '{"version":2,"outputs":{"fm_probe":{"kind":"tunnel","protocol":"vless","subscription":"%s"%s,%s}}}\n' \
+			"$(esc "$job/sub.txt")" "$flag" "$fm" > "$job/fm" || exit 1
+	fi
+	for p in vless proxy hysteria2; do
+		stl_has "$p" || continue
+		grep -q -e '--nodes ' "$STL_PLUG/$p/plugin.json" 2>/dev/null && batch="$batch $p "
+	done
+	cut -f1,5 "$t" | _zm_excl_hits "$ST_SUB_EXCL" "$ST_SUB_HIDE" > "$job/hide" || exit 1
+	awk -F'\t' -v batch="$batch" '
+		FILENAME == ARGV[1] { hidden[$1]=1; next }
+		$1 in hidden { next }
+		{
+			p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy")
+			if ($1 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || seen[$1]++) exit 1
+			if (last != p || n >= (index(batch," " p " ") ? 3 : 1)) {
+				if (n) print last,g,l,n
+				last=p; g=l=""; n=0
+			}
+			g=g (n?",":"") $1; l=l (n?",":"") $4; n++
+		}
+		END { if (n) print last,g,l,n }' "$job/hide" "$t" > "$job/plan" || exit 1
+	while read -r p gid ids n; do
+		if [ "$used" = 0 ]; then
+			_st_scan_valid || exit 1
+			lim="$(_st_scan_limit)"
+			case "$lim" in 2|3) ;; *) lim=1 ;; esac
+			# После задержки пробуем один узел, затем два. Новая задержка
+			# начинает восстановление заново. Предел по памяти действует всегда.
+			if [ -f "$job/slow" ]; then rm -f "$job/slow"; recovery=2; fi
+			case "$recovery" in
+				2) lim=1; recovery=1 ;;
+				1) [ "$lim" -le 2 ] || lim=2; recovery=0 ;;
+			esac
+			touch "$ST_RUN/ping.lock"
+		fi
+		num=$((num+1))
+		_st_scan_batch "$num" "$p" "$gid" "$ids" "$n" </dev/null &
+		used=$((used+1))
+		if [ "$used" -ge "$lim" ]; then wait; used=0; fi
+	done < "$job/plan"
+	wait
+	_st_scan_valid && printf '%s\n' "$num" > "$job/done.tmp" && mv "$job/done.tmp" "$job/done"
+)
+
+steer_sub_scan() (
+	local mode="$1" base="$ST_RUN/scan.${ST_SEC:-main}." job token rev pos sep="" n=0
+	umask 077
+	case "$mode" in
+		start:*)
+			rev="${mode#*:}"
+			[ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+			[ -z "$(_st_over_dev)" ] && [ "$(_st_lat_mode)" = real ] || { echo '{"legacy":true}'; exit; }
+			_st_lock_take "$ST_RUN/ping.lock" || { echo '{"busy":true}'; exit; }
+			job="$(mktemp -d "$base"XXXXXXXX)" || { rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit; }
+			if ! { printf '%s\n' "$rev" > "$job/rev" && date +%s > "$job/lease"; }; then
+				rm -rf "$job"; rmdir "$ST_RUN/ping.lock"; echo '{"error":"temp"}'; exit
+			fi
+			( exec </dev/null >/dev/null 2>&1; _st_scan_work "$job" "$rev" ) &
+			printf '{"token":"%s"}\n' "${job##*.}"
+			exit ;;
+		*:*:*:*) echo '{"error":"mode"}'; exit ;;
+		read:*:*|slow:*:*|stop:*:*|ack:*:*) ;;
+		*) echo '{"error":"mode"}'; exit ;;
+	esac
+	token="${mode#*:}"; pos="${token##*:}"; token="${token%%:*}"
+	case "$token" in *[!A-Za-z0-9]*|'') echo '{"error":"id"}'; exit ;; esac
+	case "$pos" in *[!0-9]*|''|0?*) echo '{"error":"cursor"}'; exit ;; esac
+	[ "${#token}" = 8 ] && [ "${#pos}" -le 6 ] || { echo '{"error":"id"}'; exit; }
+	job="$base$token"
+	[ -d "$job" ] || { echo '{"stale":true}'; exit; }
+	case "$mode" in
+		stop:*) : > "$job/stop"; echo '{}'; exit ;;
+		ack:*)
+			if [ -s "$job/done" ] && [ "$(_st_lat_mode)" = real ] && [ -s "$job/rev" ] && [ "$(cat "$job/rev")" = "$(_st_scan_rev)" ] && [ "$pos" = "$(cat "$job/done")" ]; then
+				rm -rf "$job"; echo '{"ok":true}'
+			else echo '{"stale":true}'; fi
+			exit ;;
+		slow:*) : > "$job/slow" ;;
+	esac
+	rev="$(cat "$job/rev")"
+	[ ! -f "$job/stale" ] && [ -n "$rev" ] && [ "$rev" = "$(_st_scan_rev)" ] || { echo '{"stale":true}'; exit; }
+	date +%s > "$job/lease.tmp" && mv "$job/lease.tmp" "$job/lease"
+	printf '{"parts":['
+	while [ "$n" -lt 6 ] && [ -s "$job/part.$((pos+1))" ]; do
+		pos=$((pos+1)); n=$((n+1))
+		printf '%s' "$sep"; cat "$job/part.$pos"; sep=,
+	done
+	printf '],"cursor":%s' "$pos"
+	if [ -s "$job/done" ]; then
+		if [ "$pos" = "$(cat "$job/done")" ]; then printf ',"done":true'
+		elif [ ! -s "$job/part.$((pos+1))" ]; then printf ',"stale":true'; fi
+	fi
+	echo '}'
+)
+
 steer_sub_status() {
-	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp
+	local has=false kind="" url="" title="" ext=false vexit=warp node="" up="" down="" total="" expire="" list=null vpn=null mt=0 hidden="" t stubs="" grps="[]" grp="" nojq=false miss="" oh fh hid_sp st_sp insec_avail=false insec=false
 	_st_vpn_ok && ext=true
 	vexit="$(_st_exit)"
+	# Флаг — настройка секции (как скрытые узлы и автообновление): живёт сам по себе.
+	# Наружу отдаём эффективное состояние: включён, только если в подписке реально есть такие узлы.
+	if _st_sub_insec_have "$ST_SUB"; then
+		insec_avail=true
+		[ -f "$ST_VDIR/sub.insecure" ] && insec=true
+	fi
 	if [ -s "$ST_SUB" ]; then
 		has=true
 		if [ -s "$ST_SUB_URL" ]; then kind=url; url="$(head -n1 "$ST_SUB_URL")"; else kind=links; fi
@@ -44901,8 +45359,8 @@ steer_sub_status() {
 	_st_use_vpn && _st_owns "steer-spec" && vpn="$(_st_vpn_json)"
 	[ -n "${t:-}" ] && _ST_OH_T="$t"
 	oh="$(_st_heads)"; fh="${oh#*	}"; oh="${oh%%	*}"; fh="${fh%%	*}"
-	printf '{"ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
-		"$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
+	printf '{"scan_rev":"%s","ext":%s,"has":%s,"kind":"%s","url":"%s","title":"%s","exit":"%s","auto":"%s","node":"%s","quota":{"up":"%s","down":"%s","total":"%s","expire":"%s"},"updated":%s,"list":%s,"vpn":%s,"hidden":[%s],"exclude":"%s","hide_names":[%s],"noauto_mk":"%s","noauto_names":[%s],"fell":"%s","pick":"%s","pick_iv":%s,"pick_tol":%s,"ping_at":%s,"ping":{%s},"order_head":"%s","fast_head":"%s","lat_mode":"%s","ping_blk":[%s],"ping_tcp":[%s],"home":"%s","node_pol":"%s"}\n' \
+		"$(_st_scan_rev)" "$ext" "$has" "$kind" "$(esc "$url")" "$(esc "$title")" "$vexit" "$(_st_sub_auto_get)" "$(esc "$node")" \
 		"$(esc "$up")" "$(esc "$down")" "$(esc "$total")" "$(esc "$expire")" "${mt:-0}" "$list" "$vpn" "$hidden" "$(esc "$(cat "$ST_SUB_EXCL" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_HIDE")" \
 		"$(esc "$(cat "$ST_SUB_NOAUTO_MK" 2>/dev/null)")" "$(_zm_json_lines "$ST_SUB_NOAUTO")" "$(esc "$(head -n1 "$ST_SUB_FELL" 2>/dev/null)")" \
 		"$(_st_pick)" "$(_st_pick_iv)" "$(_st_pick_tol)" "$(date -r "$ST_SUB_PING" +%s 2>/dev/null || echo 0)" \
@@ -44911,8 +45369,8 @@ steer_sub_status() {
 		"$(_st_lat_mode)" "$([ -s "$ST_SUB_PING" ] && awk -F'\t' -v q='"' 'function j(s,    o, i, c, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c < " ") o = o " "; else o = o c } return o } $3 == "b" { n = j($1); printf "%s%s%s%s", (c++ ? "," : ""), q, n, q }' "$ST_SUB_PING")" \
 		"$([ -s "$ST_SUB_PING" ] && awk -F'\t' -v q='"' 'function j(s,    o, i, c, n) { o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\") o = o "\\\\"; else if (c == "\"") o = o "\\\""; else if (c < " ") o = o " "; else o = o c } return o } $3 == "t" { n = j($1); printf "%s%s%s%s", (c++ ? "," : ""), q, n, q }' "$ST_SUB_PING")" \
 		"$(esc "$(head -n1 "$ST_SUB_HOME" 2>/dev/null)")" "$(_st_node_pol)" | sed '$ s/}$//'
-	printf ',"group":"%s","groups":%s,"stubs":[%s],"miss":[%s],"grp_nojq":%s,"insecure":%s,"happ":%s,"happ_chain":%s,"happ_old":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"wd":{"check":%s,"fails":%s,"back":%s}}\n' "$(esc "$grp")" "$grps" "$stubs" "$miss" "$nojq" "$(_stl_insec "$ST_SUB" && echo true || echo false)" "$([ -f "$ST_SUB_URL.happ" ] && echo true || echo false)" "$(sed -n 's/^chain=\([0-9][0-9]*\)$/\1/p' "$ST_SUB_URL.happ" 2>/dev/null | head -n1 | grep . || echo 0)" "$([ -f "$ST_SUB_URL.happ" ] && ! grep -q '^chain=' "$ST_SUB_URL.happ" 2>/dev/null && echo true || echo false)" \
-		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_wd_check)" "$(_st_wd_fails)" "$(_st_wd_back)"
+	printf ',"group":"%s","groups":%s,"stubs":[%s],"miss":[%s],"grp_nojq":%s,"insecure":%s,"happ":%s,"happ_chain":%s,"happ_old":%s,"nopq":{"mode":"%s","auto":"%s","on":%s},"wd":{"check":%s,"fails":%s,"back":%s},"insec_avail":%s}\n' "$(esc "$grp")" "$grps" "$stubs" "$miss" "$nojq" "$insec" "$([ -f "$ST_SUB_URL.happ" ] && echo true || echo false)" "$(sed -n 's/^chain=\([0-9][0-9]*\)$/\1/p' "$ST_SUB_URL.happ" 2>/dev/null | head -n1 | grep . || echo 0)" "$([ -f "$ST_SUB_URL.happ" ] && ! grep -q '^chain=' "$ST_SUB_URL.happ" 2>/dev/null && echo true || echo false)" \
+		"$(_st_nopq_mode)" "$(esc "$(head -n1 "$ST_NOPQ_AUTO" 2>/dev/null)")" "$(_st_nopq_have && echo true || echo false)" "$(_st_wd_check)" "$(_st_wd_fails)" "$(_st_wd_back)" "$insec_avail"
 }
 
 _st_hp_build() {
@@ -44958,45 +45416,51 @@ _st_tcp_one() {
 	rm -f "$out.a" "$out.b"
 }
 
-steer_sub_tcp() {
-	local t dir list="" i p f hp retry="" out="" sep="" ms ov ids="" pr=""
+steer_sub_tcp() (
+	local t dir i hp retry="" out="" sep="" ms ov
 	_zm_has curl || { echo '{"error":"на роутере нет curl"}'; return 1; }
+	case "$1" in ''|*[!0-9,]*) echo '{"error":"неверный список узлов"}'; return 1 ;; esac
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || { echo '{"error":"подписки нет"}'; return 1; }
 	_st_hp_build
 	ov="$(_st_over_dev)"
-	dir="$ST_RUN/tcp.$$"; mkdir -p "$dir"
-	ids="$(printf '%s' "$1" | tr ',' ' ')"
-	printf '%s\n' $ids > "$dir/ids"
-	awk -F'\t' 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 "\t" $4 }' "$dir/ids" "$t" > "$dir/tbl" 2>/dev/null
-	for i in $ids; do
-		case "$i" in ''|*[!0-9]*) continue ;; esac
-		pr=""; f=""
-		while IFS='	' read -r g pr f; do [ "$g" = "$i" ] && break; pr=""; f=""; done < "$dir/tbl"
-		p="$(_stl_mod_of "$pr")"
-		hp=""
-		[ -n "$pr" ] && [ "$p" != hysteria2 ] && hp="$(awk -F'\t' -v m="$p" -v n="$f" '$1 == m && $2 == n { print $3, $4; exit }' "$ST_SUB_NODES.hp" 2>/dev/null)"
-		if [ -z "$hp" ]; then echo udp > "$dir/$i.k"; list="$list $i"; continue; fi
-		echo "$hp" > "$dir/$i.k"
+	umask 077
+	mkdir -p "$ST_RUN"
+	dir="$(mktemp -d "$ST_RUN/tcp.XXXXXXXX")" || { echo '{"error":"temp"}'; return 1; }
+	trap 'rm -rf "$dir"' EXIT
+	# Один проход по таблицам вместо отдельного процесса для каждого порта.
+	# У разных модулей могут совпадать локальные индексы.
+	awk -F'\t' -v ids="$1" -v hp="$ST_SUB_NODES.hp" '
+		BEGIN {
+			n=split(ids,a,",")
+			while ((getline < hp)>0) addr[$1,$2]=$3 " " $4
+			close(hp)
+		}
+		{ p=($2=="vless" || $2=="hysteria2" ? $2 : "proxy"); target[$1]=addr[p,$4] }
+		END {
+			for (k=1;k<=n;k++) {
+				i=a[k]
+				if (i ~ /^(0|[1-9][0-9]*)$/ && !sent[i]++) print i,(target[i]!="" ? target[i] : "udp")
+			}
+		}' "$t" > "$dir/table" || { echo '{"error":"nodes"}'; return 1; }
+	while read -r i hp; do
+		[ "$hp" != udp ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 3 "$dir/$i" "$ov" &
-		list="$list $i"
-	done
+	done < "$dir/table"
 	wait
-	for i in $list; do
-		[ "$(cat "$dir/$i.k")" != udp ] && [ ! -s "$dir/$i" ] || continue
-		hp="$(cat "$dir/$i.k")"
+	while read -r i hp; do
+		[ "$hp" != udp ] && [ ! -s "$dir/$i" ] || continue
 		_st_tcp_one "${hp% *}" "${hp#* }" 6 "$dir/$i" "$ov" &
 		retry=1
-	done
+	done < "$dir/table"
 	[ -n "$retry" ] && wait
-	for i in $list; do
-		if [ "$(cat "$dir/$i.k")" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
-		elif ms="$(cat "$dir/$i" 2>/dev/null)" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
+	while read -r i hp; do
+		if [ "$hp" = udp ]; then out="$out$sep\"$i\":{\"core\":true}"
+		elif [ -s "$dir/$i" ] && read -r ms < "$dir/$i" && [ -n "$ms" ]; then out="$out$sep\"$i\":{\"ok\":true,\"ms\":$ms}"
 		else out="$out$sep\"$i\":{\"ok\":false}"; fi
 		sep=","
-	done
-	rm -rf "$dir"
+	done < "$dir/table"
 	printf '{"results":{%s}}\n' "$out"
-}
+)
 
 _st_pick() { set -- $(head -n1 "$ST_SUB_PICK" 2>/dev/null); [ "$1" = ping ] && echo ping || echo order; }
 
@@ -45026,7 +45490,7 @@ _st_bind() {
 	ST_SUB_PICK="$d/sub.pick"; ST_LAT_MODE="$d/lat.mode"; ST_SUB_PING="$d/sub.ping"; ST_SUB_ORDER="$d/sub.order"
 	ST_SUB_GRP="$d/sub.group"; ST_SUB_GRPS="$d/sub.autogrp"
 	ST_SUB_VIA="$d/sub.via"; ST_SUB_VIA_ERR="$d/sub.via.err"
-	rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
+	[ "${2:-}" = sub_scan ] || rm -f "$ST_SUB_VIA" "$ST_SUB_VIA_ERR" 2>/dev/null
 	STL_VPN_DEVS="$STL_VPN_DEV ${STL_VPN_PFX}_vless ${STL_VPN_PFX}_hy2 ${STL_VPN_PFX}_trojan ${STL_VPN_PFX}_ss ${STL_VPN_PFX}_socks ${STL_VPN_PFX}_http ${STL_VPN_PFX}_vmess"
 }
 
@@ -45291,6 +45755,8 @@ _st_ping_cron() {
 }
 
 _st_ping_measure() {
+	local _ST_SCAN_VERSION
+	_ST_SCAN_VERSION="$(stl_version)"
 	local t dir hid i proto pidx fidx name rest p hp k n=0 hy=0 f ms j tab kd ov ci
 	[ -s "$ST_SUB" ] && _st_vpn_ok && t="$(_st_nodes)" || return 1
 	_zm_has curl || return 1
@@ -45453,7 +45919,9 @@ _st_heads() {
 
 _st_ping_line() { awk -F'\t' -v w="$1" '$1 == w { print $2; exit }' "$ST_SUB_PING" 2>/dev/null; }
 
-_st_ping_refresh() {
+_st_ping_refresh() (
+	_st_lock_take "$ST_RUN/ping.lock" || { _rb_warn "Уже идёт проверка серверов"; return 1; }
+	trap 'rmdir "$ST_RUN/ping.lock" 2>/dev/null' EXIT
 	local cur="" total ok best ms blk fast fms
 	_rb_say "Замеряем пинг узлов подписки"
 	_st_owns "steer-spec" && stl_running && stl_state vpn >/dev/null 2>&1 && [ "$STL_UP" = true ] && cur="$(_st_active_key)"
@@ -45473,7 +45941,7 @@ _st_ping_refresh() {
 	elif [ "$ok" -gt 0 ]; then echo "   ✓ Отвечают $ok из $total"
 	else _rb_warn "Ни один узел не ответил на пинг — ядро steer переберёт их само по порядку"; fi
 	return 0
-}
+)
 
 _st_ping_ready() {
 	[ "$(_st_pick)" = ping ] && [ -s "$ST_SUB" ] && [ ! -s "$ST_SUB_NODE" ] && _st_use_vpn && _st_installed &&
@@ -54269,6 +54737,10 @@ list_methods() {
 	json_add_object "z2_conf_get";                   json_close_object
 	json_add_object "z2_conf_set";                   json_add_string "content" "string"; json_close_object
 	json_add_object "z2_conf_restore";               json_close_object
+	json_add_object "z2_lists_status";              json_close_object
+	json_add_object "z2_list_get";                  json_add_string "id" "string"; json_close_object
+	json_add_object "z2_list_set";                  json_add_string "id" "string"; json_add_string "content" "string"; json_close_object
+	json_add_object "z2_list_restore";              json_add_string "id" "string"; json_close_object
 	json_add_object "z2_strat_get";                   json_close_object
 	json_add_object "z2_blob_get";                   json_close_object
 	json_add_object "z2_blob_check";                 json_close_object
@@ -54489,6 +54961,10 @@ call_method() {
 		# задачу: иначе на слабом роутере вызов не успевает ответить (см. _zmj_spawn).
 		z2_conf_set)                   json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2conf z2_conf_set ;;
 		z2_conf_restore)               "$BACKEND" _zmj_spawn z2confdef z2_conf_restore ;;
+		z2_lists_status)                "$BACKEND" z2_lists_status ;;
+		z2_list_get)                  json_get_var id id; "$BACKEND" z2_list_get "$id" ;;
+		z2_list_set)                  json_get_var id id; json_get_var content content; printf '%s' "$content" | "$BACKEND" _zmj_send z2list z2_list_set "$id" ;;
+		z2_list_restore)              json_get_var id id; "$BACKEND" _zmj_spawn z2listdef z2_list_restore "$id" ;;
 		z2_strat_get)                  "$BACKEND" z2_strat_get ;;
 		z2_blob_get)                  "$BACKEND" z2_blob_get ;;
 		z2_blob_check)                  "$BACKEND" z2_blob_check ;;
@@ -54683,6 +55159,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"zapret_ports_get",
 					"zapret_lists_status",
 					"zapret_list_get",
+					"z2_lists_status",
+					"z2_list_get",
 					"tg_status",
 					"tgws_status",
 					"test_status",
@@ -54808,6 +55286,8 @@ cat > '/usr/share/rpcd/acl.d/luci-app-zapret-manager.json' << 'ZM_INSTALLER_EOF'
 					"z2_blob_check",
 					"zapret_list_set",
 					"zapret_list_restore",
+					"z2_list_set",
+					"z2_list_restore",
 					"tg_action",
 					"tg_restart_all",
 					"tgws_action",
@@ -55006,6 +55486,7 @@ var MULTI_ARG = /^[A-Za-z0-9_.:@-]{1,64}$/;
 // поэтому зовём их поодиночке — панель сама дождётся задачи опросом.
 var MULTI_NO = { system_info: 1, job_status: 1, log_tail: 1,
 	z2_conf_set: 1, z2_conf_restore: 1, z2_strat_set: 1, z2_strat_block_set: 1, z2_blob_set: 1,
+	z2_list_set: 1, z2_list_restore: 1,
 	fs2_list: 1, fs2_preview: 1, fs2_check: 1, fs2_ulist: 1, fs2_default: 1, ws_toggle: 1 };
 var _mq = null, _multiOff = false, _multiFails = 0, _callMulti = null, _inflight = {};
 // Методы, которые на роутере работают дольше, чем rpcd ждёт ответ (см. _zmj_spawn
@@ -55215,6 +55696,10 @@ var callNfqwsOptSet = zmDeclare({ object: 'zapret-manager', method: 'nfqws_opt_s
 var callZ2ConfGet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_get', expect: {} });
 var callZ2ConfSet = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_set', params: ['content'], expect: {} });
 var callZ2ConfRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_conf_restore', expect: {} });
+var callZ2ListsStatus = zmDeclare({ object: 'zapret-manager', method: 'z2_lists_status', expect: {} });
+var callZ2ListGet = zmDeclare({ object: 'zapret-manager', method: 'z2_list_get', params: ['id'], expect: {} });
+var callZ2ListSet = zmDeclare({ object: 'zapret-manager', method: 'z2_list_set', params: ['id', 'content'], expect: {} });
+var callZ2ListRestore = zmDeclare({ object: 'zapret-manager', method: 'z2_list_restore', params: ['id'], expect: {} });
 var callZ2StratGet = zmDeclare({ object: 'zapret-manager', method: 'z2_strat_get', expect: {} });
 var callFs2List = zmDeclare({ object: 'zapret-manager', method: 'fs2_list', expect: {} });
 var callFs2ListRefresh = zmDeclare({ object: 'zapret-manager', method: 'fs2_list_refresh', expect: {} });
@@ -57284,7 +57769,7 @@ function hidePicker(o) {
 	var wDesc = W.desc || ('Эти ' + noun + ' не показываются в списке и не используются.');
 	var wHint = W.hint || ('Отметьте ' + noun + ', которые нужно скрыть, и нажмите «Сохранить». Скрытые не показываются и не используются — ни вручную, ни в автовыборе.');
 	var el = E('div', { 'class': 'zm-hide' });
-	var items = [], info = {}, selecting = false, pick = {}, phr = [], phr0 = '', phrI = [], saving = false, lastSig = '';
+	var items = [], info = {}, selecting = false, pick = {}, phr = [], phr0 = '', phrI = [], saving = false, lastSig = '', plain = false;
 	var bar = saveBar({ saveLabel: 'Сохранить', busyText: 'Сохраняем…', onCancel: function() { stop(); }, onSave: save });
 	function real() { return items.filter(function(it) { return !it.gone; }); }
 	function hiddenCount() { return items.filter(function(it) { return !it.gone && (it.hidden || it.locked || it.withName); }).length; }
@@ -57393,6 +57878,7 @@ function hidePicker(o) {
 	}
 	function render() {
 		el.innerHTML = '';
+		plain = false;
 		if (info.error && !items.length && !hiddenCount()) { el.appendChild(E('p', { 'class': 'zm-hint' }, [ info.error ])); return; }
 		var hc = hiddenCount(), gn = goneNames();
 		if (!selecting) {
@@ -57418,7 +57904,10 @@ function hidePicker(o) {
 					E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts)
 				]);
 				el.appendChild(box);
-			} else el.appendChild(E('div', { 'class': 'zm-hide-bar' }, [ E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts) ]));
+			} else {
+				plain = true;
+				el.appendChild(E('div', { 'class': 'zm-hide-bar' }, [ E('div', { 'class': 'zm-actions', 'style': 'margin:0' }, acts) ]));
+			}
 			bar.set(false);
 			return;
 		}
@@ -57457,6 +57946,8 @@ function hidePicker(o) {
 		render();
 	};
 	el.selecting = function() { return selecting; };
+	// виджет сейчас — одна кнопка без списка и без блока скрытых
+	el.isPlain = function() { return plain; };
 	el.startButton = function() {
 		var hc = hiddenCount();
 		if (info.noEdit || !(items.length > 1 || hc)) return null;
@@ -58221,6 +58712,10 @@ return baseclass.extend({
 	z2ConfGet: callZ2ConfGet,
 	z2ConfSet: bigText(callZ2ConfSet),
 	z2ConfRestore: callZ2ConfRestore,
+	z2ListsStatus: callZ2ListsStatus,
+	z2ListGet: callZ2ListGet,
+	z2ListSet: bigArg2(callZ2ListSet),
+	z2ListRestore: callZ2ListRestore,
 	z2StratGet: callZ2StratGet,
 	fs2List: callFs2List,
 	fs2ListRefresh: callFs2ListRefresh,
@@ -61725,7 +62220,7 @@ var PHASE_TEXT = {
 
 var STEER_TABS = [ { id: 'conn', label: 'Подключение' }, { id: 'svc', label: 'Сервисы' }, { id: 'dev', label: 'Устройства' }, { id: 'byp', label: 'Исключения', common: true }, { id: 'set', label: 'Настройки', common: true } ];
 var PROBE_LABELS = { icmp: 'ICMP (ping)', tcp: 'Сайт через туннель (без ping)', none: 'Только факт поднятия' };
-var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
+var SEC_BOUND = { sub_fm: 1, sub_noauto: 1, lists: 1, devs_set: 1, sub_status: 1, sub_probe: 1, sub_tcp: 1, sub_scan: 1, lat_mode: 1, node_pol: 1, wd_set: 1, sub_home: 1, sub_links_get: 1, sub_set: 1, sub_links: 1, sub_update: 1, sub_remove: 1, sub_node: 1, sub_group: 1, sub_filter: 1, sub_hide: 1, sub_pick: 1, sub_ping: 1, sub_insecure: 1, sub_happ: 1 };
 
 function latClass(ms) {
 	if (!(ms > 0)) return 'zm-lat-none';
@@ -62063,6 +62558,7 @@ return view.extend({
 			var exitWarp = ok && warpExitAfter && /^warp_(setup|own|mode|iface)$/.test(done) && data.exit === 'vpn' && data.warp_on;
 			warpExitAfter = false;
 			if (ok && (done === 'sub_set' || done === 'sub_exit' || done === 'sec_kind')) { connPick = null; ifChoose = false; ifSel = null; }
+			if (ok && done === 'sub_set') { subEditOpen = false; subEditVal = ''; }
 			if (ok && (done === 'sec_kind' || done === 'sub_exit')) { awgData = null; tunData = null; lanInfo = null; }
 			if (done === 'warp_iface' || done === 'ext_pick' || done === 'warp_restart') awgData = null;
 			if (ok && (done === 'sub_set' || done === 'sub_links' || done === 'sub_update')) {
@@ -62701,8 +63197,8 @@ return view.extend({
 					mainCard.appendChild(E('div', { 'class': 'zm-row' }, [
 						E('span', { 'class': 'zm-label' }, 'Сервисы идут через'),
 						E('div', { 'class': 'zm-seg' }, [
-							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) act('sub_exit', 'warp', 'Переключаем на ' + warpName()); } }, warpName()),
-							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) act('sub_exit', 'vpn', 'Переключаем на VPN'); } }, [ String(data.sub_label || 'VPN') ])
+							E('div', { 'class': 'zm-seg-item' + (!isVpn ? ' zm-active' : ''), 'click': function() { if (isVpn && !busy) exitGo('warp'); } }, warpName()),
+							E('div', { 'class': 'zm-seg-item' + (isVpn ? ' zm-active' : ''), 'click': function() { if (!isVpn && !busy) exitGo('vpn'); } }, [ String(data.sub_label || 'VPN') ])
 						]),
 						isVpn ? vpnBadge() : badge(ts[1], ts[0])
 					]));
@@ -63752,6 +64248,52 @@ return view.extend({
 			return connPick || mainCur();
 		}
 		function mainBack() { connPick = null; ifChoose = false; ifSel = null; wayOpen = false; renderAll(); }
+		// Название подключения основой секции — для вопросов о переключении.
+		function exitTitle(id, o) {
+			if (id === 'vpn') return 'VPN' + (data.sub_label ? ' \u00b7 ' + data.sub_label : '');
+			if (id === 'warp') return warpName();
+			if (id === 'masque') return 'MASQUE';
+			if (id === 'iface') { var nm = (o && o.tun) || (data.main_tun || {}).name || ''; return '\u0422\u0443\u043d\u043d\u0435\u043b\u044c' + (nm ? ' ' + nm : ''); }
+			return '\u043d\u0430\u043f\u0440\u044f\u043c\u0443\u044e';
+		}
+		// Ключ подключения: для туннеля важно имя, иначе смена туннеля на другой
+		// выглядела бы как переключение на то же самое.
+		function exitKey(id, o) {
+			return id === 'iface' ? 'iface:' + ((o && o.tun) || (data.main_tun || {}).name || '') : id;
+		}
+		// Спрашивает перед переключением основы секции: сервисы сейчас работают через одно
+		// подключение, а нажатие переведёт их на другое. Если переключаться не с чего
+		// (Steer выключен или ещё ничего не выбрано) — сразу запускает действие.
+		function exitAsk(target, run, o) {
+			o = o || {};
+			var cur = data.exit || 'none';
+			if (!data.installed || data.stopped || cur === 'none' || exitKey(cur) === exitKey(target, o)) { run(); return; }
+			var from = exitTitle(cur), to = exitTitle(target, o);
+			zm.dialog({
+				title: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u043d\u0430 ' + to + '?',
+				intro: '\u0421\u0435\u0439\u0447\u0430\u0441 \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u0438\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + from + '. \u041f\u043e\u0441\u043b\u0435 \u043f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043e\u043d\u0438 \u043f\u043e\u0439\u0434\u0443\u0442 \u0447\u0435\u0440\u0435\u0437 ' + to + '.',
+				blocks: [ { type: 'list', title: '\u0427\u0442\u043e \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u0441\u044f', items: [
+					from + ' \u043e\u0441\u0442\u0430\u043d\u0435\u0442\u0441\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u043c \u2014 \u0432\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f \u043c\u043e\u0436\u043d\u043e \u0442\u043e\u0439 \u0436\u0435 \u043a\u043d\u043e\u043f\u043a\u043e\u0439.',
+					'\u041f\u043e\u0434\u043f\u0438\u0441\u043a\u0430, \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0439 \u0441\u0435\u0440\u0432\u0435\u0440, \u0441\u043f\u0438\u0441\u043a\u0438 \u0438 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0430 \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u044f\u0442\u0441\u044f.',
+					'\u0421\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u0435\u0440\u0432\u0451\u0442\u0441\u044f \u043d\u0430 \u043f\u0430\u0440\u0443 \u0441\u0435\u043a\u0443\u043d\u0434.'
+				] } ],
+				okText: '\u041f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u044c',
+				cancelText: '\u041e\u0441\u0442\u0430\u0442\u044c\u0441\u044f \u043d\u0430 ' + from
+			}).then(function(v) { if (v) run(); else if (o.cancel) o.cancel(); });
+		}
+		// Готовые действия переключения основы секции: тост, аргумент sub_exit и, если нужно,
+		// закрытие выбора туннеля. Один вход вместо одинаковых замыканий в разных местах.
+		function exitGo(target, o) {
+			o = o || {};
+			var msg = o.toast || (target === 'warp' ? 'Переключаем на ' + warpName()
+				: target === 'masque' ? 'Переключаем сервисы на MASQUE'
+					: target === 'vpn' ? 'Переключаем на VPN'
+						: 'Пускаем сервисы через ' + (o.tun || ''));
+			exitAsk(target, function() {
+				if (o.closeIf) { ifChoose = false; ifSel = null; }
+				act('sub_exit', target === 'iface' ? 'iface:' + (o.tun || '') : target, msg);
+			}, o);
+		}
 		function warpView() {
 			if (!data.installed || data.blocker) return false;
 			if (isMain()) return mainKind() === 'warp';
@@ -64296,17 +64838,18 @@ return view.extend({
 				if (subInFlight === g) subInFlight = -1;
 				if (g !== secGen) return next();
 				subLoading = false;
-				subErr = !!(res && res.error);
+				subErr = !res || !!res.error;
 				if (probeAfterLoad && res && !res.error) {
 					probeAfterLoad = false;
 					if (res.has && res.ext && res.list && (res.list.nodes || []).length) setTimeout(function() { lat = {}; probeAll(); }, 300);
 				}
 				if (res && !res.error) {
 					var old = subData && subData.list && subData.list.nodes ? subData.list.nodes.map(function(n) { return n.name; }).join('|') : null;
+					var oldRev = subData && subData.scan_rev;
 					var oldFm = JSON.stringify(subData && subData.list && subData.list.fm);
 					subData = res;
 					var now = res.list && res.list.nodes ? res.list.nodes.map(function(n) { return n.name; }).join('|') : null;
-					if (old !== now || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
+					if (old !== now || oldRev !== res.scan_rev || oldFm !== JSON.stringify(res.list && res.list.fm)) lat = {};
 				}
 				renderSub();
 				next();
@@ -64324,6 +64867,8 @@ return view.extend({
 		}
 
 		// Панель может добавлять « (2)» к имени на карточке. Ядру передаём исходное имя.
+		// У каждого узла VLESS своя настройка: «Из подписки», «Вкл», «Выкл».
+		// Нажатие сохраняется сразу — отдельной кнопки «Применить» нет.
 		function fmEditor(list, locked, save) {
 			if (!list || !list.fm) return null;
 			var defs = Object.create(null), saved = Object.create(null), names = [];
@@ -64341,37 +64886,28 @@ return view.extend({
 				});
 			});
 			if (!names.length) return null;
-			var box = E('details', {}, [E('summary', {}, 'Фрагментация TLS (fm) для VLESS')]);
-			var node = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Узел VLESS', 'style': 'max-width:100%' });
-			var mode = E('select', { 'class': 'cbi-input-select', 'aria-label': 'Режим fm' });
-			var hint = E('p', { 'class': 'zm-hint' });
-			var apply = E('button', { 'class': 'cbi-button cbi-button-action', 'type': 'button' }, 'Применить fm');
-			function key() { return names[node.selectedIndex]; }
-			function update() { apply.disabled = locked || mode.value === (saved[key()] || 'auto'); }
-			function select() {
-				var k = key(), n = defs[k];
-				node.disabled = locked;
-				mode.value = saved[k] || 'auto';
-				mode.options[1].disabled = mode.options[2].disabled = !n;
-				mode.disabled = locked || (!n && !saved[k]);
-				hint.textContent = n ? 'В подписке fm ' + (n.fm_default ? 'включён' : 'выключен') + '. Настройка сохраняется по точному имени после обновления подписки. Проверка «Только TCP» не проверяет TLS.'
-					: 'Узел отсутствует, имя повторяется или нет TLS/REALITY. Доступен только сброс к настройке из подписки.';
-				update();
-			}
-			names.forEach(function(k, i) {
-				var opt = E('option', { 'value': String(i) });
-				opt.textContent = k + (saved[k] ? (saved[k] === 'on' ? ' · fm вкл.' : ' · fm выкл.') : '') + (!defs[k] ? ' · недоступен' : '');
-				node.appendChild(opt);
+			var box = E('div', { 'class': 'zm-fm' });
+			var grid = E('div', { 'class': 'zm-rl-list' });
+			var MODES = [ [ 'auto', 'Из подписки' ], [ 'on', 'Вкл' ], [ 'off', 'Выкл' ] ];
+			names.forEach(function(k) {
+				var n = defs[k], cur = saved[k] || 'auto', dis = locked;
+				grid.appendChild(E('div', { 'class': 'zm-rl-row zm-fm-row' + (n ? '' : ' zm-fm-na') }, [
+					E('div', { 'class': 'zm-rl-name zm-fm-name', 'title': k }, [
+						E('span', { 'class': 'zm-rl-nm zm-fm-nm' }, k),
+						E('span', { 'class': 'zm-fm-st' }, n ? (n.fm_default ? 'в подписке включён' : 'в подписке выключен') : 'нет TLS или REALITY')
+					]),
+					E('div', { 'class': 'zm-seg zm-fm-seg' }, MODES.map(function(m) {
+						var no = m[0] !== 'auto' && !n;
+						return E('div', {
+							'class': 'zm-seg-item' + (cur === m[0] ? ' zm-active' : '') + (dis || no ? ' zm-ow-dis' : ''),
+							'aria-pressed': cur === m[0] ? 'true' : 'false',
+							'click': function() { if (locked || no || cur === m[0]) return; save(m[0] + ':' + k); }
+						}, m[1]);
+					}))
+				]));
 			});
-			['Из подписки', 'Включить', 'Отключить'].forEach(function(label, i) {
-				mode.appendChild(E('option', { 'value': ['auto', 'on', 'off'][i] }, label));
-			});
-			node.addEventListener('change', select);
-			mode.addEventListener('change', update);
-			apply.addEventListener('click', function() { if (!apply.disabled) save(mode.value + ':' + key()); });
-			box.appendChild(E('div', { 'class': 'zm-actions' }, [node, mode, apply]));
-			box.appendChild(hint);
-			select();
+			box.appendChild(grid);
+			box.appendChild(E('p', { 'class': 'zm-hint' }, 'fm прячет начало TLS-рукопожатия от провайдера. «Из подписки» — как решил ваш VPN. Настройка хранится по имени узла и переживает обновление подписки. Проверка «Только TCP» TLS не смотрит.'));
 			return box;
 		}
 
@@ -64380,6 +64916,7 @@ return view.extend({
 		function subHidden() { var h = {}; ((subData && subData.hidden) || []).forEach(function(i) { h[i] = true; }); return h; }
 		var hideMode = false;
 		var linksOpen = false, linksBusy = false, linksVal = '';
+		var subEditOpen = false, subEditVal = '', subEditTa = null;
 		var linksEd = zm.linksEditor({ re: /^(vless|vmess|trojan|ss|socks4a?|socks5?|https?|hysteria2|hy2):\/\/[^\s#]+(#.*)?$/i, kinds: 'vless, trojan, ss, vmess, hysteria2, socks5, http', placeholder: 'vless://…\ntrojan://…\nhysteria2://…',
 			empty: 'Серверов в списке нет — добавьте хотя бы одну ссылку на сервер.',
 			busy: function() { return busy || linksBusy; },
@@ -64412,7 +64949,7 @@ return view.extend({
 
 		function nodeLat(n) {
 			var l = nodeLat0(n), v = subData && subData.vpn;
-			if (l && !l.ok && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
+			if (l && !l.ok && !l.incomplete && !l.busy && !l.pend && v && v.up && v.node && v.node === n.name)
 				return { ok: true, inUse: true, ms: l.tcp > 0 ? l.tcp : 0, why: l.why || '' };
 			return l;
 		}
@@ -64452,7 +64989,7 @@ return view.extend({
 					(subData.happ_chain > 0 ? ' Цепочек через другой сервер: ' + subData.happ_chain + ' — Steer их не умеет.' : '')),
 				E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { act('sub_happ', 'off', 'Возвращаем обычную подписку'); } }, 'Как обычно') ]));
 			if (L.skipped > 0) {
-				var why = function(t) { return String(t || 'без причины').replace(/не поддержан[аоы]?(?![а-яё])/g, 'не поддерживается'); };
+				var why = function(t) { return String(t || 'без причины').replace(/не поддержан[аоы]?(?![а-яё])/g, 'не поддерживается').replace(/^allowInsecure\b.*$/i, 'сервер просит не проверять сертификат — включите переключатель «Узлы без проверки сертификата»'); };
 				var ex = function(r) { return r.example ? '«' + r.example + '»' + (r.count > 1 ? ' и ещё ' + (r.count - 1) : '') : ''; };
 				var one = sk.length === 1 && sk[0].example;
 				out.push(E('div', { 'class': 'zm-hint' }, [ 'Пропущено узлов: ' + L.skipped + (one ? ': ' + ex(sk[0]) : ''),
@@ -64497,7 +65034,7 @@ return view.extend({
 		function pickNode(n) {
 			if (busy || picking || subData.node === n.name) return;
 			var l = nodeLat(n);
-			if (l && !l.busy && !l.pend && !l.ok && !l.router) { askDead(n, l); return; }
+			if (l && !l.busy && !l.pend && !l.incomplete && !l.ok && !l.router) { askDead(n, l); return; }
 			picking = true;
 			var bt = zm.busyToast('Проверяем узел «' + n.name + '»', 'запрос через узел — обычно до 10 секунд'), g = secGen;
 			var go = function() { subAct('sub_node', n.name, 'Выбираем узел ' + n.name); };
@@ -64542,6 +65079,12 @@ return view.extend({
 		}
 		var autoPick = mkNoAuto();
 
+		function resultState(l, fast) {
+			if (!l || l.busy || l.pend || l.incomplete) return 'pending';
+			if (!l.ok) return 'error';
+			return l.tcpOnly && !fast ? 'pending' : 'ok';
+		}
+
 		function probeAll() {
 			var hm = subHidden(), nodes = subNodesAll().filter(function(n) { return !hm[n.index]; });
 			if (probing || !nodes.length) return;
@@ -64584,13 +65127,114 @@ return view.extend({
 				});
 			}
 			function nextCore() { return core.length ? one(core.shift()).then(nextCore) : Promise.resolve(); }
-			Promise.all([ nextChunk(), nextChunk() ]).then(function() { return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]); }).then(function() {
+			// Старые ядра и секции с подложкой сохраняют свой путь проверки.
+			function legacy() {
+				return Promise.all([ nextChunk(), nextChunk() ]).then(function() {
+					return Promise.all(realMode ? [ nextCore(), nextCore(), nextCore() ] : [ nextCore(), nextCore() ]);
+				});
+			}
+			var prefix = isMain() ? '' : '~' + secCur + '~';
+			var rev = subData && subData.scan_rev, token, cursor = 0, retries = 0, idle = 0;
+			var expected = {}, seen = {}, failed = [], diagnostics = {};
+			nodes.forEach(function(n) { expected[n.index] = n; });
+			function current() {
+				return g === secGen && subData && subData.scan_rev === rev && subData.lat_mode !== 'fast';
+			}
+			function request(action) {
+				return stA('sub_scan', action + ':' + token + ':' + cursor);
+			}
+			function consume(part) {
+				var d = part.data, rows = d && d.results;
+				if (!Array.isArray(part.ids) || !part.ids.length || !Array.isArray(part.local) ||
+					part.ids.length !== part.local.length || !d) throw Error();
+				if (Array.isArray(d.singles)) rows = d.singles.map(function(x) {
+					return x && x.results && x.results.length === 1 ? x.results[0] : null;
+				});
+				if (!Array.isArray(rows) || rows.length !== part.ids.length) throw Error();
+				rows.forEach(function(r, k) {
+					var i = part.ids[k];
+					if (!Number.isInteger(i) || !expected[i] || seen[i] || !Number.isInteger(part.local[k])) throw Error();
+					seen[i] = true;
+					if (r && (r.index !== part.local[k] || typeof r.ok !== 'boolean')) throw Error();
+					if (r && r.ok) {
+						lat[i] = { ok: true, ms: r.ttfb_ms > 0 ? r.ttfb_ms : r.handshake_ms, why: r.why };
+						probeDone++;
+					} else {
+						diagnostics[i] = r;
+						failed.push(i);
+					}
+				});
+			}
+			// Открытый порт лишь уточняет причину сбоя. Он не подтверждает работу VPN.
+			function diagnose() {
+				if (!current()) throw Error();
+				if (!failed.length) return request('ack').then(function(x) { if (!x || !x.ok || !current()) throw Error(); });
+				var part = failed.splice(0, 8);
+				return stA('sub_tcp', part.join(',')).then(function(reply) {
+					if (!current()) throw Error();
+					part.forEach(function(i) {
+						var port = reply && reply.results && reply.results[i], r = diagnostics[i];
+						if (port && port.ok && port.ms > 0) lat[i] = r ?
+							{ ok: false, blocked: true, tcp: port.ms, why: r.why || '' } :
+							{ ok: true, tcpOnly: true, ms: port.ms, why: 'только TCP' };
+						else if (!r) lat[i] = { incomplete: true, why: 'Нет результата проверки' };
+						else lat[i] = { ok: false, why: port && port.ok === false ? 'нет TCP-соединения с сервером' : r.why };
+						probeDone++;
+					});
+					subFlush();
+					return diagnose();
+				});
+			}
+			function poll() {
+				if (!current() || idle > 500) throw Error();
+				return request(retries ? 'slow' : 'read').then(function(x) {
+					if (!current() || !x || !Array.isArray(x.parts) || x.stale ||
+						x.cursor !== cursor + x.parts.length) throw Error();
+					retries = 0;
+					idle = x.parts.length ? 0 : idle + 1;
+					x.parts.forEach(consume);
+					cursor = x.cursor;
+					if (x.parts.length) subFlush();
+					if (x.done) {
+						if (Object.keys(seen).length !== ids.length) throw Error();
+						return diagnose();
+					}
+					return new Promise(function(resolve) { setTimeout(resolve, x.parts.length === 6 ? 0 : 240); }).then(poll);
+				}, function(err) {
+					if (!current() || ++retries > 2) throw err;
+					return new Promise(function(resolve) { setTimeout(resolve, 400 * retries); }).then(poll);
+				});
+			}
+			function run() {
+				if (!realMode || !rev) return legacy();
+				return stA('sub_scan', 'start:' + rev).then(function(x) {
+					if (!x) throw Error();
+					if (/^[a-zA-Z0-9]{8}$/.test(x.token || '')) token = x.token;
+					if (!current()) throw Error();
+					if (x.legacy) return legacy();
+					if (x.busy) throw Error('busy');
+					if (!token) throw Error();
+					return poll();
+				});
+			}
+			run().then(function() {
 				if (g !== secGen) return;
 				probing = false;
-				var ok = nodes.filter(function(n) { var l = nodeLat(n); return l && l.ok; }).length;
-				var blk = nodes.filter(function(n) { var l = nodeLat(n); return l && l.blocked; }).length;
-				zm.toast('Проверка закончена: отвечают ' + ok + ' из ' + probeTotal + (blk ? ', порт открыт, но не пускают — ' + blk : ''), ok ? 'info' : 'warning');
+				var totals = { ok: 0, error: 0, pending: 0 };
+				nodes.forEach(function(n) { totals[resultState(nodeLat(n), !realMode)]++; });
+				zm.toast((realMode ? 'Запрос прошёл у ' : 'Порт открыт у ') + totals.ok + ' из ' + probeTotal +
+					(totals.error ? ' · с ошибкой ' + totals.error : '') +
+					(totals.pending ? ' · без результата ' + totals.pending : ''), totals.ok ? 'info' : 'warning', 4500);
 				renderSub();
+			}).catch(function(err) {
+				if (token) qcall(function() { return zm.steerAction('sub_scan', prefix + 'stop:' + token + ':' + cursor); }).catch(function() {});
+				if (g !== secGen) return;
+				probing = false;
+				lat = {};
+				renderSub();
+				zm.toast(err && err.message === 'busy' ? 'Проверка уже идёт' :
+					'Проверка прервана. Обновляем список серверов.', 'warning', 4500);
+				loadSub();
 			});
 		}
 
@@ -64610,11 +65254,64 @@ return view.extend({
 			if (!isMain()) return (secObj(secCur) || {}).kind === 'vpn';
 			return mainKind() === 'vpn';
 		}
+		function autoLabel(v) {
+			var M = { off: 'не обновляется', '3': 'каждые 3 часа', '6': 'каждые 6 часов', '12': 'каждые 12 часов', '24': 'раз в сутки' };
+			return M[String(v || 'off')] || 'не обновляется';
+		}
+		function fmSummary(list) {
+			var fm = (list && list.fm) || {}, p = [];
+			var on = (fm.fm_on || []).length, off = (fm.fm_off || []).length;
+			if (on) p.push('вкл ' + on);
+			if (off) p.push('выкл ' + off);
+			return p.length ? ('своё: ' + p.join(' · ')) : 'как в подписке';
+		}
+		var subFoldOpen = null, subFoldKey = '';
+		function subFoldLoad() {
+			var k = 'zm.st.fold.' + (isMain() ? 'main' : secCur) + '.' + ((subData && subData.kind) || '');
+			if (k === subFoldKey && subFoldOpen) return;
+			subFoldKey = k;
+			try { subFoldOpen = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch (e) { subFoldOpen = {}; }
+		}
+		function subFoldSave() {
+			try { localStorage.setItem(subFoldKey, JSON.stringify(subFoldOpen)); } catch (e) {}
+		}
+		// Раздел сворачивается на месте: карточка целиком не перерисовывается,
+		// поэтому не прыгает прокрутка и не теряется фокус с заголовка.
+		function foldBox(id, title, summary, build) {
+			subFoldLoad();
+			var open = !!subFoldOpen[id];
+			var box = E('div', { 'class': 'zm-fold zm-sub-fold' + (open ? ' zm-fold-open' : '') });
+			var head = E('div', { 'class': 'zm-fold-head', 'role': 'button', 'tabindex': '0',
+				'aria-expanded': open ? 'true' : 'false', 'aria-controls': 'zmf-' + id });
+			head.appendChild(E('span', { 'class': 'zm-svc-chev', 'aria-hidden': 'true' }, '\u203a'));
+			head.appendChild(E('span', {}, title));
+			if (summary) head.appendChild(E('span', { 'class': 'zm-fold-sum' }, summary));
+			var body = E('div', { 'class': 'zm-fold-body', 'id': 'zmf-' + id });
+			var made = false;
+			function fill() { if (made) return; made = true; build(body); }
+			if (open) fill(); else body.setAttribute('hidden', '');
+			function toggle() {
+				open = !open;
+				subFoldOpen[id] = open; subFoldSave();
+				box.className = 'zm-fold zm-sub-fold' + (open ? ' zm-fold-open' : '');
+				head.setAttribute('aria-expanded', open ? 'true' : 'false');
+				if (open) { fill(); body.removeAttribute('hidden'); } else body.setAttribute('hidden', '');
+			}
+			head.addEventListener('click', toggle);
+			head.addEventListener('keydown', function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } });
+			box.appendChild(head);
+			box.appendChild(body);
+			return box;
+		}
+
 		function renderSub() {
+			var keepFocus = subEditTa && document.activeElement === subEditTa, caretA = 0, caretB = 0;
+			if (keepFocus) { try { caretA = subEditTa.selectionStart; caretB = subEditTa.selectionEnd; } catch (e) {} }
 			subCard.innerHTML = '';
 			var show = subShow();
 			subCard.style.display = show ? '' : 'none';
 			if (!show) return;
+			var fProbe = E('div', {}), fFm = E('div', {}), fAuto = E('div', {}), fWd = E('div', {}), fUpd = E('div', {}), fSet = E('div', { 'class': 'zm-sub-set' });
 			subCard.appendChild(E('h3', {}, 'VPN: подписка или свои серверы'));
 			if (!subData) { subCard.appendChild(E('p', { 'class': 'zm-hint' }, subLoading ? 'Загружаем…' : (subErr ? 'Не удалось получить данные подписки: роутер отвечает слишком долго или занят. Откройте вкладку ещё раз.' : 'Нет данных'))); return; }
 			if (subData && subErr) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Роутер не ответил — ниже последние полученные данные. Откройте вкладку ещё раз, чтобы обновить.'));
@@ -64674,19 +65371,34 @@ return view.extend({
 			]));
 			var vpn = isMain() ? (data.exit || subData.exit) === 'vpn' : subData.exit === 'vpn';
 			if (vpn) {
+				// Статус — отдельным бейджем, имя сервера — рядом на фоне карточки: цвет плашки не
+				// заливает название сервера ни в одном из состояний.
 				var v = subData.vpn || {}, pr = v.probe || {}, st;
-				if (v.up) st = badge('zm-ok', 'подключено' + (v.node ? ' · ' + v.node : ''));
-				else if (pr.state === 'probing') st = badge('zm-warn', 'ищем рабочий узел · ' + pr.node + ' из ' + pr.total);
-				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один узел не ответил');
-				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного узла больше нет');
-				else if (pr.state === 'excluded') st = badge('zm-bad', 'все узлы скрыты или не в «Авто»');
-				else if (v.failed) st = badge('zm-bad', (subData.node ? 'узел «' + subData.node + '» не отвечает' : 'узел не отвечает') + (v.why ? ' — ' + v.why : '') + ' · ' + failText());
-				else st = badge(data.stopped ? 'zm-off' : 'zm-warn', data.stopped ? 'Steer выключен' : 'подключаемся');
-				subCard.appendChild(row('Туннель', st));
+				// При активном VPN имя берём у самого соединения: закреплённый узел может
+				// не отвечать, и Steer временно сидит на другом — показываем тот, что реально работает.
+				var srvName = v.up ? (v.node || subData.node || '') : (subData.node || v.node || '');
+				if (v.up) st = badge('zm-ok', 'подключен');
+				else if (pr.state === 'probing') st = badge('zm-warn', 'подбираем сервер · ' + pr.node + ' из ' + pr.total);
+				else if (pr.state === 'failed') st = badge('zm-bad', 'ни один сервер не ответил');
+				else if (pr.state === 'no_such_node') st = badge('zm-bad', 'выбранного сервера больше нет');
+				else if (pr.state === 'excluded') st = badge('zm-bad', 'все серверы скрыты или не в «Авто»');
+				else if (v.failed) st = badge('zm-bad', 'не отвечает' + (v.why ? ' — ' + v.why : '') + ' · ' + failText());
+				else st = badge(data.stopped ? 'zm-off' : 'zm-warn', data.stopped ? 'Steer выключен' : 'подключается');
+				subCard.appendChild(row('Сервер', E('span', { 'class': 'zm-st-line' }, [
+					st,
+					srvName ? E('b', { 'class': 'zm-st-srv' }, srvName) : E([])
+				])));
 			}
 
 			var acts = [];
 			if (subData.kind === 'url') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_update', '', 'Обновляем подписку'); } }, 'Обновить'));
+			if (subData.kind === 'url') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
+				if (subEditOpen) { subEditOpen = false; renderSub(); return; }
+				subEditVal = String(subData.url || '');
+				if (subEditTa) subEditTa.value = subEditVal;
+				subEditOpen = true;
+				renderSub();
+			} }, subEditOpen ? 'Скрыть подписку' : 'Сменить подписку'));
 			if (subData.kind === 'links') acts.push(E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { if (linksOpen) { linksOpen = false; renderSub(); } else openLinks(); } }, linksOpen ? 'Скрыть серверы' : 'Изменить серверы'));
 			acts.push(E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': (probing || busy || !nodes.length) ? '' : null, 'click': probeAll },
 				probing ? 'Проверяем ' + probeDone + ' из ' + probeTotal : 'Проверить задержку'));
@@ -64700,7 +65412,31 @@ return view.extend({
 				}).then(function(v) { if (v) subAct('sub_remove', '', own ? 'Удаляем серверы' : 'Удаляем подписку'); });
 			} }, subData.kind === 'links' ? 'Удалить серверы' : 'Удалить подписку'));
 			if (!hideMode) subCard.appendChild(E('div', { 'class': 'zm-actions' }, acts));
-			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length > 1) subCard.appendChild(zm.swRow(sortPing, 'Сортировать по пингу', 'Быстрые — первыми, неотвечающие — в конце.', function() {
+
+			if (subEditOpen && subData.kind === 'url' && !hideMode) {
+				if (!subEditTa) {
+					subEditTa = E('textarea', { 'class': 'zm-config-editor zm-sub-input zm-secret-in', 'spellcheck': 'false', 'autocorrect': 'off', 'autocapitalize': 'off', 'rows': '3', 'placeholder': 'https://… — новая ссылка на подписку' });
+					subEditTa.addEventListener('input', function() { subEditVal = subEditTa.value; });
+				}
+				if (subEditTa.value !== subEditVal) subEditTa.value = subEditVal;
+				var sTa = subEditTa;
+				subCard.appendChild(E('div', { 'class': 'zm-hide-box', 'style': 'border-style:solid; border-color:rgba(127,127,127,.3); background:transparent' }, [
+					E('div', { 'style': 'font-weight:600' }, 'Подписка'),
+					E('p', { 'class': 'zm-hint', 'style': 'margin:0' }, 'Вставьте новую ссылку на подписку и нажмите «Применить». Выбранный узел, скрытые узлы, исключения, фильтр «не брать в Авто», настройки фрагментации TLS, автовыбор и прочие настройки сохранятся и применятся к новой подписке.'),
+					sTa,
+					E('div', { 'class': 'zm-actions' }, [
+						E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
+							var v = (subEditVal || '').replace(/\s+/g, '');
+							if (!/^https?:\/\/[^\s]+$/i.test(v)) { zm.toast('Нужна ссылка на подписку — https://…', 'warning'); return; }
+							if (v === String(subData.url || '')) { zm.toast('Эта подписка уже подключена', 'info'); return; }
+							subAct('sub_set', v, 'Меняем подписку');
+						} }, 'Применить'),
+						E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() { subEditOpen = false; renderSub(); } }, 'Отмена')
+					])
+				]));
+			}
+			if (keepFocus && subEditTa && subEditTa.parentNode) { try { subEditTa.focus(); subEditTa.setSelectionRange(caretA, caretB); } catch (e) {} }
+			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length > 1) fProbe.appendChild(zm.swRow(sortPing, 'Сортировать по пингу', 'Быстрые — первыми, неотвечающие — в конце.', function() {
 				sortPing = !sortPing;
 				try { localStorage.setItem('zm.steer.sort', sortPing ? 'ping' : 'list'); } catch (e) {}
 				var tested = nodes.some(function(n) { return lat[n.index] && !lat[n.index].busy; });
@@ -64709,28 +65445,38 @@ return view.extend({
 			}));
 			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length) {
 				var lm = subData.lat_mode === 'fast' ? 'fast' : 'real';
-				subCard.appendChild(row('Проверка узлов', E('div', { 'class': 'zm-seg' }, [ { id: 'fast', label: 'Только TCP' }, { id: 'real', label: 'Через узел' } ].map(function(o) {
+				fProbe.appendChild(row('Проверка узлов', E('div', { 'class': 'zm-seg' }, [ { id: 'fast', label: 'Только TCP' }, { id: 'real', label: 'Через узел' } ].map(function(o) {
 					return E('div', { 'class': 'zm-seg-item' + (lm === o.id ? ' zm-active' : ''), 'click': function() {
 						if (lm === o.id) return;
 						if (probing || busy) { zm.toast('Дождитесь окончания проверки', 'warning'); return; }
 						stA('lat_mode', o.id).then(function(res) {
 							if (!res || res.error) { zm.toast((res && res.error) || 'Роутер не ответил', 'error'); return; }
-							subData.lat_mode = res.mode;
+							subData.lat_mode = res.mode; lat = {};
 							zm.toast(res.mode === 'fast' ? 'Узлы проверяются только по TCP' : 'Узлы проверяются запросом через узел', 'info');
 							renderSub();
 						}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 					} }, o.label);
 				}))));
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, lm === 'fast'
+				fProbe.appendChild(E('p', { 'class': 'zm-hint' }, lm === 'fast'
 					? 'Проверяется только порт — быстро и легко для роутера, но узел под блокировкой может выглядеть живым.'
 					: 'Порт и настоящий запрос через узел. «Порт открыт, не пускает» — трафик не проходит, обычно блокирует провайдер.'));
+			}
+			if (!hideMode && !(linksOpen && subData.kind === 'links') && nodes.length) {
+				fSet.appendChild(foldBox('probe', 'Проверка узлов', subData.lat_mode === 'fast' ? 'только TCP' : 'через узел', function(body) {
+					while (fProbe.firstChild) body.appendChild(fProbe.firstChild);
+				}));
 			}
 			if (!hideMode && !linksOpen) {
 				var fmBox = fmEditor(subData.list, busy || probing, function(value) {
 					if (busy || probing) return;
 					subAct('sub_fm', value, 'Применяем настройку fm');
 				});
-				if (fmBox) subCard.appendChild(fmBox);
+				if (fmBox) {
+					fFm.appendChild(fmBox);
+					fSet.appendChild(foldBox('fm', 'Фрагментация TLS (fm) для VLESS', fmSummary(subData.list), function(body) {
+						while (fFm.firstChild) body.appendChild(fFm.firstChild);
+					}));
+				}
 			}
 			if (linksOpen && subData.kind === 'links' && !hideMode) {
 				subCard.appendChild(E('div', { 'class': 'zm-hide-box', 'style': 'border-style:solid; border-color:rgba(127,127,127,.3); background:transparent' }, [
@@ -64744,14 +65490,13 @@ return view.extend({
 
 			var isPing = subData.pick === 'ping';
 			function latOf(n) { return nodeLat(n); }
-			function pingHeadNote(full) {
+			function pingHeadNote() {
 				var h = subData.order_head, f = subData.fast_head, pm = subData.ping || {}, hm = +pm[h] || 0, fm = +pm[f] || 0;
-				if (f && h && f !== h && fm > 0 && hm > fm) return 'держим по порогу: самый быстрый — ' + f + ' (' + fm + ' мс), он быстрее всего на ' + (hm - fm) + ' мс при пороге смены ' + (subData.pick_tol != null ? subData.pick_tol : 50) + ' мс' + (full ? '; «Замерить и выбрать сейчас» перейдёт на него' : '');
+				if (f && h && f !== h && fm > 0 && hm > fm) return 'держим по порогу: самый быстрый — ' + f + ' (' + fm + ' мс), он быстрее всего на ' + (hm - fm) + ' мс при пороге смены ' + (subData.pick_tol != null ? subData.pick_tol : 50) + ' мс';
 				return 'первым по пингу — ' + h;
 			}
 			if (!hideMode && nodes.length > 1) {
-				subCard.appendChild(E('h4', { 'style': 'margin:16px 0 4px' }, 'Автовыбор узла'));
-				subCard.appendChild(row('Режим «Авто»', E('div', { 'class': 'zm-seg' }, [ { id: 'order', label: 'Первый рабочий' }, { id: 'ping', label: 'По пингу' } ].map(function(o) {
+				fAuto.appendChild(row('Режим «Авто»', E('div', { 'class': 'zm-seg' }, [ { id: 'order', label: 'Первый рабочий' }, { id: 'ping', label: 'По пингу' } ].map(function(o) {
 					return E('div', { 'class': 'zm-seg-item' + ((isPing ? 'ping' : 'order') === o.id ? ' zm-active' : ''), 'click': function() {
 						if (busy || (isPing ? 'ping' : 'order') === o.id) return;
 						subAct('sub_pick', o.id === 'ping' ? 'ping:' + (subData.pick_iv || 15) + ':' + (subData.pick_tol != null ? subData.pick_tol : 50) : 'order', o.id === 'ping' ? 'Включаем автовыбор по пингу — замеряем узлы' : 'Автовыбор: первый рабочий узел');
@@ -64759,31 +65504,31 @@ return view.extend({
 				}))));
 				if (isPing) {
 					var IVS = [ { id: 15, label: '15 мин' }, { id: 30, label: '30 мин' }, { id: 60, label: '1 ч' }, { id: 180, label: '3 ч' } ];
-					subCard.appendChild(row('Перепроверять', E('div', { 'class': 'zm-seg' }, IVS.map(function(o) {
+					fAuto.appendChild(row('Перепроверять', E('div', { 'class': 'zm-seg' }, IVS.map(function(o) {
 						return E('div', { 'class': 'zm-seg-item' + (+subData.pick_iv === o.id ? ' zm-active' : ''), 'click': function() {
 							if (busy || +subData.pick_iv === o.id) return;
 							subAct('sub_pick', 'ping:' + o.id + ':' + (subData.pick_tol != null ? subData.pick_tol : 50), 'Перепроверка пинга: раз в ' + o.label);
 						} }, o.label);
 					}))));
 					var tolIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'inputmode': 'numeric', 'style': 'width:80px', 'value': String(subData.pick_tol != null ? subData.pick_tol : 50) });
-					subCard.appendChild(row('Порог смены', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [ tolIn,
+					fAuto.appendChild(row('Порог смены', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [ tolIn,
 						E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'мс'),
 						E('button', { 'class': 'cbi-button', 'disabled': busy ? '' : null, 'click': function() {
 							var v = tolIn.value.trim();
 							if (!/^\d{1,5}$/.test(v) || +v > 10000) { zm.toast('Порог смены — число от 0 до 10000 мс', 'warning'); return; }
 							subAct('sub_pick', 'ping:' + (subData.pick_iv || 15) + ':' + (+v), 'Сохраняем порог смены');
 						} }, 'Сохранить') ])));
-					subCard.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_ping', '', 'Замеряем пинг и выбираем самый быстрый узел'); } }, 'Замерить и выбрать сейчас'),
+					fAuto.appendChild(E('div', { 'class': 'zm-actions' }, [ E('button', { 'class': 'cbi-button cbi-button-action', 'disabled': busy ? '' : null, 'click': function() { subAct('sub_ping', '', 'Замеряем пинг и выбираем самый быстрый узел'); } }, 'Замерить и выбрать сейчас'),
 						subData.ping_at > 0 ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'Последний замер: ' + fmtAge(Math.max(0, Math.floor(Date.now() / 1000) - subData.ping_at))) : E([]) ]));
 				}
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, isPing
+				fAuto.appendChild(E('p', { 'class': 'zm-hint' }, isPing
 					? '«Замерить и выбрать сейчас» ставит самый быстрый узел. Дальше раз в ' + ((IVS.filter(function(o) { return o.id === +subData.pick_iv; })[0] || IVS[0]).label) + ' Steer перепроверяет пинг и переходит на другой узел, только если тот быстрее больше чем на порог смены, — так VPN не прыгает между узлами с почти одинаковым пингом. Порог 0 — всегда самый быстрый.'
 					: 'Работает первый отвечающий узел по порядку подписки. «По пингу» — первым встаёт самый быстрый.'));
 			}
 			if (!hideMode && nodes.length > 1) {
 				var NP = [ { id: 'back', label: 'Перейти и вернуться' }, { id: 'switch', label: 'Перейти на рабочий' }, { id: 'hold', label: 'Держать выбранный' } ];
 				var np = subData.node_pol === 'switch' || subData.node_pol === 'hold' ? subData.node_pol : 'back';
-				subCard.appendChild(row('Если узел не отвечает', E('div', { 'class': 'zm-seg' }, NP.map(function(o) {
+				fAuto.appendChild(row('Если узел не отвечает', E('div', { 'class': 'zm-seg' }, NP.map(function(o) {
 					return E('div', { 'class': 'zm-seg-item' + (np === o.id ? ' zm-active' : ''), 'click': function() {
 						if (np === o.id) return;
 						stA('node_pol', o.id).then(function(res) {
@@ -64795,11 +65540,14 @@ return view.extend({
 						}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 					} }, o.label);
 				}))));
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, np === 'hold'
+				fAuto.appendChild(E('p', { 'class': 'zm-hint' }, np === 'hold'
 					? 'Steer ждёт узел, пока тот молчит — сервисы ' + (data.onfail === 'drop' ? 'остановлены' : 'идут напрямую') + '.'
 					: np === 'switch'
 						? 'Узел замолчал — Steer переходит на рабочий и остаётся на нём.'
 						: 'Узел замолчал — Steer переходит на рабочий и возвращается, когда выбранный ответит.'));
+				fSet.appendChild(foldBox('auto', 'Автовыбор узла', isPing ? 'по пингу' : 'первый рабочий', function(body) {
+					while (fAuto.firstChild) body.appendChild(fAuto.firstChild);
+				}));
 			}
 			if (!hideMode && nodes.length > 1) {
 				var wdS = subData.wd || {}, wdCk = +wdS.check || 0, wdFl = +wdS.fails || 2, wdBk = +wdS.back || 10;
@@ -64816,19 +65564,23 @@ return view.extend({
 						} }, o[1]);
 					})));
 				};
-				subCard.appendChild(wdSeg('Проверка VPN', [ [0, 'Как фоновые'], [60, '1 мин'], [120, '2 мин'], [180, '3 мин'] ], wdCk, 'check',
+				fWd.appendChild(wdSeg('Проверка VPN', [ [0, 'Как фоновые'], [60, '1 мин'], [120, '2 мин'], [180, '3 мин'] ], wdCk, 'check',
 					function(l) { return l === 'Как фоновые' ? 'Проверка VPN — как фоновые проверки' : 'Проверка VPN — раз в ' + l; }));
-				subCard.appendChild(wdSeg('Подтверждений отказа', [ [1, '1'], [2, '2'], [3, '3'] ], wdFl, 'fails',
+				fWd.appendChild(wdSeg('Подтверждений отказа', [ [1, '1'], [2, '2'], [3, '3'] ], wdFl, 'fails',
 					function(l) { return 'Переходим на рабочий узел после ' + l + ' подряд неудачных проверок'; }));
-				if (np === 'back') subCard.appendChild(wdSeg('Проверка возврата', [ [1, '1 мин'], [3, '3 мин'], [5, '5 мин'], [10, '10 мин'] ], wdBk, 'back',
+				if (np === 'back') fWd.appendChild(wdSeg('Проверка возврата', [ [1, '1 мин'], [3, '3 мин'], [5, '5 мин'], [10, '10 мин'] ], wdBk, 'back',
 					function(l) { return 'Возврат на прежний узел — проверка раз в ' + l; }));
-				subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сторож VPN проверяет туннель сам, без открытой панели. «Как фоновые» — по расписанию из «Фоновых проверок»; своя частота будит роутер чаще и расходует чуть больше ресурсов. Настройки у каждого раздела свои.'));
+				fWd.appendChild(E('p', { 'class': 'zm-hint' }, 'Сторож VPN проверяет туннель сам, без открытой панели. «Как фоновые» — по расписанию из «Фоновых проверок»; своя частота будит роутер чаще и расходует чуть больше ресурсов. Настройки у каждого раздела свои.'));
+				fSet.appendChild(foldBox('wd', 'Сторож VPN', 'проверка туннеля', function(body) {
+					while (fWd.firstChild) body.appendChild(fWd.firstChild);
+				}));
 			}
 			var grid = E('div', { 'class': 'zm-nodes' });
 			if (subData.node) manualView = false;
 			var gmode = subData.node || (manualView && grps.length) ? 'manual' : curGrp ? 'group' : 'auto';
 			var liveName = vpn && subData.vpn && subData.vpn.up ? String(subData.vpn.node || '') : '';
 			var listNodes = gmode === 'group' ? curGrp.nodes : nodes;
+			if (!hideMode && subData.grp_nojq) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'В подписке есть группы АВТО — нажмите «Обновить», панель поставит jq и покажет их.'));
 			if (grps.length) {
 				if (!hideMode) {
 					subCard.appendChild(seg('Режим', [
@@ -64849,12 +65601,6 @@ return view.extend({
 							click: function() { if (!on && !busy) grpSelectS(g); }
 						});
 					})));
-					if (liveName) subCard.appendChild(row('Сейчас', E('span', { 'style': 'display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap' }, [
-						E('b', {}, [ liveName ]),
-						gmode === 'group' ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, 'узел группы «' + curGrp.name + '» — его выбрала сама группа')
-							: gmode === 'manual' && subData.node ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, subData.node === liveName ? 'закреплён вручную' : 'закреплённый «' + subData.node + '» не отвечает — Steer временно на этом')
-							: gmode === 'auto' && isPing && subData.order_head ? E('span', { 'class': 'zm-hint', 'style': 'margin:0' }, pingHeadNote(true)) : E([])
-					])));
 				}
 			} else {
 				grid.appendChild(nodeCard({
@@ -64877,6 +65623,7 @@ return view.extend({
 				var l = latOf(n), txt = '', cls = 'zm-lat-none', dead = false, ttl = l && l.why ? l.why : '';
 				if (l && l.busy) txt = '…';
 				else if (l && l.pend) { txt = l.ms + ' мс…'; ttl = 'TCP ' + l.ms + ' мс — проверяем запросом через узел'; }
+				else if (l && l.incomplete) { txt = 'нет результата'; ttl = l.why || ''; }
 				else if (l && l.inUse) { txt = 'в работе'; cls = 'zm-lat-good';
 					ttl = 'Узел работает — через него идёт трафик. Разовая проверка не прошла' + (l.why ? ': ' + l.why : ''); }
 				else if (l && l.blocked) { txt = 'порт открыт, не\u00a0пускает'; cls = 'zm-lat-blk'; dead = true;
@@ -64899,35 +65646,37 @@ return view.extend({
 					}
 				}));
 			});
-			var inGrp = {}; grps.forEach(function(g) { g.nodes.forEach(function(n) { inGrp[n.index] = true; }); });
-			var outN = nodes.filter(function(n) { return !inGrp[n.index]; });
 			if (!hideMode) subCard.appendChild(grid);
-			if (!hideMode && gmode === 'group') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Группа как в Happ: ' + curGrp.nodes.length + ' ' + plural(curGrp.nodes.length, 'узел', 'узла', 'узлов') + ', работает ' + (isPing ? 'самый быстрый' : 'первый отвечающий') + '. Нажмите на узел, чтобы закрепить его.' +
-				(outN.length ? ' Ещё ' + outN.length + ' ' + plural(outN.length, 'узел', 'узла', 'узлов') + ' — в «Вручную».' : '')));
-			else if (!hideMode && grps.length && gmode === 'auto') subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Steer выбирает узел сам. Нажмите на узел, чтобы закрепить его.'));
-			else if (!hideMode && grps.length && gmode === 'manual') subCard.appendChild(E('p', { 'class': 'zm-hint' }, subData.node ? 'Закреплён «' + subData.node + '». Вернуть автовыбор — «Авто» или «Группа АВТО».' : 'Нажмите на узел, чтобы закрепить его.'));
-			if (!hideMode && subData.grp_nojq) subCard.appendChild(E('p', { 'class': 'zm-hint' }, 'В подписке есть группы АВТО — нажмите «Обновить», панель поставит jq и покажет их.'));
 			var hn = subData.hide_names || [];
 			hidePick.update(allNodes.filter(function(n) { return !!n.name; }).map(function(n, ni) {
 				var byName = hn.indexOf(n.name || '') >= 0;
 				return { name: n.name || '', foot: [ PROTO_NAMES[n.proto] || '', n.type !== 'quic' ? n.type : '', n.security && n.security !== 'none' ? n.security : '' ].filter(Boolean).join(' · '), hidden: byName, locked: !!hidMap[n.index] && !byName };
 			}), { markers: subData.exclude || '', hideNames: hn });
-			if (pickWho !== 'auto') subCard.appendChild(hidePick);
 			var visN = allNodes.filter(function(n) { return !!n.name && !hidMap[n.index]; });
-			if (pickWho !== 'hide' && (visN.length > 1 || (subData.noauto_names || []).length || subData.noauto_mk)) {
+			var noAuto = pickWho !== 'hide' && (visN.length > 1 || (subData.noauto_names || []).length || subData.noauto_mk);
+			if (noAuto) {
 				var an = subData.noauto_names || [];
 				autoPick.update(visN.map(function(n) {
 					return { name: n.name, foot: [ PROTO_NAMES[n.proto] || '', n.type !== 'quic' ? n.type : '' ].filter(Boolean).join(' · '), hidden: an.indexOf(n.name) >= 0 };
 				}), { markers: subData.noauto_mk || '', hideNames: an });
-				subCard.appendChild(autoPick);
+			}
+			var hideShow = pickWho !== 'auto';
+			// Две кнопки-выбора стоят в одну строку, если обе сейчас просто кнопки:
+			// раскрытый список или блок со скрытыми получают свою ширину и стоят друг под другом.
+			var pair = !pickWho && hideShow && noAuto && hidePick.isPlain() && autoPick.isPlain();
+			if (pair) subCard.appendChild(E('div', { 'class': 'zm-hide-pair' }, [ hidePick, autoPick ]));
+			else {
+				if (hideShow) subCard.appendChild(hidePick);
+				if (noAuto) subCard.appendChild(autoPick);
 			}
 
 			var sk = subData.list && subData.list.skipped_reasons || [];
 			var skIns = sk.some(function(r) { return /allowInsecure|insecure/i.test(r.reason || ''); });
 			if (!hideMode) subNotInList(sk).forEach(function(x) { subCard.appendChild(x); });
-			if (subData.insecure || skIns) subCard.appendChild(zm.swRow(!!subData.insecure, 'Узлы без проверки сертификата',
-				subData.insecure ? 'Включено: узлы, у которых в подписке стоит allowInsecure, работают. Сертификат таких серверов не проверяется — подменить сервер проще, поэтому включайте, только если доверяете своему VPN.'
-					: 'В подписке есть узлы с allowInsecure — сервер просит не проверять его сертификат. Steer их пропускает. Включите, если доверяете своему VPN: такие узлы появятся в списке.',
+			var insecShow = subData.insec_avail || skIns;
+			if (insecShow) subCard.appendChild(zm.swRow(!!subData.insecure, 'Узлы без проверки сертификата',
+				subData.insecure ? 'Включено: узлы, у которых в подписке стоит allowInsecure, работают. Сертификат таких серверов не проверяется.'
+					: 'В подписке есть серверы, которые просят не проверять сертификат. Пока переключатель выключен, их нет в списке. Включите — серверы появятся.',
 				function() {
 					if (busy) { zm.toast('Дождитесь окончания текущей операции', 'warning'); return; }
 					act('sub_insecure', subData.insecure ? 'off' : 'on', subData.insecure ? 'Узлы без проверки сертификата убраны' : 'Узлы без проверки сертификата включены');
@@ -64936,9 +65685,8 @@ return view.extend({
 			if (subData.kind === 'url') {
 				var AUTO = [ { id: 'off', name: 'Не обновлять' }, { id: '3', name: 'Каждые 3 часа' }, { id: '6', name: 'Каждые 6 часов' }, { id: '12', name: 'Каждые 12 часов' }, { id: '24', name: 'Раз в сутки' } ];
 				var curAuto = subData.auto || 'off';
-				subCard.appendChild(E('h4', { 'style': 'margin:16px 0 8px' }, 'Обновлять подписку'));
-				if (hasSecs()) subCard.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 8px' }, 'Расписание общее для подписок всех секций.'));
-				subCard.appendChild(E('div', { 'class': 'zm-grid' }, AUTO.map(function(a) {
+				if (hasSecs()) fUpd.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin:-4px 0 8px' }, 'Расписание общее для подписок всех секций.'));
+				fUpd.appendChild(E('div', { 'class': 'zm-grid' }, AUTO.map(function(a) {
 					return E('div', { 'class': 'zm-tile' + (curAuto === a.id ? ' zm-active' : ''), 'click': function() {
 						if (curAuto === a.id) return;
 						zm.steerAction('sub_auto', a.id).then(function(res) {
@@ -64948,7 +65696,11 @@ return view.extend({
 						}).catch(function() { zm.toast('Роутер не ответил', 'error'); });
 					} }, a.name);
 				})));
+				fSet.appendChild(foldBox('upd', 'Обновлять подписку', autoLabel(subData.auto), function(body) {
+					while (fUpd.firstChild) body.appendChild(fUpd.firstChild);
+				}));
 			}
+			if (!hideMode && fSet.firstChild) subCard.appendChild(fSet);
 		}
 
 		function routeVerdict(r) {
@@ -65095,7 +65847,7 @@ return view.extend({
 					secCur = id; secGen++;
 					try { localStorage.setItem('zm.steer.sec', id); } catch (e) {}
 					pick = null; devPick = null; subData = null; subErr = false; lat = {}; probing = false; picking = false;
-					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = '';
+					hideMode = false; hidePick = mkHide(); autoPick = mkNoAuto(); pickWho = ''; linksOpen = false; subInput = ''; subEditOpen = false; subEditVal = ''; subEditTa = null;
 					connPick = null; ifChoose = false; ifSel = null; nameDraft = null; wayOpen = false; warpPick = null; ownOpen = false; extPick = null;
 					customData = null; customDraft = null; customDirty = false; findRes = null;
 					if (!data.blocker) loadCustom();
@@ -65403,13 +66155,13 @@ return view.extend({
 				opt('vpn', 'VPN', function() {
 					ifChoose = false;
 					if (data.has_sub && mainCur() === 'vpn') { mainBack(); return; }
-					if (data.has_sub && data.ext) { act('sub_exit', 'vpn', 'Переключаем на VPN'); return; }
+					if (data.has_sub && data.ext) { exitGo('vpn'); return; }
 					if (!data.has_sub && secVpnCount() >= (data.sec_vpn_max || 3)) { zm.toast('VPN уже в ' + secVpnCount() + ' секциях — больше нельзя', 'warning'); return; }
 					connPick = 'vpn'; renderAll(); loadSub();
 				}),
 				opt('warp', 'WARP', function() {
 					ifChoose = false;
-					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; act('sub_exit', 'warp', 'Переключаем на ' + warpName()); return; }
+					if (data.warp_on) { if (mainCur() === 'warp') { mainBack(); return; } connPick = null; exitGo('warp'); return; }
 					connPick = 'warp'; wayOpen = false; warpPick = null; renderAll();
 				}),
 				opt('iface', 'Туннель', function() {
@@ -65419,7 +66171,7 @@ return view.extend({
 				opt('masque', 'MASQUE', function() {
 					ifChoose = false;
 					if (mainCur() === 'masque') { mainBack(); return; }
-					if (data.masque && data.masque.on) { act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE'); return; }
+					if (data.masque && data.masque.on) { exitGo('masque'); return; }
 					connPick = 'masque'; renderAll();
 				})
 			];
@@ -65460,8 +66212,8 @@ return view.extend({
 				connCard.appendChild(E('p', { 'class': 'zm-hint' }, 'Сервисы ' + (main && !multi ? '' : 'секции ') + 'пойдут в готовый туннель роутера: AmneziaWG, WireGuard, PPTP, L2TP, SSTP, OpenVPN, TrustTunnel или GRE. Сам туннель Steer не меняет — он настраивается там, где создан.'));
 				var to0 = tunOf(secCur);
 				ifPicker(connCard, to0 ? to0.iface : '', function(name) {
-					if (main) act('sub_exit', 'iface:' + name, 'Пускаем сервисы через ' + name);
-					else secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name);
+					if (!main) { secAct('sec_kind', secCur + '|iface|' + name, 'Секция «' + secName(secCur) + '» теперь идёт через ' + name); return; }
+					exitGo('iface', { tun: name, closeIf: true, cancel: function() { ifChoose = true; ifSel = name; renderConn(); } });
 				}, function() { ifChoose = false; ifSel = null; if (main) connPick = null; renderAll(); });
 				if (to0 && to0.iface) {
 					var ip0 = ((data.iface_probes || {})['main']) || 'icmp';
@@ -65514,7 +66266,7 @@ return view.extend({
 					} }, 'Подключить MASQUE');
 					else if (!mq.on || data.exit !== 'masque') mqBtn = E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': busy ? '' : null, 'click': function() {
 						if (busy) return;
-						act('sub_exit', 'masque', 'Переключаем сервисы на MASQUE');
+						exitGo('masque');
 					} }, mq.on ? 'Применить MASQUE' : 'Включить MASQUE');
 					connCard.appendChild(E('div', { 'class': 'zm-actions' }, [
 						mqBtn,
@@ -72420,6 +73172,236 @@ function z2StratCard(view) {
 			return node;
 		}
 
+		function z2ListsCard(view) {
+			var LISTS = [
+				{ id: 'user', title: 'Список пользовательских хостов', hint: 'Сайты, к которым Zapret2 применяет стратегию. По одному домену в строке, поддомены входят сами.', restore: true },
+				{ id: 'user_exclude', title: 'Список исключений', hint: 'Сайты, которые Zapret2 не трогает никогда. По одному домену в строке, поддомены входят сами. Панель может перезаписать этот список при смене стратегии — включите «Не изменять список», чтобы правки сохранились.', restore: true },
+				{ id: 'youtube', title: 'Список YouTube', hint: 'Домены YouTube и Google для YouTube-стратегии. Панель сама дописывает сюда нужные домены при выборе стратегии.', restore: true },
+				{ id: 'discord', title: 'Список Discord', hint: 'Домены Discord для стратегии Discord. По одному домену в строке.', restore: true },
+				{ id: 'google', title: 'Список Google', hint: 'Домены Google для стратегий, где выбран этот список.', restore: false }
+			];
+			var busy = false, items = [];
+			var box = E('div', { 'class': 'zm-z2-lists' }, [
+				E('div', { 'class': 'zm-card' }, [
+					E('h3', {}, 'Списки'),
+					E('p', { 'class': 'zm-hint zm-lists-intro' }, 'Списки доменов из /etc/config/zapret2. Нажмите на список, чтобы развернуть его. «Сохранить и применить» записывает файл и перезапускает Zapret2. Строка #nochange в списке запрещает панели менять его при обновлениях и восстановлении.')
+				])
+			]);
+			function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : (m >= 2 && m <= 4 && (h < 12 || h > 14) ? b : c); }
+			function countText(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ' ' + plural(n, 'запись', 'записи', 'записей'); }
+			function countOf(text) { return String(text || '').split('\n').filter(function(l) { l = l.trim(); return l && l.charAt(0) !== '#'; }).length; }
+
+			LISTS.forEach(function(L) {
+				var st = { open: false, loaded: false, saved: '', info: null, big: false };
+				var ta = E('textarea', { 'class': 'zm-config-editor zm-list-editor', 'spellcheck': 'false', 'wrap': 'off', 'placeholder': 'example.com' });
+				var countEl = E('span', { 'class': 'zm-badge zm-off zm-list-count' }, '…');
+				var unusedEl = E('span', { 'class': 'zm-badge zm-off zm-list-unused', 'style': 'display:none', 'title': 'Ни одна стратегия Zapret2 сейчас этот список не подключает' }, [ E('span', { 'class': 'zm-dot' }), 'не используется' ]);
+				var unusedHint = E('p', { 'class': 'zm-hint zm-ab-warn zm-list-unused-hint', 'style': 'display:none' }, 'Сейчас ни одна стратегия Zapret2 этот список не подключает — записи в нём ни на что не влияют. Включите его в блоке стратегии на вкладке «Стратегии» (поле «Списки хостов»).');
+				var dirtyEl = E('span', { 'class': 'zm-list-dirty', 'style': 'display:none', 'title': 'Есть несохранённые изменения' }, 'не сохранено');
+				var chev = E('span', { 'class': 'zm-list-chev', 'aria-hidden': 'true' }, '›');
+				var body = E('div', { 'class': 'zm-list-body', 'style': 'display:none' });
+				var btnSave = E('button', { 'class': 'cbi-button cbi-button-positive' }, 'Сохранить и применить');
+				var btnReload = E('button', { 'class': 'cbi-button' }, 'Перечитать файл');
+				var lbar = zm.saveBar({
+					onCancel: function() { ta.value = st.saved; syncCount(); },
+					onSave: function() { btnSave.click(); }
+				});
+				var btnRestore = L.restore ? E('button', { 'class': 'cbi-button' }, 'Восстановить исходный') : null;
+
+				function dirty() { return st.loaded && ta.value !== st.saved; }
+				function syncCount() {
+					var n = st.loaded ? countOf(ta.value) : (st.info ? st.info.count : 0);
+					var inf = st.info || {};
+					countEl.textContent = inf.exists === false && !dirty() ? 'нет файла' : countText(n);
+					countEl.className = 'zm-badge zm-list-count ' + (n ? 'zm-ok' : 'zm-off');
+					var unused = inf.used === false && n > 0;
+					unusedEl.style.display = unused ? '' : 'none';
+					unusedHint.style.display = unused ? '' : 'none';
+					if (pathEl && inf.path) pathEl.textContent = inf.path;
+					dirtyEl.style.display = dirty() ? '' : 'none';
+					btnSave.disabled = !st.loaded;
+					lbar.set(dirty() || (busy && st.open && lbar.isDirty()), busy && lbar.isDirty());
+					if (typeof renderNc === 'function' && ncBox) renderNc();
+				}
+				function setBig(on) {
+					st.big = !!on;
+					ta.style.display = on ? 'none' : '';
+					bigBox.style.display = on ? '' : 'none';
+					hintEl.style.display = on ? 'none' : '';
+					if (on) renderBig();
+				}
+				function load(quiet) {
+					return zm.z2ListGet(L.id).then(function(r) {
+						if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+						st.info = r.info || st.info;
+						if (r.big) {
+							st.saved = ''; ta.value = ''; st.loaded = false;
+							setBig(true); syncCount();
+							if (!quiet) zm.toast(L.title + ': перечитан из файла', 'info');
+							return;
+						}
+						setBig(false);
+						st.saved = r.content || ''; if (st.saved && st.saved.slice(-1) !== '\n') st.saved += '\n';
+						ta.value = st.saved; st.loaded = true; syncCount();
+						if (!quiet) zm.toast(L.title + ': перечитан из файла', 'info');
+					}, function() { zm.toast('Роутер не ответил', 'error'); });
+				}
+				var bigBox = E('div', { 'class': 'zm-list-big', 'style': 'display:none' }), bigIn = null, bigRes = null, bigBusy = false;
+				function fmtBytes(b) { b = +b || 0; return b >= 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' МБ' : Math.max(1, Math.round(b / 1024)) + ' КБ'; }
+				function renderBig() {
+					var inf = st.info || {}, keep = bigIn ? bigIn.value : '';
+					bigBox.innerHTML = '';
+					bigBox.appendChild(E('p', { 'class': 'zm-hint', 'style': 'margin-top:0' }, 'Список большой — ' + countText(+inf.count || 0) + ', ' + fmtBytes(inf.size) + '. Целиком в редакторе он не откроется, но домены можно добавить, удалить или проверить, есть ли они в списке. Можно сразу несколько — по одному в строке или через пробел.'));
+					bigIn = E('textarea', { 'class': 'zm-config-editor zm-list-big-in', 'spellcheck': 'false', 'wrap': 'off', 'rows': '4', 'placeholder': 'example.com\nsite.org', 'aria-label': 'Домены' });
+					bigIn.value = keep;
+					bigBox.appendChild(bigIn);
+					function run(op) {
+						var txt = bigIn.value.trim();
+						if (!txt) { zm.toast('Впишите хотя бы один домен', 'warning'); bigIn.focus(); return; }
+						if (busy || bigBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						bigBusy = true; busy = op !== 'find'; renderBig();
+						if (op !== 'find') zm.toast(op === 'add' ? 'Добавляем в «' + L.title + '»' : 'Удаляем из «' + L.title + '»', 'warning');
+						zm.z2ListSet(L.id + ':' + op, txt).then(function(r) {
+							bigBusy = false; busy = false;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderBig(); return; }
+							st.info = r.info || st.info;
+							var bad = r.bad ? ' Не похоже на домен: ' + r.bad + '.' : '';
+							if (op === 'add') {
+								bigRes = r.added ? 'Добавлено: ' + r.added + (r.dup ? ', уже были в списке: ' + r.dup : '') + '. Zapret2 перезапущен.' + bad : 'Все домены уже есть в списке — ничего не изменилось.' + bad;
+								zm.toast(r.added ? L.title + ': добавлено ' + r.added : 'Эти домены уже есть в списке', r.added ? 'info' : 'warning');
+								if (r.added) bigIn.value = '';
+							} else if (op === 'del') {
+								bigRes = r.removed ? 'Удалено: ' + r.removed + (r.asked > r.removed ? ', не было в списке: ' + (r.asked - r.removed) : '') + '. Zapret2 перезапущен.' + bad : 'Этих доменов в списке нет — ничего не изменилось.' + bad;
+								zm.toast(r.removed ? L.title + ': удалено ' + r.removed : 'Этих доменов в списке нет', r.removed ? 'info' : 'warning');
+								if (r.removed) bigIn.value = '';
+							} else {
+								bigRes = (r.found || []).map(function(f) { return f.via ? '✓ ' + f.q + (f.via !== f.q ? ' — входит через ' + f.via : ' — есть в списке') : '✗ ' + f.q + ' — нет в списке'; }).join('\n') + (bad ? '\n' + bad.trim() : '');
+							}
+							syncCount(); renderBig();
+						}, function() { bigBusy = false; busy = false; zm.toast('Роутер не ответил', 'error'); renderBig(); });
+					}
+					bigBox.appendChild(E('div', { 'class': 'zm-actions zm-list-actions' }, [
+						E('button', { 'class': 'cbi-button cbi-button-positive', 'disabled': bigBusy ? '' : null, 'click': function() { run('add'); } }, 'Добавить'),
+						E('button', { 'class': 'cbi-button cbi-button-remove', 'disabled': bigBusy ? '' : null, 'click': function() { run('del'); } }, 'Удалить'),
+						E('button', { 'class': 'cbi-button', 'disabled': bigBusy ? '' : null, 'click': function() { run('find'); } }, 'Проверить'),
+						E('button', { 'class': 'cbi-button zm-list-clear', 'disabled': bigBusy ? '' : null, 'click': function() {
+							if (busy || bigBusy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+							zm.ask('Очистить «' + L.title + '» целиком? Будут удалены все ' + countText(+(st.info && st.info.count) || 0) + ' — вернуть их панель не сможет.').then(function(ok) {
+								if (!ok) return;
+								bigBusy = true; busy = true; renderBig();
+								zm.toast('Очищаем «' + L.title + '»', 'warning');
+								zm.z2ListSet(L.id + ':clear', '-').then(function(r) {
+									bigBusy = false; busy = false;
+									if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderBig(); return; }
+									st.info = r.info || st.info; bigRes = '';
+									zm.toast(L.title + ' очищен' + (r.removed ? ', Zapret2 перезапущен' : ''), 'info');
+									return load(true);
+								}, function() { bigBusy = false; busy = false; zm.toast('Роутер не ответил', 'error'); renderBig(); });
+							});
+						} }, 'Очистить список')
+					]));
+					if (bigRes) bigBox.appendChild(E('pre', { 'class': 'zm-list-big-res' }, bigRes));
+				}
+				function toggle() {
+					var zmGo = function() {
+						st.open = !st.open;
+						if (!st.open && st.loaded) { ta.value = st.saved; syncCount(); }
+						card.classList.toggle('zm-list-open', st.open);
+						body.style.display = st.open ? '' : 'none';
+						head.setAttribute('aria-expanded', st.open ? 'true' : 'false');
+						if (st.open) (st.loaded ? Promise.resolve() : load(true)).then(function() { ta.focus(); });
+					};
+					if (st.open && dirty()) return zm.ask('В «' + L.title + '» есть несохранённые изменения. Свернуть и отменить их?').then(function(ok) { return ok ? zmGo() : undefined; });
+					return zmGo();
+				}
+
+				ta.addEventListener('input', syncCount);
+				btnSave.addEventListener('click', function() {
+					if (busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+					busy = true; btnSave.disabled = true; syncCount();
+					zm.toast('Сохраняем «' + L.title + '» и перезапускаем Zapret2', 'warning');
+					zm.z2ListSet(L.id, ta.value).then(function(r) {
+						busy = false;
+						if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+						st.info = r.info || st.info;
+						return load(true).then(function() { syncCount(); zm.toast(L.title + ' сохранён, Zapret2 перезапущен', 'info'); });
+					}, function() { busy = false; syncCount(); zm.toast('Роутер не ответил', 'error'); });
+				});
+				btnReload.addEventListener('click', function() {
+					var zmGo = function() { load(false); };
+					if (dirty()) return zm.ask('Отменить несохранённые изменения и перечитать «' + L.title + '» из файла?').then(function(ok) { return ok ? zmGo() : undefined; });
+					return zmGo();
+				});
+				if (btnRestore) btnRestore.addEventListener('click', function() {
+					if (busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+					return zm.ask('Заменить «' + L.title + '» исходным из репозитория Flowseal? Ваши правки в нём пропадут.').then(function(ok) {
+						if (!ok) return;
+						busy = true;
+						zm.toast('Скачиваем исходный список', 'warning');
+						zm.z2ListRestore(L.id).then(function(r) {
+							busy = false;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); syncCount(); return; }
+							st.saved = r.content || ''; if (st.saved && st.saved.slice(-1) !== '\n') st.saved += '\n';
+							setBig(false);
+							ta.value = st.saved; st.loaded = true; st.info = r.info || st.info; syncCount();
+							zm.toast(L.title + ' восстановлен, Zapret2 перезапущен', 'info');
+						}, function() { busy = false; syncCount(); zm.toast('Роутер не ответил', 'error'); });
+					});
+				});
+
+				var ncBox = E('div', { 'class': 'zm-list-nc' }), ncBusy = false;
+				function ncOn() { return st.loaded && !st.big ? /#\s*nochange/i.test(st.saved) : !!(st.info && st.info.nochange); }
+				function renderNc() {
+					var on = ncOn();
+					ncBox.innerHTML = '';
+					ncBox.appendChild(zm.swRow(on, 'Не изменять список', 'Панель не будет трогать этот список при установке, обновлении, смене стратегии и восстановлении. В файл добавляется строка #nochange.', function() {
+						if (ncBusy || busy) { zm.toast('Дождитесь завершения текущей операции', 'warning'); return; }
+						if (dirty()) { zm.toast('Сначала сохраните или отмените изменения в списке', 'warning'); return; }
+						ncBusy = true; renderNc();
+						zm.z2ListRestore('nochange=' + L.id + ':' + (on ? 'off' : 'on')).then(function(r) {
+							ncBusy = false;
+							if (r && r.info) st.info = r.info;
+							if (!r || r.error) { zm.toast((r && r.error) || 'Роутер не ответил', 'error'); renderNc(); return; }
+							zm.toast(on ? L.title + ': панель снова может его обновлять' : L.title + ': панель больше не будет его менять', 'info');
+							return load(true);
+						}, function() { ncBusy = false; zm.toast('Роутер не ответил', 'error'); renderNc(); });
+					}, ncBusy));
+				}
+				var hintEl = E('p', { 'class': 'zm-hint zm-list-hint' }, L.hint);
+				body.appendChild(hintEl);
+				body.appendChild(unusedHint);
+				body.appendChild(ta);
+				body.appendChild(bigBox);
+				body.appendChild(E('div', { 'class': 'zm-actions zm-list-actions' }, [ btnReload, btnRestore ]));
+				body.appendChild(ncBox);
+				body.appendChild(lbar);
+				var pathEl = E('div', { 'class': 'zm-list-path' }, '');
+				var head = E('div', { 'class': 'zm-list-head', 'role': 'button', 'tabindex': '0', 'aria-expanded': 'false', 'click': toggle,
+					'keydown': function(ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } } }, [
+					chev,
+					E('div', { 'class': 'zm-list-titles' }, [ E('div', { 'class': 'zm-list-title' }, L.title), pathEl ]),
+					dirtyEl,
+					unusedEl,
+					countEl
+				]);
+				var card = E('div', { 'class': 'zm-card zm-list-card' }, [ head, body ]);
+				box.appendChild(card);
+				items.push({ id: L.id, setInfo: function(i) { st.info = i; if (!st.loaded) syncCount(); } });
+				syncCount();
+			});
+
+			view.z2ListsLoad = function() {
+				zm.z2ListsStatus().then(function(r) {
+					if (!r || r.error) return;
+					(r.lists || []).forEach(function(i) {
+						items.forEach(function(it) { if (it.id === i.id) it.setInfo(i); });
+					});
+				}, function() {});
+			};
+			view.z2ListsLoad();
+			return box;
+		}
+
 		function z2ConfCard(view) {
 			var busy = false, btn = {};
 			var loadedText = '';   // что лежит в textarea по последнему чтению с диска
@@ -72470,6 +73452,7 @@ function z2StratCard(view) {
           if (view.z2BlobLoad) view.z2BlobLoad();
           if (view.z2InfoRefresh) view.z2InfoRefresh(1500);
           if (view.z2Fs2Load) view.z2Fs2Load(true);
+          if (view.z2ListsLoad) view.z2ListsLoad();
           return true;
         }, function() { fail(); return false; });
       }
@@ -72779,10 +73762,12 @@ function z2StratCard(view) {
 				if (!view.z2StratNode) view.z2StratNode = z2StratCard(view);
 				if (!view.z2Fs2Node) view.z2Fs2Node = z2FlowsealCard(view);
 				if (!view.z2BlobNode) view.z2BlobNode = z2BlobCard(view);
+				if (!view.z2ListsNode) view.z2ListsNode = z2ListsCard(view);
 				if (!view.z2ConfCard) view.z2ConfCard = z2ConfCard(view);
 				z2PanelBox.appendChild(view.z2StratNode);
 				z2PanelBox.appendChild(view.z2Fs2Node);
 				z2PanelBox.appendChild(view.z2BlobNode);
+				z2PanelBox.appendChild(view.z2ListsNode);
 				z2PanelBox.appendChild(view.z2ConfCard);
 				z2PanelBox.style.display = '';
 				view.z2Shown = true;
@@ -72791,6 +73776,7 @@ function z2StratCard(view) {
 					if (view.z2Fs2Load) view.z2Fs2Load();
 					if (view.z2BlobLoad) view.z2BlobLoad();
 					if (view.z2EditorLoad) view.z2EditorLoad();
+					if (view.z2ListsLoad) view.z2ListsLoad();
 				}
 			} else {
 				view.z2Shown = false;
@@ -72967,8 +73953,8 @@ html.zm-theme-dark .zm-chk-pill.zm-bad { color: #f85149; }
 @media (max-width: 560px) { .zm-chk-when { margin-left: 0; flex: 1 1 100%; } }
 
 .zm-badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; max-width: 100%; }
-.zm-row > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.zm-row > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
+.zm-row > .zm-badge, .zm-st-line > .zm-badge, .zm-awg-if .zm-badge, .zm-zc-row > .zm-badge, .zm-svc-card .zm-badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.zm-row > .zm-badge .zm-dot, .zm-st-line > .zm-badge .zm-dot, .zm-awg-if .zm-badge .zm-dot { margin-top: 1px; }
 .zm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 @keyframes zm-dot-live { 0% { transform: scale(1); opacity: .55; } 70% { transform: scale(2.5); opacity: 0; } 100% { transform: scale(2.5); opacity: 0; } }
 .zm-ok .zm-dot, .zm-sx-info .zm-dot { position: relative; }
@@ -74457,6 +75443,11 @@ html.zm-theme-dark .zm-dock .zm-refresh-banner { background: #2f2a1c; color: #e3
 .zm-hide { margin-top: 12px; }
 .zm-hide-bar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
 .zm-hide-start { display: inline-flex; align-items: center; gap: 8px; }
+.zm-hide-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; align-items: stretch; margin-top: 12px; }
+.zm-hide-pair > .zm-hide { display: flex; margin-top: 0; min-width: 0; }
+.zm-hide-pair .zm-hide-bar { flex: 1 1 auto; align-items: stretch; min-width: 0; }
+.zm-hide-pair .zm-hide-bar > .zm-actions { flex: 1 1 auto; align-items: stretch; display: flex; margin: 0; }
+.zm-hide-pair .zm-hide-bar .cbi-button { flex: 1 1 auto; width: 100%; min-width: 0; margin: 0; text-align: center; white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
 .zm-hide-cnt { display: inline-block; min-width: 18px; padding: 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 700; line-height: 1.5; text-align: center; background: rgba(154,103,0,.16); color: #8a5a00; }
 .zm-ow-jump { display: flex; flex-wrap: wrap; gap: 6px; }
 .zm-ow-chip { appearance: none; border: 1px solid rgba(0,0,0,.12); background: var(--background-color-high, #fff); color: inherit; border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: border-color .15s, background .15s; }
@@ -74960,6 +75951,7 @@ html.zm-theme-dark .zm-wn-list li { background: rgba(255,255,255,.05); }
 .zm-st-ext-line { margin: -4px 0 6px; overflow-wrap: anywhere; }
 .zm-st-name { display: flex; flex: 1 1 auto; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .zm-st-line { display: inline-flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.zm-st-srv { min-width: 0; overflow-wrap: anywhere; }
 .zm-mq-hd { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin: 0 0 8px; }
 .zm-mq-hd h3 { margin: 0 !important; }
 .zm-mq-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; margin: 12px 0 10px; }
@@ -75674,6 +76666,24 @@ html.zm-theme-dark .zm-wgr-warn { background: rgba(245,158,11,.14); }
 .zm-swrow.zm-swrow-off .zm-switch:hover, .zm-pg-row.zm-pg-row-lock .zm-switch:hover { outline-color: transparent; }
 .zm-zc-boot-tx { line-height: 1.4; }
 .zm-fo-sw > div:last-child { min-width: 0; }
+.zm-sub-set { margin-top: 18px; }
+.zm-sub-set > .zm-fold:first-child { margin-top: 12px; }
+.zm-fold-body[hidden] { display: none; }
+.zm-fold-body > .zm-grid { margin-top: 7px; }
+.zm-fold-body > .zm-hint + .zm-grid { margin-top: 0; }
+.zm-fold-head:focus-visible { outline: 2px solid #1aa3ff; outline-offset: 2px; border-radius: 6px; }
+.zm-fm-st { font-size: 11px; opacity: .6; }
+.zm-fm-seg { flex: 0 0 auto; }
+.zm-fm-seg .zm-seg-item { padding: 4px 10px; font-size: 12px; }
+.zm-fm-na .zm-fm-nm { opacity: .55; }
+.zm-fm-na .zm-fm-st { opacity: .45; }
+.zm-fm > .zm-hint { margin: 8px 0 0; }
+@media (max-width: 600px) {
+	.zm-fm-name { flex: 1 1 100%; }
+	.zm-fm-seg { width: 100%; }
+	.zm-fm-seg .zm-seg-item { flex: 1 1 auto; text-align: center; }
+}
+
 ZM_INSTALLER_EOF
 chmod 0644 '/www/luci-static/resources/view/zapret-manager/style.css'
 
