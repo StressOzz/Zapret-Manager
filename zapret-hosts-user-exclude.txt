@@ -1,5 +1,4 @@
 skytunnel.pw
-drm-play.com
 ru
 by
 рф
@@ -808,4 +807,16 @@ xiaozhi.me
 xmsecu.com
 jftechws.com
 xiongmaitech.com
+#################################### drm-play
+ntv.ru
+tv.team
+yablo.tv
+rtbcdn.ru
+ntvplus.ru
+ntvplus.tv
+ngenix.net
+gazoni1.com
+drm-play.com
+net-tv.space
+platform24.tv
 ####################################
